@@ -54,6 +54,22 @@ case "${1:-}" in
 esac
 command -v infisical >/dev/null 2>/dev/null || die "infisical CLI not found on PATH."
 node "$ROOT/scripts/check-infisical-token.mjs" config || die "Infisical target configuration rejected."
+INFISICAL_ORIGIN="$(node -e 'process.stdout.write(new URL(process.env.INFISICAL_BASE_URL || process.env.INFISICAL_API_URL || "https://app.infisical.com").origin)')" \
+  || die "Infisical target configuration rejected."
+
+# Use the same approved origin and selected token as the metadata verifier.
+# Subshell changes never alter the caller's environment or bootstrap inputs.
+infisical_cli() (
+  unset INFISICAL_BASE_URL INFISICAL_API_URL TOKEN \
+    INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET \
+    INFISICAL_UNIVERSAL_AUTH_CLIENT_ID INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET \
+    INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN \
+    INFISICAL_AUTOMATION_CLIENT_ID INFISICAL_AUTOMATION_CLIENT_SECRET \
+    INFISICAL_UM_CLIENT_ID INFISICAL_UM_CLIENT_SECRET \
+    INFISICAL_UM_READ_TOKEN INFISICAL_UM_WRITE_TOKEN
+  export INFISICAL_DOMAIN="$INFISICAL_ORIGIN"
+  command infisical "$@"
+)
 
 # One explicitly named Infisical-synced environment value; no store discovery.
 synced_value() {
@@ -96,7 +112,7 @@ ensure_write_token() { [ -n "$WRITE_TOKEN" ] || WRITE_TOKEN="$(infisical_token w
 # Print only KEY NAMES from the project. Never values.
 cmd_names() {
   ensure_read_token || return 1
-  INFISICAL_TOKEN="$READ_TOKEN" infisical secrets --projectId="$PROJECT_ID" \
+  INFISICAL_TOKEN="$READ_TOKEN" infisical_cli secrets --projectId="$PROJECT_ID" \
     --env="$ENV_SLUG" --path="$SECRET_PATH" --silent --plain 2>/dev/null \
     | grep -oE '^[A-Za-z_][A-Za-z0-9_]*' | sort -u
 }
@@ -124,7 +140,7 @@ set_secret() {
   validate_key "$dest"
   value="$(read_local_value "$src")" || { note "  SKIP  $dest  (source $src not available in synced environment)"; return 1; }
   ensure_write_token || return 1
-  if printf '%s' "$value" | INFISICAL_TOKEN="$WRITE_TOKEN" infisical secrets set "$dest=@/dev/stdin" \
+  if printf '%s' "$value" | INFISICAL_TOKEN="$WRITE_TOKEN" infisical_cli secrets set "$dest=@/dev/stdin" \
       --projectId="$PROJECT_ID" \
       --env="$ENV_SLUG" --path="$SECRET_PATH" --silent >/dev/null 2>/dev/null; then
     note "  OK    $dest  <- $src"
@@ -164,7 +180,7 @@ cmd_delete() {
       note "  SKIP  $key  (not present)"
       continue
     fi
-    if INFISICAL_TOKEN="$WRITE_TOKEN" infisical secrets delete "$key" --type=shared \
+    if INFISICAL_TOKEN="$WRITE_TOKEN" infisical_cli secrets delete "$key" --type=shared \
         --projectId="$PROJECT_ID" \
         --env="$ENV_SLUG" --path="$SECRET_PATH" >/dev/null 2>/dev/null; then
       if cmd_has "$key"; then

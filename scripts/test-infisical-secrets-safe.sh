@@ -27,8 +27,13 @@ cat >"$TMP/bin/infisical" <<'FIXTURE'
 #!/bin/bash
 set -euo pipefail
 [ "${1:-}" = secrets ] || { printf 'unexpected-command\n' >>"$FIXTURE_CALLS"; exit 99; }
+[ "${INFISICAL_DOMAIN:-}" = "${FIXTURE_ORIGIN:-https://app.infisical.com}" ] || { printf 'unexpected-origin\n' >>"$FIXTURE_CALLS"; exit 88; }
+for selector in INFISICAL_API_URL INFISICAL_BASE_URL TOKEN INFISICAL_CLIENT_ID INFISICAL_CLIENT_SECRET INFISICAL_UNIVERSAL_AUTH_CLIENT_ID INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN INFISICAL_AUTOMATION_CLIENT_ID INFISICAL_AUTOMATION_CLIENT_SECRET INFISICAL_UM_CLIENT_ID INFISICAL_UM_CLIENT_SECRET INFISICAL_UM_READ_TOKEN INFISICAL_UM_WRITE_TOKEN; do
+  [ -z "${!selector+x}" ] || { printf 'unexpected-auth-selector\n' >>"$FIXTURE_CALLS"; exit 87; }
+done
+printf 'cli-origin %s\n' "$INFISICAL_DOMAIN" >>"$FIXTURE_CALLS"
 for argument in "$@"; do
-  case "$argument" in *fixture-synced-*|*fixture-platform-*|*fixture-github-*|*fixture-retired-*) exit 90 ;; esac
+  case "$argument" in *fixture-synced-*|*fixture-platform-*|*fixture-github-*|*fixture-retired-*|*st.fixture-*) exit 90 ;; esac
 done
 for flag in --projectId=project-fixture --env=prod --path=/; do
   [[ " $* " == *" $flag "* ]] || exit 89
@@ -78,7 +83,9 @@ cat >"$TMP/fetch.mjs" <<'FIXTURE'
 import { appendFileSync } from "node:fs";
 globalThis.fetch = async (url, options) => {
   // This replaces fetch before the actual verifier loads; it never opens a socket.
-  if (String(url) !== "https://app.infisical.com/api/v2/service-token" || options.redirect !== "error") throw new Error("Unexpected fixture metadata destination");
+  const origin = process.env.FIXTURE_ORIGIN || "https://app.infisical.com";
+  if (String(url) !== origin + "/api/v2/service-token" || options.redirect !== "error") throw new Error("Unexpected fixture metadata destination");
+  appendFileSync(process.env.FIXTURE_CALLS, "metadata-origin " + origin + "\n");
   const token = options.headers.authorization;
   const permission = token === "Bearer st.fixture-read" ? "read" : token === "Bearer st.fixture-write" ? "write" : null;
   appendFileSync(process.env.FIXTURE_CALLS, "metadata " + (permission || "unexpected") + "\n");
@@ -94,6 +101,12 @@ run_helper() {
   shift
   env -i PATH="$TMP/bin:/usr/bin:/bin" HOME="$TMP/home" \
     NODE_OPTIONS="--import=$TMP/fetch.mjs" INFISICAL_UM_PROJECT_ID=project-fixture \
+    INFISICAL_DOMAIN=https://wrong.invalid TOKEN=fixture-alternate-token \
+    INFISICAL_CLIENT_ID=fixture-client INFISICAL_CLIENT_SECRET=fixture-secret \
+    INFISICAL_UM_CLIENT_ID=fixture-client INFISICAL_UM_CLIENT_SECRET=fixture-secret \
+    INFISICAL_UNIVERSAL_AUTH_CLIENT_ID=fixture-client INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET=fixture-secret \
+    INFISICAL_UNIVERSAL_AUTH_ACCESS_TOKEN=fixture-access-token \
+    INFISICAL_AUTOMATION_CLIENT_ID=fixture-client INFISICAL_AUTOMATION_CLIENT_SECRET=fixture-secret \
     FIXTURE_CALLS="$TMP/calls" FIXTURE_DELETED="$TMP/deleted" FIXTURE_OUTPUT="$TMP/all-output" \
     SOURCE_KEY=fixture-synced-source "${inputs[@]}" "$NODE_BIN" "$TMP/run.mjs" "$SRC" "$@"
 }
@@ -108,7 +121,7 @@ expect_no_auth() {
 
 bash -n "$SRC" || fail "bash syntax"
 clear_calls
-run_helper INFISICAL_UM_READ_TOKEN=st.fixture-read -- names >"$TMP/out"
+run_helper INFISICAL_UM_READ_TOKEN=st.fixture-read -- names >"$TMP/out" || fail "CLI transport disagreed with verified metadata"
 grep -qx 'metadata read' "$TMP/calls" && grep -qx 'names read' "$TMP/calls" || fail "verified read route"
 grep -qx FIRST "$TMP/out" && grep -qx SECOND "$TMP/out" || fail "names-only output"
 run_helper INFISICAL_TOKEN=st.fixture-read -- has FIRST >/dev/null || fail "service-token read alias"
@@ -122,7 +135,7 @@ if run_helper INFISICAL_UM_WRITE_TOKEN=st.fixture-write FIXTURE_PERMISSION=read 
 if grep -q '^set ' "$TMP/calls"; then fail "wrong permission reached write"; fi
 
 clear_calls
-run_helper INFISICAL_UM_WRITE_TOKEN=st.fixture-write -- set SOURCE_KEY >"$TMP/out"
+run_helper INFISICAL_TOKEN=st.fixture-read INFISICAL_UM_READ_TOKEN=st.fixture-read INFISICAL_UM_WRITE_TOKEN=st.fixture-write -- set SOURCE_KEY >"$TMP/out"
 grep -qx 'metadata write' "$TMP/calls" && grep -qx 'set write' "$TMP/calls" || fail "verified stdin write"
 clear_calls
 run_helper INFISICAL_UM_READ_TOKEN=st.fixture-read INFISICAL_UM_WRITE_TOKEN=st.fixture-write -- delete FIRST >"$TMP/out"
@@ -144,6 +157,22 @@ expect_no_auth 'INFISICAL_UM_WRITE_TOKEN service token required' INFISICAL_UM_WR
 expect_no_auth 'INFISICAL_UM_READ_TOKEN service token required' INFISICAL_UM_WRITE_TOKEN=st.fixture-write -- delete FIRST
 expect_no_auth 'INFISICAL_UM_READ_TOKEN service token required' INFISICAL_UM_READ_TOKEN=opaque-fixture INFISICAL_UM_WRITE_TOKEN=st.fixture-write -- delete FIRST
 expect_no_auth 'INFISICAL_UM_WRITE_TOKEN service token required' -- sync-platforms
+expect_no_auth 'Infisical target configuration rejected.' INFISICAL_BASE_URL=https://wrong.invalid INFISICAL_UM_READ_TOKEN=st.fixture-read -- names
+
+for region in app us eu; do
+  origin="https://$region.infisical.com"
+  case "$region" in
+    app) targets=("INFISICAL_BASE_URL=$origin/api") ;;
+    us) targets=("INFISICAL_API_URL=$origin/api") ;;
+    eu) targets=("INFISICAL_BASE_URL=$origin/api" "INFISICAL_API_URL=https://wrong.invalid") ;;
+  esac
+  clear_calls
+  rm -f "$TMP/deleted"
+  run_helper "FIXTURE_ORIGIN=$origin" "${targets[@]}" INFISICAL_UM_WRITE_TOKEN=st.fixture-write -- set SOURCE_KEY >"$TMP/out" || fail "regional write transport"
+  run_helper "FIXTURE_ORIGIN=$origin" "${targets[@]}" INFISICAL_UM_READ_TOKEN=st.fixture-read INFISICAL_UM_WRITE_TOKEN=st.fixture-write -- delete FIRST >"$TMP/out" || fail "regional read/delete transport"
+  [ "$(grep -Fxc "metadata-origin $origin" "$TMP/calls")" -eq 3 ] || fail "regional metadata origin mismatch"
+  [ "$(grep -Fxc "cli-origin $origin" "$TMP/calls")" -eq 4 ] || fail "regional CLI origin mismatch"
+done
 
 clear_calls
 if run_helper SOURCE_KEY= -- set SOURCE_KEY >"$TMP/out"; then fail "empty synced source accepted"; fi
@@ -157,7 +186,7 @@ grep -Fq 'Held back on purpose (not copied automatically)' "$TMP/out" || fail "h
 clear_calls
 run_helper UPTIMEROBOT_API_KEY=fixture-platform-source -- sync-platforms --dry-run >"$TMP/out"
 [ ! -s "$TMP/calls" ] || fail "dry run authenticated or wrote"
-for value in fixture-synced-source fixture-platform-source fixture-github-source fixture-retired-source fixture-remote-value opaque-fixture; do
+for value in fixture-synced-source fixture-platform-source fixture-github-source fixture-retired-source fixture-remote-value opaque-fixture fixture-alternate-token fixture-client fixture-secret fixture-access-token st.fixture-read st.fixture-write; do
   if grep -Fq "$value" "$TMP/all-output" "$TMP/calls"; then fail "fixture value disclosed"; fi
 done
 if grep -q 'fleet-secrets\|universal-auth\|INFISICAL_ST_CLIENT_SECRET' "$SRC"; then fail "retired source remains active in helper"; fi
