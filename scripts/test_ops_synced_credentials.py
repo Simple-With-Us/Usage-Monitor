@@ -94,7 +94,7 @@ class NamecheapSyncedCredentialsTests(IsolatedOpsFixture):
             ({"NAMECHEAP_API_KEY": "fixture-namecheap-key"}, "NAMECHEAP_API_USER"),
             ({"NAMECHEAP_API_KEY": " \t", "NAMECHEAP_API_USER": "fixture-namecheap-user"}, "NAMECHEAP_API_KEY"),
             ({"NAMECHEAP_API_KEY": "fixture-namecheap-key", "NAMECHEAP_API_USER": '""'}, "NAMECHEAP_API_USER"),
-            ({"INFISICAL_TOKEN": "st.fixture-other-consumer", "USAGE_INGEST_TOKEN": "fixture-other-token"}, "NAMECHEAP_API_KEY"),
+            ({"INFISICAL_TOKEN": "st.other", "USAGE_INGEST_TOKEN": "fixture-other-token"}, "NAMECHEAP_API_KEY"),
         )
         for values, missing in cases:
             with self.subTest(missing=missing), mock.patch.dict(os.environ, {**self.environment, **values}, clear=True):
@@ -113,7 +113,7 @@ class NamecheapSyncedCredentialsTests(IsolatedOpsFixture):
                 with mock.patch.object(self.module, "get_public_ip", side_effect=StopBeforeTransport):
                     with self.assertRaises(StopBeforeTransport):
                         self.module.call_namecheap(
-                            "namecheap.users.getBalances", api_user="fixture-explicit-user", api_key="fixture-explicit-key",
+                            "namecheap.users.getBalances", api_user="fixture-explicit-user", api_key="fake-key",
                         )
                 key.assert_not_called()
                 user.assert_not_called()
@@ -181,7 +181,7 @@ class WatchdogSyncedCredentialsTests(IsolatedOpsFixture):
 
     def test_unrelated_bootstrap_never_becomes_a_heartbeat_credential(self):
         status, stderr = self.run_prefix({
-            "INFISICAL_TOKEN": "st.fixture-other-consumer", "TOKEN": "fixture-ambient-token",
+            "INFISICAL_TOKEN": "st.other", "TOKEN": "fixture-ambient-token",
             "INFISICAL_UNIVERSAL_AUTH_CLIENT_ID": "fixture-client", "INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET": "fixture-secret",
         })
         self.assertEqual(status, 1)
