@@ -582,7 +582,7 @@ assert.equal(Object.keys(options).length, 2);
 
 test("Codex missing or partial bootstrap stays environment-only with no auth diagnostics", async (t) => {
   await codexInjectedFixture(t, `
-for (const env of [{}, bootstrap, { INFISICAL_TOKEN: bootstrap.INFISICAL_TOKEN }, { INFISICAL_FLEET_OPS_PROJECT_ID: bootstrap.INFISICAL_FLEET_OPS_PROJECT_ID }, { ...bootstrap, COLLECTOR_STRICT_INJECTED_SECRETS: "1" }]) {
+for (const env of [{}, bootstrap, { INFISICAL_TOKEN: "st.fixture" }, { INFISICAL_FLEET_OPS_PROJECT_ID: bootstrap.INFISICAL_FLEET_OPS_PROJECT_ID }, { ...bootstrap, COLLECTOR_STRICT_INJECTED_SECRETS: "1" }]) {
   assert.equal(binding.resolveCollectorToken(["CODEX_INGEST_TOKEN", "USAGE_INGEST_TOKEN"], { env }), null);
 }
 `);
