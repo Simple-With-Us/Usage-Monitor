@@ -20,7 +20,9 @@ name: Mac Release (Sparkle)
 #       with INFISICAL_UM_MAC_RELEASE_READ_TOKEN; the same-named repository
 #       secret remains the fallback
 # With any of them missing the job still builds the bundle and verifies its
-# signature, then skips publishing with a notice that names what is missing.
+# signature, then names what is missing.  On a pull request that ends the run
+# green;  on main the run fails, because a merged change that does not publish
+# is a broken release, not a verified build.
 
 on:
   push:
@@ -113,6 +115,7 @@ jobs:
             echo "publish=true" >> "$GITHUB_OUTPUT"
           else
             echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "missing=${missing[*]}" >> "$GITHUB_OUTPUT"
             echo "::notice title=Mac release not published::Missing: ${missing[*]}.  The bundle is still built and its signature verified.  See docs/AUTO-UPDATE.md, Secrets."
           fi
 
@@ -267,6 +270,14 @@ jobs:
             sleep 6
           done
           echo "::error::$FEED does not name build $BUILD after a minute."
+          exit 1
+
+      - name: Fail when a main run did not publish
+        if: steps.gate.outputs.publish != 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          MISSING: ${{ steps.gate.outputs.missing }}
+        run: |
+          echo "::error title=Mac release not published::This run is on main, so it must publish, but release credentials are missing: ${MISSING:-unknown}.  See docs/AUTO-UPDATE.md, Secrets."
           exit 1
 
       - name: Remove the signing keychain and key
