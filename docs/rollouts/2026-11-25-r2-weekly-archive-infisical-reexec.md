@@ -90,6 +90,9 @@ An operator who wants the old fail-fast behaviour inside a shell can set
   happens once, carries `--dry-run`, and writes no failure receipt, a failed injector
   writing its own `injector_failed` receipt, a child receipt keeping its precise
   reason, and an abandoned work dir reclaimed even without credentials).
+- `src/lib/__tests__/runtime-health.test.ts` — the readiness probe surfaces the new
+  `injector_failed` receipt reason verbatim, so a failed injector is never read as an
+  archive that is merely old.
 - Live probe inside the running container against the patched script, booleans only:
   `{"phase":"plain","bootstrapPresent":true,"missingCount":3,"needsReexec":true}` and
   `{"phase":"injected","missingCount":0,"needsReexec":false}`, where the injector the

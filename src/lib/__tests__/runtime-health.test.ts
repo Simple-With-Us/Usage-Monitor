@@ -652,6 +652,24 @@ describe("runtime health state", () => {
       });
     });
 
+    it("reports an injector failure as its own reason, not as a stale archive", () => {
+      const path = writeArchiveStatus({
+        ok: false,
+        reason: "injector_failed",
+        checkedAt: new Date().toISOString(),
+      });
+      vi.stubEnv("R2_ARCHIVE_STATUS_PATH", path);
+      const status = getR2WeeklyArchiveStatus();
+      expect(status).toMatchObject({
+        ok: false,
+        // The reason must survive verbatim: a failed injector is not the same
+        // condition as an archive that is merely old, and the readiness panel
+        // shows this string to the operator.
+        reason: "injector_failed",
+        ageSeconds: null,
+      });
+    });
+
     it("does not treat a failed attempt's checkedAt as archive age", () => {
       const path = writeArchiveStatus({
         ok: false,
