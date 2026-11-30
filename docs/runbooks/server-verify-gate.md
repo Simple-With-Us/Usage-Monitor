@@ -14,11 +14,13 @@ The first step of the chain is `npm run test:node-runtime`, and it asserts the r
 interpreter against the pinned floor in `package.json` (`>=24.14.0 <25`).  The fleet
 server's default `node` is v22, so on that host the gate stops at step 1 with a runtime
 mismatch.  That is the host's shape rather than a product defect (UM-1662), and the fix
-is to put the pinned runtime first on `PATH`:
+is to put the pinned runtime first on `PATH`.  The repo pins `24.22.3` in
+`.node-version`, and the gate accepts any `24.x` at or above the `24.14.0` floor, so the
+version below is the pin and the floor is what the check enforces:
 
 ```bash
 export PATH="/mnt/fleet-extra/apps/cli/cursor/current:$PATH"
-node --version   # v24.22.1
+node --version   # v24.22.3 is the repo pin; any 24.x at or above 24.14.0 passes the gate
 ```
 
 A dependency tree installed under v22 also fails under Node 24, because a native module
