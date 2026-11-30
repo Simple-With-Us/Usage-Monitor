@@ -3,6 +3,9 @@
   "main": "src/index.mjs",
   "compatibility_date": "2026-07-18",
   "preview_urls": false,
+  "vars": {
+    "RECEIPT_INBOX_DEPLOY_HEALTH_SHA256": "72cabf9e592af060dc7665bb63f5e4acb5a8a1df88b518870e915721b2e7c875"
+  },
   "limits": {
     "cpu_ms": 500,
     "subrequests": 30
