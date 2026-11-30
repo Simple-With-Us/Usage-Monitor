@@ -88,16 +88,163 @@ const DEFAULTS = {
   staleWorkDirMs: 24 * 60 * 60 * 1000,
 };
 
+// The record that says which run owns a work dir. Written before the heavy
+// work starts, so a killed run can be recognised as dead rather than merely
+// old.
+const OWNER_FILE = "owner.json";
+
+/**
+ * The kernel's start time for a pid, in clock ticks since boot, read from
+ * /proc/<pid>/stat field 22.  Pids are reused, so "is this pid alive" is
+ * only half the question; the start ticks say whether the pid still belongs
+ * to the same process that wrote the owner record.
+ */
+export function parseStartTicks(statText) {
+  if (typeof statText !== "string") return null;
+  // The second field is the command name in parentheses and may itself
+  // contain spaces and parentheses, so fields are counted from the LAST ')'.
+  const close = statText.lastIndexOf(")");
+  if (close < 0) return null;
+  const fields = statText.slice(close + 2).trim().split(/\s+/);
+  const startTime = fields[19]; // field 22 overall: field 3 is the first here
+  return /^\d+$/.test(startTime ?? "") ? startTime : null;
+}
+
+/** The host's boot id, so ticks from before a reboot never compare equal. */
+export function readBootId(readFile = readFileSync) {
+  try {
+    const value = readFile("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    return value || null;
+  } catch {
+    return null;
+  }
+}
+
+/** The raw /proc/<pid>/stat text, null when the pid is gone, undefined when unknown. */
+export function readProcStat(pid, readFile = readFileSync) {
+  try {
+    return readFile(`/proc/${pid}/stat`, "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return null;
+    return undefined; // no /proc at all, or permission: cannot tell
+  }
+}
+
+/**
+ * Whether the run that owns a work dir is still alive.
+ *
+ * "alive"  — the recorded pid still exists and is still the same process.
+ * "dead"   — the pid is gone, or it belongs to a different process now
+ *            (pid reuse), or the host rebooted since the record was written.
+ * "unknown"— the platform cannot answer (no /proc); the caller then falls
+ *            back to the age guard.
+ */
+export function ownerStatus(
+  owner,
+  { readProc = readProcStat, bootId = readBootId() } = {}
+) {
+  if (!owner || typeof owner.pid !== "number" || owner.pid <= 0) return "unknown";
+  if (owner.bootId && bootId && owner.bootId !== bootId) return "dead";
+  const stat = readProc(owner.pid);
+  if (stat === undefined) return "unknown";
+  if (stat === null) return "dead";
+  if (typeof owner.startTicks === "string" && owner.startTicks) {
+    const ticks = parseStartTicks(stat);
+    if (!ticks) return "unknown";
+    if (ticks !== owner.startTicks) return "dead"; // the pid was reused
+  }
+  return "alive";
+}
+
+/** The owner record for this process, written into its work dir. */
+export function writeOwnerRecord(workDir, { now = new Date() } = {}) {
+  const record = {
+    pid: process.pid,
+    startTicks: parseStartTicks(readProcStat(process.pid) ?? "") ?? null,
+    bootId: readBootId(),
+    startedAt: now.toISOString(),
+  };
+  try {
+    writeFileSync(join(workDir, OWNER_FILE), `${JSON.stringify(record, null, 2)}\n`, {
+      mode: 0o600,
+    });
+  } catch (error) {
+    // Not being able to record the owner only means the leftovers of a killed
+    // run wait for the age guard; it must never fail the archive.
+    log(`WARNING: could not write the work-dir owner record: ${error.message}`);
+  }
+  return record;
+}
+
+/** The owner record in a work dir, or null when there is none or it is unreadable. */
+export function readOwnerRecord(workDir) {
+  try {
+    const parsed = JSON.parse(readFileSync(join(workDir, OWNER_FILE), "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Remove work dirs whose owning run is gone.
+ *
+ * The age guard alone was too slow: a run killed by an app-container
+ * replacement (UM-1683) leaves an 8.5 GB snapshot behind, and because the
+ * next attempt is another day away the bytes sat on the root filesystem for a
+ * full day — three attempts in one day left 26 GB there.  The owner record
+ * makes the question answerable: a run whose process is provably gone is
+ * reclaimable NOW, while a run that is still alive is never touched however
+ * old its dir is.
+ *
+ * The age guard stays as the fallback for a dir with no readable owner
+ * record, which is what a run from before this change leaves behind.
+ */
+export function reclaimStaleWorkDirs(
+  workDirBase,
+  { now = Date.now(), staleWorkDirMs = DEFAULTS.staleWorkDirMs, status = ownerStatus } = {}
+) {
+  mkdirSync(workDirBase, { recursive: true });
+  const staleCutoff = now - staleWorkDirMs;
+  const reclaimed = [];
+  for (const entry of readdirSync(workDirBase, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith("run-")) continue;
+    const stalePath = join(workDirBase, entry.name);
+    const owner = readOwnerRecord(stalePath);
+    let mtimeMs = null;
+    try {
+      mtimeMs = statSync(stalePath).mtimeMs;
+    } catch {
+      continue; // vanished underneath us; nothing to reclaim
+    }
+    const ownerState = owner ? status(owner) : "unknown";
+    if (ownerState === "alive") continue; // still running: never touch it
+    if (ownerState === "dead") {
+      log(`reclaiming work dir of a run that is gone: ${entry.name}`);
+      rmSync(stalePath, { recursive: true, force: true });
+      reclaimed.push(entry.name);
+      continue;
+    }
+    // No owner record, or the platform cannot say: fall back to age.
+    if (mtimeMs >= staleCutoff) continue;
+    log(`reclaiming stale work dir from a previous run: ${entry.name}`);
+    rmSync(stalePath, { recursive: true, force: true });
+    reclaimed.push(entry.name);
+  }
+  return reclaimed;
+}
+
 function log(message) {
   console.log(`[r2-weekly-archive] ${message}`);
 }
 
 function parseArgs(argv) {
-  const options = { dryRun: false, keep: null, verbose: false };
+  const options = { dryRun: false, keep: null, verbose: false, reclaimOnly: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--dry-run") options.dryRun = true;
     else if (arg === "--verbose") options.verbose = true;
+    else if (arg === "--reclaim-only") options.reclaimOnly = true;
     else if (arg === "--keep") {
       const value = Number(argv[i + 1]);
       if (!Number.isInteger(value) || value < 1) {
@@ -534,23 +681,10 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
   const startedAt = new Date();
 
   // Reclaim work dirs abandoned by a killed run first, before anything can
-  // throw.  A SIGKILLed run leaves a multi-GB snapshot behind (UM-1682), and a
-  // week that cannot archive is exactly the week in which nothing else will
-  // clean it up.  The age guard keeps this from deleting the dir of an
-  // overlapping invocation, which is still being written to.
-  mkdirSync(config.workDirBase, { recursive: true });
-  const staleCutoff = Date.now() - DEFAULTS.staleWorkDirMs;
-  for (const entry of readdirSync(config.workDirBase, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith("run-")) continue;
-    const stalePath = join(config.workDirBase, entry.name);
-    try {
-      if (statSync(stalePath).mtimeMs >= staleCutoff) continue;
-    } catch {
-      continue; // vanished underneath us; nothing to reclaim
-    }
-    log(`reclaiming stale work dir from a previous run: ${entry.name}`);
-    rmSync(stalePath, { recursive: true, force: true });
-  }
+  // throw.  A SIGKILLed run leaves a multi-GB snapshot behind (UM-1682,
+  // UM-1683), and a week that cannot archive is exactly the week in which
+  // nothing else will clean it up.
+  reclaimStaleWorkDirs(config.workDirBase);
 
   if (config.missing.length > 0) {
     throw new Error(
@@ -570,6 +704,9 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
   }
 
   const workDir = mkdtempSync(join(config.workDirBase, "run-"));
+  // Record the owner before the heavy work starts, so a run that is killed
+  // mid-snapshot is recognised as dead by the next sweep (UM-1683).
+  writeOwnerRecord(workDir);
   const snapshotPath = join(workDir, "snapshot.db");
   const compressedPath = join(workDir, "snapshot.db.gz");
   const restoredPath = join(workDir, "verify.db");
@@ -766,7 +903,26 @@ const isMain =
   Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   const argv = process.argv.slice(2);
-  if (needsInfisicalReexec(process.env)) {
+  if (parseArgs(argv).reclaimOnly) {
+    // Sweep only: reclaim work dirs of runs that are gone, then exit.  This
+    // needs no credential, no database and no network, so it can run on a
+    // short schedule (UM-1683).  Without it, a run killed by an app-container
+    // replacement leaves its snapshot on the root filesystem until the next
+    // weekly attempt.
+    try {
+      const config = resolveArchiveConfig(process.env);
+      const reclaimed = reclaimStaleWorkDirs(config.workDirBase);
+      log(
+        reclaimed.length
+          ? `reclaimed ${reclaimed.length} abandoned work dir(s): ${reclaimed.join(", ")}`
+          : "no abandoned work dirs to reclaim"
+      );
+      process.exitCode = 0;
+    } catch (error) {
+      log(`FAILED: could not reclaim work dirs: ${error.message}`);
+      process.exitCode = 1;
+    }
+  } else if (needsInfisicalReexec(process.env)) {
     // Re-run through the same injector the container entrypoint uses.  The
     // guard in the child's env stops a second hand-off, so a grant that truly
     // lacks the keys still ends in credentials_missing rather than a fork loop.

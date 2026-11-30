@@ -34,6 +34,11 @@ import {
   infisicalBootstrapPresent,
   isManagedArchiveKey,
   needsInfisicalReexec,
+  ownerStatus,
+  parseStartTicks,
+  readBootId,
+  readProcStat,
+  reclaimStaleWorkDirs,
   resolveArchiveConfig,
   runArchive,
   selectPruneTargets,
@@ -708,6 +713,135 @@ await test("an abandoned work dir is reclaimed even when the credentials are mis
     assert.ok(
       !existsSync(orphan),
       "the abandoned work dir must be reclaimed even on a week that cannot archive"
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --------------------------------------------------- owner-liveness reclaim --
+
+await test("a work dir whose owner is gone is reclaimed even when it is young", async () => {
+  // UM-1683: three archive attempts killed by an app-container replacement
+  // left 26 GB on the root filesystem, because the age guard meant a
+  // same-day attempt could not reclaim them.  The owner record makes the
+  // question answerable without waiting a day.
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-dead-owner-"));
+  try {
+    const workDirBase = join(dir, "work");
+    const dead = join(workDirBase, "run-dead");
+    mkdirSync(dead, { recursive: true });
+    writeFileSync(join(dead, "snapshot.db"), "the multi-GB snapshot a killed run left behind");
+    writeFileSync(
+      join(dead, "owner.json"),
+      JSON.stringify({ pid: 4242, startTicks: "999", bootId: "boot-a", startedAt: "2026-11-30T00:00:00.000Z" })
+    );
+    // Fresh, not a day old: only the owner check can reclaim this.
+    const justNow = new Date();
+    utimesSync(dead, justNow, justNow);
+
+    const reclaimed = reclaimStaleWorkDirs(workDirBase, {
+      status: () => "dead",
+    });
+    assert.deepEqual(reclaimed, ["run-dead"]);
+    assert.ok(!existsSync(dead), "a dead owner's work dir must be reclaimed at once");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("a work dir whose owner is alive is never reclaimed, however old it is", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-live-owner-"));
+  try {
+    const workDirBase = join(dir, "work");
+    const live = join(workDirBase, "run-live");
+    mkdirSync(live, { recursive: true });
+    writeFileSync(join(live, "owner.json"), JSON.stringify({ pid: 7, startTicks: "1", bootId: "boot-a" }));
+    const longAgo = new Date(Date.now() - 30 * DAY_MS);
+    utimesSync(live, longAgo, longAgo);
+
+    const reclaimed = reclaimStaleWorkDirs(workDirBase, { status: () => "alive" });
+    assert.deepEqual(reclaimed, []);
+    assert.ok(existsSync(live), "a running invocation's work dir must never be deleted");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("a work dir with no owner record still waits for the age guard", async () => {
+  // A dir written by a run from before this change has no owner record; the
+  // age guard remains the only safe signal for it.
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-no-owner-"));
+  try {
+    const workDirBase = join(dir, "work");
+    const young = join(workDirBase, "run-young");
+    mkdirSync(young, { recursive: true });
+    const justNow = new Date();
+    utimesSync(young, justNow, justNow);
+
+    assert.deepEqual(reclaimStaleWorkDirs(workDirBase, { status: () => "unknown" }), []);
+    assert.ok(existsSync(young), "an ownerless young dir must be left alone");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A /proc/<pid>/stat line whose field 22 (starttime) is `startTime`.  The
+ * command name is parenthesised and may contain spaces, so the fields after
+ * the LAST ')' are what count.
+ */
+function fakeProcStat(startTime) {
+  const fields = ["S", ...Array.from({ length: 18 }, (_, i) => String(i + 1)), startTime, "21"];
+  return `4242 (node) ${fields.join(" ")}`;
+}
+
+await test("ownerStatus reads a dead owner as dead and a live one as alive", async () => {
+  const self = { pid: process.pid, startTicks: parseStartTicks(readProcStat(process.pid) ?? "") };
+  assert.equal(ownerStatus(self, { readProc: () => readProcStat(process.pid) ?? null }), "alive");
+  assert.equal(
+    ownerStatus({ pid: 999999, startTicks: "1" }, { readProc: () => null }),
+    "dead",
+    "a pid that no longer exists means the run is gone"
+  );
+  assert.equal(
+    ownerStatus({ pid: 4242, startTicks: "111" }, { readProc: () => fakeProcStat("222") }),
+    "dead",
+    "a reused pid is not the original run"
+  );
+  assert.equal(
+    ownerStatus({ pid: 4242, startTicks: "111", bootId: "old-boot" }, { bootId: "new-boot" }),
+    "dead",
+    "a record from before a reboot cannot describe a live run"
+  );
+  assert.equal(
+    ownerStatus({ pid: 4242 }, { readProc: () => undefined }),
+    "unknown",
+    "a platform that cannot answer must not be read as dead"
+  );
+});
+
+await test("the reclaim-only mode sweeps abandoned dirs without a credential", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-reclaim-only-"));
+  try {
+    const workDirBase = join(dir, "work");
+    const dead = join(workDirBase, "run-dead");
+    mkdirSync(dead, { recursive: true });
+    writeFileSync(join(dead, "owner.json"), JSON.stringify({ pid: 999999, startTicks: "1" }));
+    const scriptPath = fileURLToPath(new URL("./ops/r2-weekly-archive.mjs", import.meta.url));
+    const child = spawnSync(process.execPath, [scriptPath, "--reclaim-only"], {
+      env: {
+        R2_ARCHIVE_WORK_DIR: workDirBase,
+        R2_ARCHIVE_DB_PATH: join(dir, "prod.db"),
+        R2_ARCHIVE_STATUS_PATH: join(dir, "status.json"),
+      },
+      encoding: "utf8",
+    });
+    assert.equal(child.status, 0, `reclaim-only must succeed: ${child.stderr}`);
+    assert.ok(!existsSync(dead), "the dead owner's work dir must be gone");
+    assert.ok(
+      !existsSync(join(dir, "status.json")),
+      "a sweep must not write an archive receipt; it did not archive"
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

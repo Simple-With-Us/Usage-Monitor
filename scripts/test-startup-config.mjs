@@ -214,6 +214,23 @@ try {
       "startup wrapper must run backup, subscription-link audit, then migrate-safe"
     );
   }
+  // UM-1683: the weekly R2 archive runs inside this container, so a container
+  // replacement mid-run kills it and leaves its multi-GB snapshot in the data
+  // volume.  The startup wrapper reclaims those dirs, and it must do so
+  // BEFORE the migration step, while the volume still has room for it.
+  const reclaimIndex = startupSource.indexOf(
+    'node "${REPO_ROOT}/scripts/ops/r2-weekly-archive.mjs" --reclaim-only'
+  );
+  if (reclaimIndex < 0) {
+    throw new Error(
+      "start-with-litestream.sh must reclaim abandoned R2 archive work dirs at startup (UM-1683)"
+    );
+  }
+  if (reclaimIndex >= migrationIndex) {
+    throw new Error(
+      "the R2 archive work-dir reclaim must run before migrate-safe, while the volume still has room"
+    );
+  }
 
   expectStatus("disabled backup", run(), 0);
   expectStatus(
