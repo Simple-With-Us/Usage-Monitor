@@ -444,5 +444,10 @@ jobs:
         # Full lockfile via audit-ci; GHSA-vfj7-8cjw-p6xm is allowlisted in audit-ci.jsonc (2026-10-05).
         run: npm run test:audit-ci
 
+      # The server-side gate runner (UM-1681): it must read the same verify
+      # chain and drop only the two steps the fleet server cannot run.
+      - name: Test the server-side verify gate
+        run: npm run test:verify-server
+
       - name: Production build
         run: npm run build
