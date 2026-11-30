@@ -8,7 +8,15 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  existsSync,
+  readFileSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -604,6 +612,102 @@ await test("a docker-exec-shaped run re-execs through the injector exactly once"
     assert.ok(
       !existsSync(join(dir, "status.json")),
       "a handled hand-off must not write a credential-failure receipt"
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("a failed injector writes a failure receipt instead of leaving the last success", () => {
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-injector-fail-"));
+  try {
+    const statusPath = join(dir, "status.json");
+    // The receipt a previous week left behind: the stale green that used to
+    // survive a failed injector.
+    writeFileSync(
+      statusPath,
+      JSON.stringify({ ok: true, key: "weekly/prod-old.db.gz", completedAt: "2026-11-15T05:00:00.000Z" })
+    );
+    const stubRunner = join(dir, "stub-infisical-run.mjs");
+    writeFileSync(stubRunner, ["process.exit(2);"].join("\n"));
+    const env = {
+      PATH: process.env.PATH,
+      INFISICAL_CLIENT_ID: "id",
+      INFISICAL_CLIENT_SECRET: "sec",
+      R2_ARCHIVE_INFISICAL_RUNNER: stubRunner,
+      R2_ARCHIVE_STATUS_PATH: statusPath,
+    };
+    const scriptPath = fileURLToPath(new URL("./ops/r2-weekly-archive.mjs", import.meta.url));
+    const child = spawnSync(process.execPath, [scriptPath, "--dry-run"], { env, encoding: "utf8" });
+    assert.notEqual(child.status, 0, "a failed injector must not exit zero");
+    const receipt = JSON.parse(readFileSync(statusPath, "utf8"));
+    assert.equal(receipt.ok, false, "the stale success must not survive a failed injector");
+    assert.equal(receipt.reason, "injector_failed");
+    assert.ok(receipt.checkedAt, "the failure receipt carries its own timestamp");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("a child that writes its own receipt keeps its precise reason", () => {
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-child-receipt-"));
+  try {
+    const statusPath = join(dir, "status.json");
+    const stubRunner = join(dir, "stub-infisical-run.mjs");
+    writeFileSync(
+      stubRunner,
+      [
+        'import { writeFileSync } from "node:fs";',
+        'writeFileSync(process.env.R2_ARCHIVE_STATUS_PATH, JSON.stringify({ ok: false, reason: "credentials_missing", checkedAt: new Date().toISOString() }));',
+        "process.exit(1);",
+      ].join("\n")
+    );
+    const env = {
+      PATH: process.env.PATH,
+      INFISICAL_CLIENT_ID: "id",
+      INFISICAL_CLIENT_SECRET: "sec",
+      R2_ARCHIVE_INFISICAL_RUNNER: stubRunner,
+      R2_ARCHIVE_STATUS_PATH: statusPath,
+    };
+    const scriptPath = fileURLToPath(new URL("./ops/r2-weekly-archive.mjs", import.meta.url));
+    const child = spawnSync(process.execPath, [scriptPath, "--dry-run"], { env, encoding: "utf8" });
+    assert.notEqual(child.status, 0);
+    const receipt = JSON.parse(readFileSync(statusPath, "utf8"));
+    assert.equal(
+      receipt.reason,
+      "credentials_missing",
+      "the child's own reason is more precise and must survive the hand-off"
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("an abandoned work dir is reclaimed even when the credentials are missing", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-orphan-"));
+  try {
+    const workDirBase = join(dir, "work");
+    const orphan = join(workDirBase, "run-orphan");
+    mkdirSync(orphan, { recursive: true });
+    writeFileSync(join(orphan, "snapshot.db"), "the multi-GB snapshot a killed run left behind");
+    const threeDaysAgo = new Date(Date.now() - 3 * DAY_MS);
+    utimesSync(orphan, threeDaysAgo, threeDaysAgo);
+
+    await assert.rejects(
+      () =>
+        runArchive({
+          env: {
+            R2_ARCHIVE_DB_PATH: join(dir, "prod.db"),
+            R2_ARCHIVE_WORK_DIR: workDirBase,
+            R2_ARCHIVE_STATUS_PATH: join(dir, "status.json"),
+          },
+          argv: [],
+        }),
+      /missing R2 archive credentials/
+    );
+    assert.ok(
+      !existsSync(orphan),
+      "the abandoned work dir must be reclaimed even on a week that cannot archive"
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

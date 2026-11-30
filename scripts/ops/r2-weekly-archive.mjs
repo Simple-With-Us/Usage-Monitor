@@ -44,6 +44,7 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   renameSync,
   rmSync,
   statSync,
@@ -312,6 +313,15 @@ async function gzipFile(source, destination) {
   await pipeline(createReadStream(source), createGzip({ level: 9 }), createWriteStream(destination));
 }
 
+/** The receipt as it stands on disk, or null when there is none. */
+function readStatusFile(statusPath) {
+  try {
+    return readFileSync(statusPath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
 function writeStatus(statusPath, payload) {
   try {
     const partial = `${statusPath}.partial`;
@@ -523,6 +533,25 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
   const config = resolveArchiveConfig(env, { keep: options.keep });
   const startedAt = new Date();
 
+  // Reclaim work dirs abandoned by a killed run first, before anything can
+  // throw.  A SIGKILLed run leaves a multi-GB snapshot behind (UM-1682), and a
+  // week that cannot archive is exactly the week in which nothing else will
+  // clean it up.  The age guard keeps this from deleting the dir of an
+  // overlapping invocation, which is still being written to.
+  mkdirSync(config.workDirBase, { recursive: true });
+  const staleCutoff = Date.now() - DEFAULTS.staleWorkDirMs;
+  for (const entry of readdirSync(config.workDirBase, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith("run-")) continue;
+    const stalePath = join(config.workDirBase, entry.name);
+    try {
+      if (statSync(stalePath).mtimeMs >= staleCutoff) continue;
+    } catch {
+      continue; // vanished underneath us; nothing to reclaim
+    }
+    log(`reclaiming stale work dir from a previous run: ${entry.name}`);
+    rmSync(stalePath, { recursive: true, force: true });
+  }
+
   if (config.missing.length > 0) {
     throw new Error(
       `missing R2 archive credentials: ${config.missing.join(", ")}. ` +
@@ -540,22 +569,6 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
     throw new Error(`database not found at ${config.dbPath}`);
   }
 
-  mkdirSync(config.workDirBase, { recursive: true });
-  // Reclaim work dirs abandoned by a killed run before claiming a new one. The
-  // age guard keeps this from deleting the dir of an overlapping invocation,
-  // which is still being written to.
-  const staleCutoff = Date.now() - DEFAULTS.staleWorkDirMs;
-  for (const entry of readdirSync(config.workDirBase, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith("run-")) continue;
-    const stalePath = join(config.workDirBase, entry.name);
-    try {
-      if (statSync(stalePath).mtimeMs >= staleCutoff) continue;
-    } catch {
-      continue; // vanished underneath us; nothing to reclaim
-    }
-    log(`reclaiming stale work dir from a previous run: ${entry.name}`);
-    rmSync(stalePath, { recursive: true, force: true });
-  }
   const workDir = mkdtempSync(join(config.workDirBase, "run-"));
   const snapshotPath = join(workDir, "snapshot.db");
   const compressedPath = join(workDir, "snapshot.db.gz");
@@ -765,20 +778,38 @@ if (isMain) {
     log(
       `archive credentials absent from this process; re-running through the Infisical injector (${plan.runner})`
     );
+    const statusPath = resolveArchiveConfig().statusPath;
+    const receiptBefore = readStatusFile(statusPath);
     const child = spawnSync(plan.command, plan.args, {
       stdio: "inherit",
       env: plan.env,
     });
     if (child.error) {
       log(`FAILED: could not start the Infisical injector: ${child.error.code || child.error.message}`);
-      writeStatus(resolveArchiveConfig().statusPath, {
+      writeStatus(statusPath, {
         ok: false,
         reason: "credentials_missing",
         checkedAt: new Date().toISOString(),
       });
       process.exitCode = 1;
-    } else {
+    } else if (child.status !== 0) {
+      const detail = child.status === null ? `signal ${child.signal ?? "unknown"}` : `status ${child.status}`;
+      log(`FAILED: the Infisical injector did not complete the archive (${detail})`);
+      // The child writes its own receipt whenever the archive itself fails, and
+      // that receipt carries the precise reason.  Write one here only when the
+      // child wrote nothing at all, so a failed injector cannot leave the
+      // previous week's `ok: true` in place and keep `r2Historic` green until
+      // the stale-archive gate flips it with the wrong reason.
+      if (readStatusFile(statusPath) === receiptBefore) {
+        writeStatus(statusPath, {
+          ok: false,
+          reason: "injector_failed",
+          checkedAt: new Date().toISOString(),
+        });
+      }
       process.exitCode = child.status ?? 1;
+    } else {
+      process.exitCode = 0;
     }
   } else {
     try {

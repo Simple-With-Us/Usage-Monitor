@@ -66,18 +66,30 @@ only when, the archive keys are absent but a bootstrap identity is present:
   injector also writes that receipt rather than inventing a success. 
 - A handled hand-off writes **no** status file, so a healthy hand-off cannot be mistaken
   for a credential failure in the window before the child finishes. 
+- The child writes the receipt when the archive itself fails, so the hand-off
+  writes one only when the child wrote nothing at all.  A broken injector
+  therefore cannot leave the previous week's `ok: true` in place and keep
+  `r2Historic` green until the stale-archive gate flips it with the wrong
+  reason; the receipt it writes says `injector_failed`.
+- The work dir a killed run leaves behind is reclaimed before the credential
+  check, so a multi-GB orphan is cleaned even on a week that cannot archive
+  (UM-1682).
 
-No host cron edit and no Coolify environment change are required: the deployed image
-carries the fix, and the existing `docker exec` line starts resolving credentials on its
-next run.  An operator who wants the old fail-fast behaviour inside a shell can set
-`R2_ARCHIVE_INFISICAL_REEXEC_DISABLE=1`. 
+The deployed image carries the fix, and the existing `docker exec` line starts
+resolving credentials on its next run.  This is not yet proven on the host: the
+2026-11-28 scheduled run still failed with `missing R2 archive credentials` and
+left its work directory behind (UM-1682), which is what this fix has to answer.
+An operator who wants the old fail-fast behaviour inside a shell can set
+`R2_ARCHIVE_INFISICAL_REEXEC_DISABLE=1`.
 
 ## Verification actually run
 
-- `node scripts/test-r2-weekly-archive.mjs` — **36 passed, 0 failed**: the 29 existing
-  cases plus 7 new ones (keys present, identity only, no identity, guard loop, opt-out,
-  argv forwarding, and an end-to-end run against a stub injector proving the hand-off
-  happens once, carries `--dry-run`, and writes no failure receipt). 
+- `node scripts/test-r2-weekly-archive.mjs` — **39 passed, 0 failed**: the 29 existing
+  cases plus 10 new ones (keys present, identity only, no identity, guard loop, opt-out,
+  argv forwarding, an end-to-end run against a stub injector proving the hand-off
+  happens once, carries `--dry-run`, and writes no failure receipt, a failed injector
+  writing its own `injector_failed` receipt, a child receipt keeping its precise
+  reason, and an abandoned work dir reclaimed even without credentials).
 - Live probe inside the running container against the patched script, booleans only:
   `{"phase":"plain","bootstrapPresent":true,"missingCount":3,"needsReexec":true}` and
   `{"phase":"injected","missingCount":0,"needsReexec":false}`, where the injector the
@@ -100,8 +112,10 @@ next run.  An operator who wants the old fail-fast behaviour inside a shell can
 
 ## Follow-ups
 
-1.  Confirm the next scheduled run — Saturday 2026-11-28 11:00pm — writes `ok: true` with a
-   fresh `weekly/prod-*.db.gz` key, and that `r2Historic` turns green on `/api/ready`. 
+1. Confirm the next scheduled run writes `ok: true` with a fresh `weekly/prod-*.db.gz`
+   key, and that `r2Historic` turns green on `/api/ready`.  The 2026-11-28 run did
+   not: it logged `missing R2 archive credentials` and left its work directory behind
+   (UM-1682).
 2.  If the container is ever recreated with a bootstrap identity that cannot read `/`, the
    receipt stays `credentials_missing` and an operator runs the job by hand through
    `docker exec ... node /app/scripts/infisical-run.mjs -- node
