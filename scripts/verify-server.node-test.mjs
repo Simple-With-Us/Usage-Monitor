@@ -5,11 +5,26 @@
 // prints each dropped step with its reason.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
-import { SKIPPED, formatPlan, plan, readChain, stepArgv, stepName } from "./verify-server.mjs";
+import {
+  SKIPPED,
+  formatHeader,
+  formatPlan,
+  plan,
+  readChain,
+  stepArgv,
+  stepName,
+} from "./verify-server.mjs";
 
-const ROOT = new URL("..", import.meta.url).pathname;
+// fileURLToPath, not `new URL(...).pathname`: the pathname keeps the URL
+// percent-encoding, so a checkout path containing a space, "#", "?" or "%"
+// would resolve to a directory that does not exist.
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 test("the plan covers the verify chain exactly once, in order", () => {
   const chain = readChain(ROOT);
@@ -76,4 +91,40 @@ test("an unknown step name is refused rather than ignored", () => {
     encoding: "utf8",
   });
   assert.equal(result.status, 2);
+});
+
+test("a package.json without a verify chain is refused, not silently empty", () => {
+  const dir = mkdtempSync(join(tmpdir(), "verify-server-fixture-"));
+  try {
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { build: "next build" } }));
+    assert.throws(() => readChain(dir), /verify/);
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: { verify: "   " } }));
+    assert.throws(() => readChain(dir), /verify/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the default run header names every skipped step with its reason and Linear id", () => {
+  const header = formatHeader(plan(ROOT));
+  for (const entry of plan(ROOT).filter((item) => item.skipped)) {
+    assert.ok(header.includes(entry.step), `the header names ${entry.step}`);
+    assert.ok(header.includes(entry.reason), "the header prints the reason");
+  }
+  assert.match(header, /UM-1681/);
+});
+
+test("the runner still runs when the checkout is reached through a symlink", () => {
+  const dir = mkdtempSync(join(tmpdir(), "verify-server-symlink-"));
+  try {
+    symlinkSync(ROOT, join(dir, "repo"), "dir");
+    const result = spawnSync(process.execPath, [join(dir, "repo", "scripts", "verify-server.mjs"), "--list"], {
+      cwd: dir,
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /SKIPPED\s+npm run test:backup-concurrent-startup/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

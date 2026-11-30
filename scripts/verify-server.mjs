@@ -21,10 +21,11 @@
 //
 // A green run here is a server-side pre-flight, never a substitute for CI.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -51,12 +52,27 @@ export function stepArgv(step) {
   return [step.replace(/^npm /, "")];
 }
 
+/**
+ * The package.json shape this runner depends on.  The verify chain is the
+ * authority for what CI runs, so a renamed or emptied `scripts.verify` must
+ * fail loudly here rather than turn the gate into a silent pass.
+ */
+const PackageJson = z
+  .object({ scripts: z.object({ verify: z.string().min(1) }).passthrough() })
+  .passthrough();
+
 export function readChain(root = ROOT) {
-  const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  return String(pkg.scripts?.verify ?? "")
+  const pkg = PackageJson.parse(
+    JSON.parse(readFileSync(join(root, "package.json"), "utf8")),
+  );
+  const steps = pkg.scripts.verify
     .split("&&")
     .map((part) => part.trim())
     .filter(Boolean);
+  if (steps.length === 0) {
+    throw new Error("package.json has no scripts.verify chain");
+  }
+  return steps;
 }
 
 /** The plan: every chain step, with the skipped ones marked and kept in order. */
@@ -79,6 +95,19 @@ export function formatPlan(entries) {
     }
   }
   return lines.join("\n");
+}
+
+/** The header a default run prints: the plan's skipped steps, with their reasons. */
+export function formatHeader(entries) {
+  const skipped = entries.filter((entry) => entry.skipped);
+  return [
+    "Usage Monitor server-side gate.",
+    skipped.length
+      ? `Skipped by name, with the reason:\n${formatPlan(skipped)}`
+      : "No step is skipped.",
+    "CI on ubuntu-latest remains the authority for the skipped steps and for the full gate.",
+    "",
+  ].join("\n");
 }
 
 function runStep(entry) {
@@ -111,7 +140,13 @@ export function main(argv) {
     );
     return 0;
   }
-  const entries = plan(ROOT, { withSkipped: args.includes("--with-skipped") });
+  let entries;
+  try {
+    entries = plan(ROOT, { withSkipped: args.includes("--with-skipped") });
+  } catch (error) {
+    process.stderr.write(`the verify chain could not be read: ${error.message}\n`);
+    return 1;
+  }
   if (args.includes("--list")) {
     process.stdout.write(formatPlan(entries) + "\n");
     return 0;
@@ -126,17 +161,7 @@ export function main(argv) {
     }
     return runStep(entry);
   }
-  const skipped = entries.filter((entry) => entry.skipped);
-  process.stdout.write(
-    [
-      "Usage Monitor server-side gate.",
-      skipped.length
-        ? `Skipped by name, with the reason: ${skipped.map((entry) => entry.name).join(", ")}.`
-        : "No step is skipped.",
-      "CI on ubuntu-latest remains the authority for the skipped steps and for the full gate.",
-      "",
-    ].join("\n"),
-  );
+  process.stdout.write(formatHeader(entries));
   for (const entry of entries) {
     if (entry.skipped) continue;
     const status = runStep(entry);
@@ -149,7 +174,20 @@ export function main(argv) {
   return 0;
 }
 
-const invokedDirectly = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+// Compare realpath-resolved paths: a checkout reached through a symlink would
+// otherwise look "not directly invoked", and the gate would exit 0 having run
+// nothing.  Fall back to the literal comparison when realpath is unavailable.
+const invokedDirectly =
+  Boolean(process.argv[1]) &&
+  (() => {
+    try {
+      return (
+        realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])
+      );
+    } catch {
+      return fileURLToPath(import.meta.url) === process.argv[1];
+    }
+  })();
 if (invokedDirectly) {
   process.exitCode = main(process.argv.slice(2));
 }

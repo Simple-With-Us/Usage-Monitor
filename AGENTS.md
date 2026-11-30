@@ -569,7 +569,11 @@ the server: it reads this same `verify` chain, drops exactly those two steps by 
 prints each one with its reason, and runs the rest in the same order.  A green
 `npm run verify:server` is a server-side pre-flight, never a substitute for CI, and
 neither step's assertion may be weakened to make it pass.  The runbook is
-`docs/runbooks/server-verify-gate.md`.
+`docs/runbooks/server-verify-gate.md`.  Put the pinned Node 24 runtime first on
+`PATH` before running it
+(`export PATH="/mnt/fleet-extra/apps/cli/cursor/current:$PATH"`), because the chain's
+first step asserts the running interpreter and the fleet server's default `node` is v22
+(UM-1662).
 
 **Every gate in the `verify` script needs a matching step in `.github/workflows/ci.yml`,
 in the same PR.**  A `test:*` script that is in `npm run verify` but has no CI step gates

@@ -8,6 +8,24 @@ three bad choices: trust CI alone, skip two steps silently, or watch the gate ha
 The supported answer is a runner that reads the same chain, drops exactly those two
 steps by name, says so out loud, and runs everything else in the same order.
 
+## Before you start: the Node runtime
+
+The first step of the chain is `npm run test:node-runtime`, and it asserts the running
+interpreter against the pinned floor in `package.json` (`>=24.14.0 <25`).  The fleet
+server's default `node` is v22, so on that host the gate stops at step 1 with a runtime
+mismatch.  That is the host's shape rather than a product defect (UM-1662), and the fix
+is to put the pinned runtime first on `PATH`:
+
+```bash
+export PATH="/mnt/fleet-extra/apps/cli/cursor/current:$PATH"
+node --version   # v24.22.1
+```
+
+A dependency tree installed under v22 also fails under Node 24, because a native module
+built for the other runtime carries the wrong ABI, so install the dependencies under the
+pinned runtime too.  Without the `PATH` line, the first non-zero step of the gate reads
+like a broken change instead of a host precondition.
+
 ## The two steps the fleet server cannot run
 
 | Step | What happens on the fleet server | Why it is the host, not the code |
