@@ -44,6 +44,7 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
+  readFileSync,
   renameSync,
   rmSync,
   statSync,
@@ -51,7 +52,8 @@ import {
 } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createGunzip, createGzip } from "node:zlib";
 import { Readable, Transform } from "node:stream";
@@ -160,6 +162,69 @@ export function resolveArchiveConfig(env = process.env, overrides = {}) {
   };
 }
 
+/**
+ * Credential bootstrap for processes that did NOT come through the container
+ * entrypoint (2026-11-25).
+ *
+ * `scripts/start-with-infisical.sh` injects the project's secrets into the app's
+ * own process tree.  A `docker exec` into the same container does not inherit
+ * them: it gets only the container-config env, i.e. the Infisical bootstrap
+ * identity, never `R2_ARCHIVE_*`.  The host cron therefore ran this job with no
+ * archive credentials while the app itself was perfectly configured, and the
+ * weekly second-vendor DR copy silently stopped (receipt: `credentials_missing`
+ * written by the 2026-11-20 run).
+ *
+ * So when the archive credentials are absent but a bootstrap identity IS
+ * present, re-run this same command through `scripts/infisical-run.mjs` — the
+ * exact injector the entrypoint uses.  One re-exec only, guarded by an env flag,
+ * so a genuinely missing grant still fails honestly instead of looping.
+ */
+export const INFISICAL_REEXEC_GUARD = "R2_ARCHIVE_INFISICAL_REEXEC";
+
+/** True when this process can reach Infisical on its own. Mirrors start-with-infisical.sh. */
+export function infisicalBootstrapPresent(env = process.env) {
+  const single = (env.INFISICAL_UM_READ_TOKEN || env.INFISICAL_TOKEN || "").trim();
+  if (single) return true;
+  const id = (env.INFISICAL_CLIENT_ID || env.INFISICAL_UM_CLIENT_ID || "").trim();
+  const secret = (env.INFISICAL_CLIENT_SECRET || env.INFISICAL_UM_CLIENT_SECRET || "").trim();
+  return Boolean(id && secret);
+}
+
+/**
+ * Whether the entrypoint should hand off to the Infisical injector before
+ * classifying this run as a credential failure.  Pure and exported so the
+ * decision is unit-tested rather than inferred from a morning's cron log.
+ */
+export function needsInfisicalReexec(env = process.env) {
+  if ((env[INFISICAL_REEXEC_GUARD] || "").trim() === "1") return false;
+  if ((env.R2_ARCHIVE_INFISICAL_REEXEC_DISABLE || "").trim() === "1") return false;
+  if (resolveArchiveConfig(env).missing.length === 0) return false;
+  return infisicalBootstrapPresent(env);
+}
+
+/**
+ * The exact re-exec command, kept separate from the spawn so a test can assert
+ * the argv and environment without running Infisical.
+ */
+export function buildInfisicalReexec({
+  env = process.env,
+  argv = [],
+  scriptPath,
+  execPath = process.execPath,
+  runnerPath,
+} = {}) {
+  const runner =
+    (env.R2_ARCHIVE_INFISICAL_RUNNER || "").trim() ||
+    runnerPath ||
+    join(dirname(dirname(scriptPath)), "infisical-run.mjs");
+  return {
+    command: execPath,
+    args: [runner, "--", execPath, scriptPath, ...argv],
+    env: { ...env, [INFISICAL_REEXEC_GUARD]: "1" },
+    runner,
+  };
+}
+
 /** `weekly/prod-2026-08-12T09-48-45Z.db.gz` — lexically sortable == chronological. */
 export function archiveKeyFor(prefix, now = new Date()) {
   const stamp = now.toISOString().replace(/\.\d{3}Z$/, "Z").replace(/[:]/g, "-");
@@ -246,6 +311,15 @@ async function snapshotDatabase(dbPath, destination, ratePages) {
 
 async function gzipFile(source, destination) {
   await pipeline(createReadStream(source), createGzip({ level: 9 }), createWriteStream(destination));
+}
+
+/** The receipt as it stands on disk, or null when there is none. */
+function readStatusFile(statusPath) {
+  try {
+    return readFileSync(statusPath, "utf8");
+  } catch {
+    return null;
+  }
 }
 
 function writeStatus(statusPath, payload) {
@@ -459,6 +533,25 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
   const config = resolveArchiveConfig(env, { keep: options.keep });
   const startedAt = new Date();
 
+  // Reclaim work dirs abandoned by a killed run first, before anything can
+  // throw.  A SIGKILLed run leaves a multi-GB snapshot behind (UM-1682), and a
+  // week that cannot archive is exactly the week in which nothing else will
+  // clean it up.  The age guard keeps this from deleting the dir of an
+  // overlapping invocation, which is still being written to.
+  mkdirSync(config.workDirBase, { recursive: true });
+  const staleCutoff = Date.now() - DEFAULTS.staleWorkDirMs;
+  for (const entry of readdirSync(config.workDirBase, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith("run-")) continue;
+    const stalePath = join(config.workDirBase, entry.name);
+    try {
+      if (statSync(stalePath).mtimeMs >= staleCutoff) continue;
+    } catch {
+      continue; // vanished underneath us; nothing to reclaim
+    }
+    log(`reclaiming stale work dir from a previous run: ${entry.name}`);
+    rmSync(stalePath, { recursive: true, force: true });
+  }
+
   if (config.missing.length > 0) {
     throw new Error(
       `missing R2 archive credentials: ${config.missing.join(", ")}. ` +
@@ -476,22 +569,6 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
     throw new Error(`database not found at ${config.dbPath}`);
   }
 
-  mkdirSync(config.workDirBase, { recursive: true });
-  // Reclaim work dirs abandoned by a killed run before claiming a new one. The
-  // age guard keeps this from deleting the dir of an overlapping invocation,
-  // which is still being written to.
-  const staleCutoff = Date.now() - DEFAULTS.staleWorkDirMs;
-  for (const entry of readdirSync(config.workDirBase, { withFileTypes: true })) {
-    if (!entry.isDirectory() || !entry.name.startsWith("run-")) continue;
-    const stalePath = join(config.workDirBase, entry.name);
-    try {
-      if (statSync(stalePath).mtimeMs >= staleCutoff) continue;
-    } catch {
-      continue; // vanished underneath us; nothing to reclaim
-    }
-    log(`reclaiming stale work dir from a previous run: ${entry.name}`);
-    rmSync(stalePath, { recursive: true, force: true });
-  }
   const workDir = mkdtempSync(join(config.workDirBase, "run-"));
   const snapshotPath = join(workDir, "snapshot.db");
   const compressedPath = join(workDir, "snapshot.db.gz");
@@ -688,16 +765,64 @@ export function classifyFailure(error) {
 const isMain =
   Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
-  try {
-    await runArchive({ argv: process.argv.slice(2) });
-  } catch (error) {
-    log(`FAILED: ${error.message}`);
-    const config = resolveArchiveConfig();
-    writeStatus(config.statusPath, {
-      ok: false,
-      reason: classifyFailure(error),
-      checkedAt: new Date().toISOString(),
+  const argv = process.argv.slice(2);
+  if (needsInfisicalReexec(process.env)) {
+    // Re-run through the same injector the container entrypoint uses.  The
+    // guard in the child's env stops a second hand-off, so a grant that truly
+    // lacks the keys still ends in credentials_missing rather than a fork loop.
+    const plan = buildInfisicalReexec({
+      env: process.env,
+      argv,
+      scriptPath: fileURLToPath(import.meta.url),
     });
-    process.exitCode = 1;
+    log(
+      `archive credentials absent from this process; re-running through the Infisical injector (${plan.runner})`
+    );
+    const statusPath = resolveArchiveConfig().statusPath;
+    const receiptBefore = readStatusFile(statusPath);
+    const child = spawnSync(plan.command, plan.args, {
+      stdio: "inherit",
+      env: plan.env,
+    });
+    if (child.error) {
+      log(`FAILED: could not start the Infisical injector: ${child.error.code || child.error.message}`);
+      writeStatus(statusPath, {
+        ok: false,
+        reason: "credentials_missing",
+        checkedAt: new Date().toISOString(),
+      });
+      process.exitCode = 1;
+    } else if (child.status !== 0) {
+      const detail = child.status === null ? `signal ${child.signal ?? "unknown"}` : `status ${child.status}`;
+      log(`FAILED: the Infisical injector did not complete the archive (${detail})`);
+      // The child writes its own receipt whenever the archive itself fails, and
+      // that receipt carries the precise reason.  Write one here only when the
+      // child wrote nothing at all, so a failed injector cannot leave the
+      // previous week's `ok: true` in place and keep `r2Historic` green until
+      // the stale-archive gate flips it with the wrong reason.
+      if (readStatusFile(statusPath) === receiptBefore) {
+        writeStatus(statusPath, {
+          ok: false,
+          reason: "injector_failed",
+          checkedAt: new Date().toISOString(),
+        });
+      }
+      process.exitCode = child.status ?? 1;
+    } else {
+      process.exitCode = 0;
+    }
+  } else {
+    try {
+      await runArchive({ argv });
+    } catch (error) {
+      log(`FAILED: ${error.message}`);
+      const config = resolveArchiveConfig();
+      writeStatus(config.statusPath, {
+        ok: false,
+        reason: classifyFailure(error),
+        checkedAt: new Date().toISOString(),
+      });
+      process.exitCode = 1;
+    }
   }
 }
