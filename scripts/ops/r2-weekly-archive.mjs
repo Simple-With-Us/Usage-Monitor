@@ -495,7 +495,6 @@ export function reclaimStaleWorkDirs(
     staleWorkDirMs = DEFAULTS.staleWorkDirMs,
     status = ownerStatus,
     probeLock = probeArchiveLock,
-    probeFile = probeLockFile,
   } = {}
 ) {
   mkdirSync(workDirBase, { recursive: true });
@@ -510,15 +509,27 @@ export function reclaimStaleWorkDirs(
   // killed between removing its work dir and releasing its lock.  It cannot
   // simply be deleted, because a run takes the lock BEFORE it creates its
   // dir, so a lock file with no dir may belong to a run that is starting
-  // right now.  The lock probe answers it: a free lock is nobody's, a held
-  // lock belongs to a live run.
+  // right now.
+  //
+  // The unlink happens INSIDE the lock, not after it.  Probing with
+  // `flock -n` and then unlinking would leave a window: the probe releases
+  // the lock, a run blocked on `flock -x` for that path takes it, and the
+  // sweep then unlinks the path under that live run.  The live run would
+  // hold a lock on an unlinked inode, and the next sweep would read its work
+  // dir as having no lock file at all — which is "unknown", and the age
+  // guard, instead of the lock.  Unlinking while the lock is held means a
+  // blocked run can only acquire the lock after the path is gone, so the
+  // next sweep reads "unknown" rather than the dangerous "free".
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.startsWith("run-") || !entry.name.endsWith(".lock")) continue;
     if (dirNames.has(entry.name.slice(0, -".lock".length))) continue;
     const orphanLock = join(workDirBase, entry.name);
-    if (probeFile(orphanLock) !== "free") continue;
+    const result = spawnSync("flock", ["-n", orphanLock, "sh", "-c", 'rm -f -- "$1"', "sh", orphanLock], {
+      stdio: ["ignore", "ignore", "pipe"],
+      encoding: "utf8",
+    });
+    if (flockUnsupported(result) || result.status !== 0) continue; // held by a live run
     log(`reclaiming an orphan lock file left by a killed run: ${entry.name}`);
-    rmSync(orphanLock, { force: true });
   }
   for (const entry of entries) {
     if (!entry.isDirectory() || !entry.name.startsWith("run-")) continue;

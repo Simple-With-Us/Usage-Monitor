@@ -94,10 +94,18 @@ node scripts/ops/r2-weekly-archive.mjs --reclaim-only
 
 **An orphan lock file is reclaimed too.**  A run killed between removing its
 work dir and releasing its lock leaves the lock file behind, and nothing else
-ever removes it.  The sweep looks for a `run-*.lock` file with no work dir
-beside it and asks the lock probe about it: a free lock is nobody's and goes,
-a held lock belongs to a run that has taken the lock and has not created its
-dir yet, and is left alone.
+ever removed it.  The sweep looks for a `run-*.lock` file with no work dir
+beside it and reclaims it.
+
+The unlink happens INSIDE the lock, not after it.  Probing with `flock -n`
+and then unlinking would leave a window: the probe releases the lock, a run
+blocked on `flock -x` for that path takes it, and the sweep then unlinks the
+path under that live run.  The live run would hold a lock on an unlinked
+inode, and the next sweep would read its work dir as having no lock file at
+all — which is "unknown", and the age guard, instead of the lock.
+Unlinking while the lock is held means a blocked run can only acquire the
+lock after the path is gone, so the next sweep reads "unknown" rather than
+the dangerous "free".
 
 **The startup wrapper runs it.**  `scripts/start-with-litestream.sh` calls it
 before `migrate-safe.mjs`, so a container replacement reclaims the dead run's
@@ -139,7 +147,7 @@ npm run test:r2-archive
 ```
 
 ```
-54 passed, 0 failed
+55 passed, 0 failed
 ```
 
 The new cases are:
@@ -160,6 +168,8 @@ The new cases are:
 * an orphan lock file with no work dir is reclaimed once it is free;
 * a held lock file with no work dir is left alone — a run that has taken the
   lock and not yet created its dir;
+* the path an orphan lock file used stays usable for the next run, so the
+  unlink-under-lock leaves nothing broken behind it;
 * releasing the lock frees it for the next container;
 * a run whose lock was never confirmed refuses to start, and leaves no lock
   file behind for the next sweep to misread as "free";

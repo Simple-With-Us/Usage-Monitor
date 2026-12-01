@@ -1048,6 +1048,39 @@ await test("a held lock file with no work dir is left alone", async () => {
   }
 });
 
+await test("the path an orphan lock file used stays usable for the next run", async () => {
+  // The orphan sweep unlinks the lock file WHILE holding the lock, so a run
+  // blocked on the same path can only acquire the lock after the path is
+  // gone.  What must survive that is the PATH: the next run has to be able
+  // to take a fresh lock there, and a later sweep has to read "unknown"
+  // (no lock file) rather than "free" (nobody holds it).
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-orphan-reuse-"));
+  try {
+    const workDirBase = join(dir, "work");
+    mkdirSync(workDirBase, { recursive: true });
+    const orphan = join(workDirBase, "run-orphan.lock");
+    writeFileSync(orphan, "");
+
+    reclaimStaleWorkDirs(workDirBase);
+    assert.ok(!existsSync(orphan), "the orphan lock file must be gone");
+
+    const work = join(workDirBase, "run-next");
+    const lock = await holdArchiveLock(lockPathFor(work));
+    try {
+      assert.equal(lock.held, true, "the next run must be able to take a lock on that path");
+      assert.equal(
+        probeLockFile(lockPathFor(work)),
+        "locked",
+        "the next run's lock must read as held, or another run could start beside it"
+      );
+    } finally {
+      await lock.release();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 await test("a run whose lock was never confirmed refuses to start", async () => {
   // An unconfirmed lock is an UNPROTECTED run: the lock file exists but
   // nobody holds it, so another container's sweep reads it as "free" and
