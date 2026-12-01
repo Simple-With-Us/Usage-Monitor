@@ -258,6 +258,17 @@ fi
 log "creating and verifying pre-migration SQLite backup when a database exists."
 node "${REPO_ROOT}/scripts/backup-sqlite-before-migrate.mjs" --if-schema-changed
 
+# Reclaim the work dirs of archive runs that are gone.  The weekly R2 archive
+# runs inside this container, so a container replacement mid-run kills it and
+# leaves its multi-GB snapshot in the data volume (UM-1683).  The sweep is safe
+# here: a run that is still alive owns its dir, and it never touches one.  It
+# needs no credential, so a failed archive cannot stop it from reclaiming.
+if [[ -d "/data/.r2-archive-work" ]]; then
+  log "reclaiming abandoned R2 archive work dirs."
+  node "${REPO_ROOT}/scripts/ops/r2-weekly-archive.mjs" --reclaim-only || \
+    log "WARNING: the R2 archive work-dir reclaim did not complete; continuing."
+fi
+
 
 log "checking provider billing links before enforcing uniqueness."
 node "${REPO_ROOT}/scripts/audit-subscription-links.mjs"

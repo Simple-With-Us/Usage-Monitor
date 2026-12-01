@@ -75,7 +75,7 @@ ENV SOURCE_COMMIT=${SOURCE_COMMIT}     GIT_COMMIT_SHA=${GIT_COMMIT_SHA}
 ARG INFISICAL_CLI_VERSION=0.43.114
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends bash ca-certificates curl \
+  && apt-get install -y --no-install-recommends bash ca-certificates curl util-linux \
   && rm -rf /var/lib/apt/lists/* \
   && arch="$(uname -m)" \
   && case "${arch}" in \
@@ -83,6 +83,18 @@ RUN apt-get update \
        x86_64|amd64) cli_arch=amd64 ;; \
        *) echo "unsupported arch: ${arch}" >&2; exit 1 ;; \
      esac \
+  # flock(1) is not optional: the weekly R2 archive holds an exclusive lock on
+  # its work dir so that a container that replaces this one can tell a LIVE run
+  # from a dead one (UM-1683).  A pid cannot do that — each container has a
+  # private pid namespace, so the next container's pid lookup says "gone" even
+  # while the old container is still running the archive, and the sweep would
+  # delete a live run's work dir.  The lock lives on the shared data volume,
+  # so every container sees it and the kernel drops it when the holder dies.
+  # Without flock the reclaim silently degrades to a 24-hour age guard, which
+  # is the exact 26 GB leak this fixes — so assert it at build time rather
+  # than discover it in production.
+  && command -v flock \
+  && flock --version \
   # --retry + --http1.1: this exact download killed two production deploys on
   # 2026-08-12 with `curl: (16) Error in the HTTP2 framing layer` — a transient
   # GitHub-CDN/HTTP2 flake with no retry to absorb it, which then stalled the
