@@ -92,6 +92,13 @@ start:
 node scripts/ops/r2-weekly-archive.mjs --reclaim-only
 ```
 
+**An orphan lock file is reclaimed too.**  A run killed between removing its
+work dir and releasing its lock leaves the lock file behind, and nothing else
+ever removes it.  The sweep looks for a `run-*.lock` file with no work dir
+beside it and asks the lock probe about it: a free lock is nobody's and goes,
+a held lock belongs to a run that has taken the lock and has not created its
+dir yet, and is left alone.
+
 **The startup wrapper runs it.**  `scripts/start-with-litestream.sh` calls it
 before `migrate-safe.mjs`, so a container replacement reclaims the dead run's
 directory at the moment the new container comes up — while the volume still
@@ -132,7 +139,7 @@ npm run test:r2-archive
 ```
 
 ```
-52 passed, 0 failed
+54 passed, 0 failed
 ```
 
 The new cases are:
@@ -150,6 +157,9 @@ The new cases are:
 * a work dir whose lock is free is reclaimed even when it is young — the
   UM-1683 case, where the container that ran the archive was replaced;
 * a work dir with no lock file is not assumed dead;
+* an orphan lock file with no work dir is reclaimed once it is free;
+* a held lock file with no work dir is left alone — a run that has taken the
+  lock and not yet created its dir;
 * releasing the lock frees it for the next container;
 * a run whose lock was never confirmed refuses to start, and leaves no lock
   file behind for the next sweep to misread as "free";

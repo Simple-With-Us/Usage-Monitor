@@ -333,14 +333,23 @@ export function probeArchiveLock(workDir, { run = spawnSync } = {}) {
   // A dir with NO lock file was never claimed by a lock-aware run, so its
   // absence is not evidence of death: the answer is "unknown".
   if (!existsSync(lockPath)) return "unknown";
+  return probeLockFile(lockPath, { run });
+}
+
+/**
+ * Ask whether a lock file is currently held.
+ *
+ * The answer is "free" only when the probe actually TOOK the lock, which
+ * proves nobody held it.  Every other outcome is read as "locked":
+ * over-estimating liveness only delays a reclaim, while under-estimating it
+ * would delete a live run's work dir.
+ */
+export function probeLockFile(lockPath, { run = spawnSync } = {}) {
   const result = run("flock", ["-n", lockPath, "true"], {
     stdio: ["ignore", "ignore", "pipe"],
     encoding: "utf8",
   });
   if (flockUnsupported(result)) return "unknown";
-  // Exit 0 means this probe took the lock, so nobody held it.  Every other
-  // outcome is read as "locked": over-estimating liveness only delays a
-  // reclaim, while under-estimating it would delete a live run's dir.
   return result.status === 0 ? "free" : "locked";
 }
 
@@ -486,12 +495,32 @@ export function reclaimStaleWorkDirs(
     staleWorkDirMs = DEFAULTS.staleWorkDirMs,
     status = ownerStatus,
     probeLock = probeArchiveLock,
+    probeFile = probeLockFile,
   } = {}
 ) {
   mkdirSync(workDirBase, { recursive: true });
   const staleCutoff = now - staleWorkDirMs;
   const reclaimed = [];
-  for (const entry of readdirSync(workDirBase, { withFileTypes: true })) {
+  const entries = readdirSync(workDirBase, { withFileTypes: true });
+  const dirNames = new Set();
+  for (const entry of entries) {
+    if (entry.isDirectory() && entry.name.startsWith("run-")) dirNames.add(entry.name);
+  }
+  // A lock file with no work dir beside it is an ORPHAN: a run that was
+  // killed between removing its work dir and releasing its lock.  It cannot
+  // simply be deleted, because a run takes the lock BEFORE it creates its
+  // dir, so a lock file with no dir may belong to a run that is starting
+  // right now.  The lock probe answers it: a free lock is nobody's, a held
+  // lock belongs to a live run.
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.startsWith("run-") || !entry.name.endsWith(".lock")) continue;
+    if (dirNames.has(entry.name.slice(0, -".lock".length))) continue;
+    const orphanLock = join(workDirBase, entry.name);
+    if (probeFile(orphanLock) !== "free") continue;
+    log(`reclaiming an orphan lock file left by a killed run: ${entry.name}`);
+    rmSync(orphanLock, { force: true });
+  }
+  for (const entry of entries) {
     if (!entry.isDirectory() || !entry.name.startsWith("run-")) continue;
     const stalePath = join(workDirBase, entry.name);
     const owner = readOwnerRecord(stalePath);

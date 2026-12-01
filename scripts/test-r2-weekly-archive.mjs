@@ -39,6 +39,7 @@ import {
   ownerStatus,
   parseStartTicks,
   probeArchiveLock,
+  probeLockFile,
   readBootId,
   readProcStat,
   reclaimStaleWorkDirs,
@@ -990,6 +991,58 @@ await test("releasing the lock frees it for the next container", async () => {
       "free",
       "a finished run must leave the lock free, or the dir would never be reclaimed"
     );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("an orphan lock file with no work dir is reclaimed once it is free", async () => {
+  // A run killed between removing its work dir and releasing its lock leaves
+  // the lock file behind.  It cannot be deleted on sight, because a run
+  // takes the lock BEFORE it creates its dir, so a lock file with no dir may
+  // belong to a run that is starting right now.
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-orphan-lock-"));
+  try {
+    const workDirBase = join(dir, "work");
+    mkdirSync(workDirBase, { recursive: true });
+    const orphan = join(workDirBase, "run-orphan.lock");
+    writeFileSync(orphan, "");
+
+    assert.equal(probeLockFile(orphan), "free", "an unheld lock file must read as free");
+    reclaimStaleWorkDirs(workDirBase);
+    assert.ok(
+      !existsSync(orphan),
+      "an orphan lock file nobody holds must be reclaimed, or the volume collects them"
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("a held lock file with no work dir is left alone", async () => {
+  // The same shape, but a run holds the lock: it has taken the lock and has
+  // not created its dir yet, so the sweep must not touch it.
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-held-orphan-lock-"));
+  try {
+    const workDirBase = join(dir, "work");
+    mkdirSync(workDirBase, { recursive: true });
+    const work = join(workDirBase, "run-starting");
+    const lock = await holdArchiveLock(lockPathFor(work));
+    assert.equal(lock.held, true);
+    try {
+      assert.equal(
+        probeLockFile(lockPathFor(work)),
+        "locked",
+        "a held lock must read as locked, or a starting run would lose its lock file"
+      );
+      reclaimStaleWorkDirs(workDirBase);
+      assert.ok(
+        existsSync(lockPathFor(work)),
+        "a held lock file must survive the sweep, even with no work dir beside it"
+      );
+    } finally {
+      await lock.release();
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
