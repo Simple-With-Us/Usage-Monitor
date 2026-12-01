@@ -42,6 +42,7 @@ import {
   readBootId,
   readProcStat,
   reclaimStaleWorkDirs,
+  requireArchiveLock,
   resolveArchiveConfig,
   runArchive,
   selectPruneTargets,
@@ -920,7 +921,7 @@ await test("a locked work dir is never reclaimed, however old it is", async () =
       assert.deepEqual(reclaimed, [], "a locked work dir must never be reclaimed");
       assert.ok(existsSync(live), "a running invocation's work dir must never be deleted");
     } finally {
-      lock.release();
+      await lock.release();
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -994,8 +995,64 @@ await test("releasing the lock frees it for the next container", async () => {
   }
 });
 
-await test("the reclaim-only mode sweeps abandoned dirs without a credential", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "r2-archive-reclaim-only-"));
+await test("a run whose lock was never confirmed refuses to start", async () => {
+  // An unconfirmed lock is an UNPROTECTED run: the lock file exists but
+  // nobody holds it, so another container's sweep reads it as "free" and
+  // deletes this run's multi-GB snapshot while it is still writing it.  The
+  // run must not start, and the lock file must not survive to mislead the
+  // next sweep.
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-unconfirmed-"));
+  try {
+    const lockPath = join(dir, "run-x.lock");
+    writeFileSync(lockPath, "");
+    let released = false;
+    const lock = {
+      lockPath,
+      held: false,
+      async release() {
+        released = true;
+      },
+    };
+    let error = null;
+    try {
+      await requireArchiveLock(lock);
+    } catch (thrown) {
+      error = thrown;
+    }
+    assert.ok(error, "a run without a confirmed lock must fail");
+    assert.match(
+      error.message,
+      /could not take the archive lock/,
+      "the failure must say the lock could not be taken"
+    );
+    assert.ok(released, "the failed lock attempt must be released");
+    assert.ok(
+      !existsSync(lockPath),
+      "the lock file must be removed, or the sweep reads 'free' and deletes a live dir"
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("a confirmed lock is accepted and left in place", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-confirmed-"));
+  try {
+    const lockPath = join(dir, "run-x.lock");
+    writeFileSync(lockPath, "");
+    const lock = { lockPath, held: true, async release() {} };
+    const accepted = await requireArchiveLock(lock);
+    assert.equal(accepted, lock, "a confirmed lock must be returned unchanged");
+    assert.ok(
+      existsSync(lockPath),
+      "a confirmed lock must keep its file: the sweep reads it to know the run is live"
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("the reclaim-only mode sweeps abandoned dirs without a credential", async () => {  const dir = mkdtempSync(join(tmpdir(), "r2-archive-reclaim-only-"));
   try {
     const workDirBase = join(dir, "work");
     const dead = join(workDirBase, "run-dead");

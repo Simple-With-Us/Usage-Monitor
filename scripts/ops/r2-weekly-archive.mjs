@@ -117,6 +117,12 @@ const OWNER_FILE = "owner.json";
  * still alive?" correctly across containers, and a pid is not needed at all.
  */
 const ARCHIVE_LOCK_FILE = ".archive.lock";
+// How many times a run tries to take the archive lock before it gives up.
+// The lock is what makes the reclaim safe, so an unconfirmed lock fails the
+// run — but a transient spawn failure should not cost a week's DR copy, so
+// the lock is retried a couple of times first.
+const ARCHIVE_LOCK_ATTEMPTS = 3;
+const ARCHIVE_LOCK_RETRY_MS = 2_000;
 
 /**
  * The pid namespace this process lives in, e.g. "pid:[4026532628]".
@@ -1001,7 +1007,22 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
   // yet".  The lock lives on the shared volume and the kernel drops it the
   // instant the run dies, so this holds across containers.
   const workDir = join(config.workDirBase, newRunName());
-  const lock = await holdArchiveLock(lockPathFor(workDir));
+  const lockPath = lockPathFor(workDir);
+  let lock = await holdArchiveLock(lockPath);
+  // A lock that could not be confirmed is retried a couple of times before the
+  // run gives up: a transient spawn failure should not cost a week's DR copy.
+  for (let attempt = 1; attempt < ARCHIVE_LOCK_ATTEMPTS && !lock.held; attempt += 1) {
+    log(
+      `WARNING: the archive lock was not confirmed (attempt ${attempt} of ${ARCHIVE_LOCK_ATTEMPTS}); retrying`
+    );
+    await lock.release();
+    rmSync(lockPath, { force: true });
+    await sleep(ARCHIVE_LOCK_RETRY_MS);
+    lock = await holdArchiveLock(lockPath);
+  }
+  // Fail closed: an unconfirmed lock would leave this run's snapshot
+  // unprotected, and another container's sweep would delete it as "free".
+  lock = await requireArchiveLock(lock);
   mkdirSync(workDir, { recursive: true });
   // Record the owner before the heavy work starts, so a run that is killed
   // mid-snapshot is recognised as dead by the next sweep (UM-1683).
@@ -1169,6 +1190,34 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
 }
 
 /**
+ * Require a confirmed archive lock, or refuse to run.
+ *
+ * A run whose lock was never confirmed is an UNPROTECTED run: the lock file
+ * exists on the shared volume, but nobody holds it, so another container's
+ * sweep reads it as "free" and deletes this run's multi-GB snapshot while it
+ * is still writing it.  That is the exact failure the lock exists to prevent,
+ * so the run must not start.
+ *
+ * The lock file is removed on the way out, so the sweep's next read is
+ * "unknown" (no lock evidence at all) rather than "free" — "free" means "the
+ * run is gone", and this run is not gone.
+ */
+export async function requireArchiveLock(lock, { rm = rmSync } = {}) {
+  if (lock && lock.held) return lock;
+  const lockPath = lock?.lockPath ?? null;
+  try {
+    await lock?.release?.();
+  } catch {
+    /* the child is already gone */
+  }
+  if (lockPath) rm(lockPath, { force: true });
+  throw new Error(
+    `could not take the archive lock at ${lockPath ?? "(unknown path)"}; ` +
+      "refusing to run an unprotected archive"
+  );
+}
+
+/**
  * Map a failure to one of a fixed set of reason codes.
  *
  * The status file is parsed by the app on the /api/ready path, and a raw
@@ -1182,6 +1231,7 @@ export function classifyFailure(error) {
   const message = String(error?.message ?? "");
   if (/missing R2 archive credentials/.test(message)) return "credentials_missing";
   if (/kill switch is engaged/.test(message)) return "kill_switch_engaged";
+  if (/could not take the archive lock/.test(message)) return "lock_unavailable";
   if (/database not found/.test(message)) return "database_missing";
   if (/hash mismatch/.test(message)) return "verify_hash_mismatch";
   if (/restored size mismatch/.test(message)) return "verify_size_mismatch";
