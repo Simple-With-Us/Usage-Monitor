@@ -143,7 +143,7 @@
       "magicast": "^0.5.2"
     },
     "@prisma/config": {
-      "effect": "^3.22.1"
+      "effect": "^4.0.0"
     },
     "effect": "^4.0.0"
   }
