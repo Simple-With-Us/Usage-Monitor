@@ -42,7 +42,30 @@ in-flight archive survives a deploy.
 * **The environment is piped, never written down.**  The archive needs the
   same Infisical bootstrap identity the app uses to resolve its R2 keys, so the
   wrapper reads the app container's environment and pipes it into the new
-  container with `--env-file /dev/stdin`.  Nothing lands on disk.
+  container with `--env-file /dev/stdin`.  Nothing lands on disk.  Nothing lands on disk, and nothing lands in a command line either: a value in a command line is in the process list.
+
+## On the credential
+
+The archive resolves its R2 keys through the SAME Infisical binding the app
+uses, with the SAME script (`scripts/ops/r2-weekly-archive.mjs` and
+`scripts/infisical-run.mjs`) in the SAME image.  The wrapper introduces no new
+consumer and no new binding: the archive already used exactly this identity
+when it ran inside the app container, so the only thing that changes is where
+the process runs.  The owner's credential policy of 2026-11-11 names the
+consumer's own bootstrap service token as the standing exception.
+
+Because "the wrapper reuses the app's identity" is not something a reader can
+tell from a diff, the wrapper CHECKS it, and refuses to start a container when
+the environment is not what it must be:
+
+* the scoped Infisical client pair and the project id must be present;
+* a legacy automation token must NOT be present.
+
+The check reads the same pipe the run reads and writes nothing, so the values
+never reach a file, a variable or the process list, and only the missing NAMES
+are reported.  The check runs BEFORE the container starts, so an unusable
+environment fails in the wrapper with a clear message instead of inside the
+archive with a misleading one.
 
 Verified on the production server: the detached container receives
 `INFISICAL_CLIENT_ID`, `INFISICAL_CLIENT_SECRET`, `INFISICAL_ENV` and

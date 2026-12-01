@@ -26,12 +26,13 @@ assert_contains() {
     *) echo "FAIL $3: '$1' does not contain '$2'"; fail=1 ;;
   esac
 }
-assert_not_contains() {
-  case "$1" in
-    *"$2"*) echo "FAIL $3: '$1' contains '$2'"; fail=1 ;;
-    *) echo "ok   $3" ;;
-  esac
-}
+
+# The environment the fake app container reports.  The wrapper requires the
+# scoped Infisical client pair and the project id, and refuses a legacy
+# automation token.
+DEFAULT_ENV="INFISICAL_CLIENT_ID=fake-client
+INFISICAL_CLIENT_SECRET=fake-secret
+INFISICAL_UM_PROJECT_ID=fake-project"
 
 # --- the fake docker -------------------------------------------------------
 # It answers the two `docker inspect` forms the wrapper uses, and records the
@@ -45,7 +46,7 @@ case "${1:-}" in
     if printf '%s' "$*" | grep -q '{{.Image}}'; then
       echo "sha256:fakeimageid00000000000000000000000000000000000000000000000000"
     elif printf '%s' "$*" | grep -q '{{range .Config.Env}}'; then
-      printf 'INFISICAL_CLIENT_ID=fake-client\nINFISICAL_CLIENT_SECRET=fake-secret\n'
+      printf '%s\n' "${FAKE_ENV:-${FAKE_DEFAULT_ENV}}"
     fi
     ;;
   run)
@@ -62,6 +63,8 @@ chmod +x "$WORK/bin/docker"
 export FAKE_DOCKER_LOG="$WORK/docker.log"
 export FAKE_DOCKER_STDIN="$WORK/docker.stdin"
 export FAKE_DOCKER_EXIT=0
+export FAKE_DEFAULT_ENV="$DEFAULT_ENV"
+export FAKE_ENV=""
 
 # --- the wrapper is syntactically valid and sources cleanly -----------------
 bash -n "$SCRIPT" && echo "ok   the wrapper parses" || { echo "FAIL the wrapper does not parse"; fail=1; }
@@ -69,8 +72,7 @@ UM_R2_ARCHIVE_LIB_ONLY=1
 # shellcheck source=/dev/null
 . "$SCRIPT" && echo "ok   the wrapper sources for testing" || { echo "FAIL the wrapper does not source"; fail=1; }
 # The wrapper sets errexit for itself; sourcing it turned it on in this shell
-# too, so it is turned off again here.  This test runs commands that fail on
-# purpose and asserts each failure explicitly.
+# too, so it is turned off again here.
 set +e
 
 # --- a normal run ----------------------------------------------------------
@@ -84,13 +86,15 @@ assert_contains "$run_line" "--env-file /dev/stdin" \
   "the environment is piped, not read from a file"
 assert_contains "$run_line" "--entrypoint node" \
   "the archive script runs under node"
+assert_contains "$run_line" "--no-healthcheck" \
+  "the archive container does not run the app's healthcheck"
 assert_contains "$run_line" "/app/scripts/ops/r2-weekly-archive.mjs" \
   "the archive script is the one this repository ships"
 assert_contains "$run_line" "--reclaim-only" \
   "arguments are passed through to the archive script"
 assert_contains "$run_line" "sha256:fakeimageid" \
   "the archive runs the image the app container is running"
-assert_contains "$(cat "$FAKE_DOCKER_STDIN")" "INFISICAL_CLIENT_ID=fake-client" \
+assert_contains "$(cat "$FAKE_DOCKER_STDIN" 2>/dev/null)" "INFISICAL_CLIENT_ID=fake-client" \
   "the app container's environment reaches the archive container"
 
 # --- no credential is written to disk ---------------------------------------
@@ -120,6 +124,45 @@ first="$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" 2>/dev/null; grep '^run ' "$FAKE_
 assert_contains "$first" "--name um-r2-archive-" \
   "each run gets its own container name"
 
+# --- the identity is checked before anything starts -------------------------
+# The wrapper must not start a container whose environment lacks the scoped
+# Infisical pair, and it must refuse a legacy automation token.  A container
+# started with an empty environment would fail late, inside the archive, with
+# an error that looks like a credential problem rather than a wrapper problem.
+: > "$FAKE_DOCKER_LOG"
+FAKE_ENV="INFISICAL_CLIENT_ID=fake-client
+INFISICAL_CLIENT_SECRET=fake-secret"
+rc=0
+out="$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" 2>&1)" || rc=$?
+assert_eq "$rc" "1" "an environment without the project id fails the run"
+assert_contains "$out" "INFISICAL_UM_PROJECT_ID" "the failure names the missing variable"
+if grep -q '^run ' "$FAKE_DOCKER_LOG"; then
+  echo "FAIL a container was started with an unusable environment"; fail=1
+else
+  echo "ok   no container is started with an unusable environment"
+fi
+
+: > "$FAKE_DOCKER_LOG"
+FAKE_ENV="INFISICAL_CLIENT_ID=fake-client
+INFISICAL_CLIENT_SECRET=fake-secret
+INFISICAL_UM_PROJECT_ID=fake-project
+INFISICAL_TOKEN=legacy-automation"
+rc=0
+out="$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" 2>&1)" || rc=$?
+assert_eq "$rc" "1" "a legacy automation token fails the run"
+assert_contains "$out" "legacy" "the failure says the token is not allowed"
+if grep -q '^run ' "$FAKE_DOCKER_LOG"; then
+  echo "FAIL a container was started with a legacy automation token"; fail=1
+else
+  echo "ok   no container is started with a legacy automation token"
+fi
+
+: > "$FAKE_DOCKER_LOG"
+FAKE_ENV="$DEFAULT_ENV"
+rc=0
+PATH="$WORK/bin:$PATH" bash "$SCRIPT" >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "0" "the complete identity runs the archive"
+
 # --- an unresolvable image fails loudly, and runs nothing ------------------
 cat > "$WORK/bin/docker" <<'FAKE'
 #!/usr/bin/env bash
@@ -129,8 +172,8 @@ exit 0
 FAKE
 chmod +x "$WORK/bin/docker"
 : > "$FAKE_DOCKER_LOG"
-out="$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" 2>&1)"
-rc=$?
+rc=0
+out="$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" 2>&1)" || rc=$?
 assert_eq "$rc" "1" "an unresolvable image fails the run"
 assert_contains "$out" "could not resolve the image" "the failure says what went wrong"
 if grep -q '^run ' "$FAKE_DOCKER_LOG"; then

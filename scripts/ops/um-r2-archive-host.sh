@@ -21,12 +21,27 @@
 #
 #   * the data volume, from the app container's own mount configuration
 #     (--volumes-from), so the archive sees the same /data the app writes;
-#   * the app container's own environment, PIPED rather than written to disk.
-#     The archive needs the same Infisical bootstrap identity the app uses to
-#     resolve its R2 keys, and a credential file is a credential on disk.
+#   * the image the app container is running right now;
+#   * the app container's own environment, read through a PIPE.
 #
-# It runs the SAME image as the app, so the archive script, the Infisical
-# runner and the Node runtime are the ones the app was built and tested with.
+# On the credential, because it is the part that has to be right.  The archive
+# resolves its R2 keys through the SAME Infisical binding the app uses, and it
+# resolves them with the SAME script (scripts/ops/r2-weekly-archive.mjs and
+# scripts/infisical-run.mjs) in the SAME image, so this wrapper introduces no
+# new consumer and no new binding: the archive already used exactly this
+# identity when it ran inside the app container.  It is the app's own
+# bootstrap service token, which is the standing exception in the owner's
+# credential policy of 2026-11-11.
+#
+# The environment is checked before anything starts, so the "approved source"
+# rule is enforced by the code rather than by a comment:
+#
+#   * the scoped Infisical client pair and the project id must be present;
+#   * a legacy automation token must NOT be present.
+#
+# And the environment is moved by PIPE, never by a variable in a command line
+# and never by a file: a value in a command line is in the process list, and a
+# file is a credential on disk.
 set -euo pipefail
 
 APP_CONTAINER="${UM_APP_CONTAINER:-yagelvqux9e8l1kztif7bf2o}"
@@ -47,6 +62,28 @@ archive_env() {
   docker inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}'
 }
 
+# Check that the environment carries the identity the archive needs, and that
+# it does not carry a legacy automation token.  It reads the environment from
+# stdin and writes NOTHING, so the values never reach a variable, a command
+# line or a file.  Only names are reported, on stderr.
+#
+# Exit 0 when the environment is usable, 3 when it is not.
+check_archive_env() {
+  awk '
+    /^INFISICAL_CLIENT_ID=/ { cid = 1 }
+    /^INFISICAL_CLIENT_SECRET=/ { sec = 1 }
+    /^INFISICAL_UM_PROJECT_ID=/ { pid = 1 }
+    /^INFISICAL_TOKEN=/ || /^INFISICAL_AUTOMATION_TOKEN=/ { legacy = 1 }
+    END {
+      if (!cid) print "[um-r2-archive] the app container has no INFISICAL_CLIENT_ID" > "/dev/stderr"
+      if (!sec) print "[um-r2-archive] the app container has no INFISICAL_CLIENT_SECRET" > "/dev/stderr"
+      if (!pid) print "[um-r2-archive] the app container has no INFISICAL_UM_PROJECT_ID" > "/dev/stderr"
+      if (legacy) print "[um-r2-archive] the app container carries a legacy Infisical automation token" > "/dev/stderr"
+      exit (cid && sec && pid && !legacy) ? 0 : 3
+    }
+  '
+}
+
 if [ "${UM_R2_ARCHIVE_LIB_ONLY:-0}" = "1" ]; then
   return 0 2>/dev/null || exit 0
 fi
@@ -62,15 +99,27 @@ main() {
     echo "[um-r2-archive] FAIL could not resolve the image of $container" >&2
     return 1
   fi
+
+  # Check the environment BEFORE starting anything.  A container started with
+  # an empty environment would fail late, inside the archive, with an error
+  # that looks like a credential problem rather than a wrapper problem.
+  if ! archive_env "$container" | check_archive_env; then
+    echo "[um-r2-archive] FAIL the app container's environment is not usable for the archive" >&2
+    return 1
+  fi
+
   # A unique name per run, so a leftover container from a killed run cannot
   # block the next one, and so a stale one is easy to find.
   name="${ARCHIVE_LABEL}-$$"
 
   echo "[um-r2-archive] starting a detached archive container (image $image) at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   # `docker run` returns the container's exit code, so the cron records the
-  # archive's own result.
+  # archive's own result.  --no-healthcheck because the image's healthcheck
+  # asks whether the APP is serving HTTP, and this container runs the archive
+  # script, not the app.
   archive_env "$container" \
     | docker run --rm --name "$name" \
+        --no-healthcheck \
         --volumes-from "$container" \
         --env-file /dev/stdin \
         --entrypoint node \
