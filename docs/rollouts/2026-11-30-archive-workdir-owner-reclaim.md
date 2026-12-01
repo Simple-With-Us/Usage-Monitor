@@ -46,24 +46,43 @@ least four times.
 ## The fix
 
 **The question "is anyone still using this directory?" now has an answer.**
-Each run writes an owner record into its work directory before the heavy work
-starts:
+Each run takes an exclusive `flock` on a lock file beside its work dir and
+holds it for as long as the run lives:
 
-```json
-{ "pid": 4711, "startTicks": "88214573", "bootId": "…", "startedAt": "2026-11-30T22:23:11.000Z" }
+```
+/data/.r2-archive-work/run-abc123/       the work dir
+/data/.r2-archive-work/run-abc123.lock   the lock, held while the run lives
 ```
 
-The reclaim sweep reads it and asks the kernel whether that process is still
-there.  Three signals, because any one of them alone is wrong:
+The lock is on the shared data volume, so every container that mounts it sees
+the same lock, and the kernel drops it the instant the holder dies — including
+the SIGKILL that a container replacement sends.  So "can I take this lock?"
+answers "is that run still alive?" correctly across containers.
 
-* the pid is gone → the run is dead;
-* the pid exists but its **start ticks** differ → the pid was reused, so the
-  process that wrote the record is gone even though the number is in use;
-* the **boot id** differs → the host rebooted, so no pid can be the original.
+**A pid cannot do that, and that is why the lock exists.**  A container has a
+private pid namespace: the host sees the app container's init as pid 617578
+while the container itself calls it pid 1, and the container that replaces it
+has yet another namespace.  A pid recorded by a run is therefore meaningless
+to the container whose startup sweep has to judge it — worse, a pid can be
+REUSED, so the replacement container's own pid 4711 may be some unrelated
+process.  Reading that as "the owner is gone" is a guess, and the guess is
+wrong exactly when it matters: while the old container is still running the
+archive, the new one would delete a LIVE run's work dir out from under it.
+The pid is kept only as a diagnostic, and a record from another namespace is
+never used to judge a pid here.
 
-A run that is provably alive is never touched, however old its directory is.
-The 24-hour age guard stays as the fallback for a directory with no owner
-record, which is what a run from before this change leaves behind.
+**The ordering is what makes the reclaim safe.**  The lock is taken BEFORE
+the work dir is created, so a reclaimer that sees a work dir always knows its
+lock was already taken.  That closes the race in which a sweep reads "the lock
+is free" for a run that has merely not started yet.  When the run ends, the
+work dir is removed first and the lock released second, so the reverse race
+cannot happen either.
+
+A run that is provably alive is never touched, however old its directory is;
+a run that is provably gone is reclaimed at once.  The 24-hour age guard
+remains as the fallback for a directory with no lock and no usable owner
+record — which is what a run from before this change leaves behind — and for
+any platform that cannot lock at all.
 
 **`--reclaim-only` makes the sweep a standalone job.**  It needs no credential,
 no database and no network, so it can run on a short schedule or at container
@@ -75,9 +94,14 @@ node scripts/ops/r2-weekly-archive.mjs --reclaim-only
 
 **The startup wrapper runs it.**  `scripts/start-with-litestream.sh` calls it
 before `migrate-safe.mjs`, so a container replacement reclaims the dead run's
-directory at the moment the new container comes up — while the volume still has
-room.  The sweep needs no credential, so a week in which the archive cannot
-run still reclaims.
+directory at the moment the new container comes up — while the volume still
+has room.  The sweep needs no credential, so a week in which the archive
+cannot run still reclaims.
+
+**`flock` is asserted at build time.**  The runtime image installs
+`util-linux` and the build fails if `flock` is missing: without it the reclaim
+would silently degrade to the 24-hour age guard, which is the exact leak this
+fixes.
 
 ## What this does not fix
 
@@ -89,14 +113,29 @@ container start instead of a day later.
 
 ## Verification
 
-`npm run test:r2-archive` — 44 passed, 0 failed, including the new cases:
+`npm run test:r2-archive` — 50 passed, 0 failed, including the new cases:
 
 * a work dir whose owner is gone is reclaimed even when it is young;
 * a work dir whose owner is alive is never reclaimed, however old it is;
 * a work dir with no owner record still waits for the age guard;
 * `ownerStatus` reads a dead owner as dead, a live one as alive, a reused pid as
   dead, a pre-reboot record as dead, and an unanswerable platform as unknown;
+* `ownerStatus` never calls a record from another pid namespace dead, because a
+  pid from another namespace says nothing about a process here;
+* a malformed owner record is rejected outright, so a corrupt file can never
+  steer the delete path;
+* a locked work dir is never reclaimed, however old it is;
+* a work dir whose lock is free is reclaimed even when it is young — the
+  UM-1683 case, where the container that ran the archive was replaced;
+* a work dir with no lock file is not assumed dead;
+* releasing the lock frees it for the next container;
 * `--reclaim-only` sweeps abandoned dirs and writes no archive receipt.
+
+The cross-container property was measured on the production server, not
+assumed: a container holding the lock on the shared volume was probed from a
+SECOND container with a different pid namespace, and the probe saw the lock as
+held.  After the holder was killed the probe saw it free, which is what lets
+the next container reclaim the dead run's directory.
 
 `npm run test:startup-config` — passes; it now asserts that the reclaim runs
 before `migrate-safe.mjs`, so a future edit cannot quietly move it after the

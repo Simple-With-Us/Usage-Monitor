@@ -30,12 +30,15 @@ import {
   archiveKeyTimeMs,
   buildInfisicalReexec,
   classifyFailure,
+  holdArchiveLock,
   INFISICAL_REEXEC_GUARD,
   infisicalBootstrapPresent,
   isManagedArchiveKey,
+  lockPathFor,
   needsInfisicalReexec,
   ownerStatus,
   parseStartTicks,
+  probeArchiveLock,
   readBootId,
   readProcStat,
   reclaimStaleWorkDirs,
@@ -43,6 +46,7 @@ import {
   runArchive,
   selectPruneTargets,
   uploadMultipart,
+  validateOwnerRecord,
 } from "./ops/r2-weekly-archive.mjs";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -819,6 +823,175 @@ await test("ownerStatus reads a dead owner as dead and a live one as alive", asy
     "unknown",
     "a platform that cannot answer must not be read as dead"
   );
+});
+
+await test("ownerStatus never calls a foreign pid namespace dead", async () => {
+  // The archive runs INSIDE the app container, so a record written by a
+  // previous container always names another pid namespace.  Its pid means
+  // nothing here, so reading "the pid is gone" as "the run is dead" would be
+  // a guess — and the guess is wrong exactly when it matters: while the old
+  // container is still running the archive, the new one would delete a LIVE
+  // run's work dir out from under it.
+  assert.equal(
+    ownerStatus(
+      { pid: 4242, startTicks: "111", pidNamespace: "pid:[4026532628]" },
+      { readProc: () => null, pidNamespace: "pid:[4026531836]" }
+    ),
+    "unknown",
+    "a pid from another namespace must not be read as a dead owner"
+  );
+  assert.equal(
+    ownerStatus(
+      { pid: 4242, startTicks: "111", pidNamespace: "pid:[4026532628]" },
+      { readProc: () => null, pidNamespace: "pid:[4026532628]" }
+    ),
+    "dead",
+    "a pid from the SAME namespace is comparable and may be read as dead"
+  );
+});
+
+await test("a malformed owner record is ignored rather than trusted", async () => {
+  // The record decides whether a work dir may be DELETED, so a record that
+  // does not match the shape exactly must never be half-trusted: it has to
+  // send the dir to the age guard, not to the delete path.
+  for (const bad of [
+    null,
+    "not an object",
+    42,
+    [],
+    { pid: 0 },
+    { pid: -1 },
+    { pid: 1.5 },
+    { pid: "7" },
+    { pid: 7, startTicks: "not-a-number" },
+    { pid: 7, startTicks: 111 },
+    { pid: 7, bootId: 123 },
+    { pid: 7, pidNamespace: 123 },
+    { pid: 7, startedAt: 123 },
+  ]) {
+    assert.equal(
+      validateOwnerRecord(bad),
+      null,
+      `a malformed owner record must be rejected: ${JSON.stringify(bad)}`
+    );
+  }
+  const good = validateOwnerRecord({
+    pid: 7,
+    startTicks: "111",
+    bootId: "boot-a",
+    pidNamespace: "pid:[4026532628]",
+    startedAt: "2026-11-30T00:00:00.000Z",
+  });
+  assert.equal(good.pid, 7);
+  assert.equal(good.startTicks, "111");
+  assert.equal(good.pidNamespace, "pid:[4026532628]");
+  // A record without the optional fields is still a valid record.
+  assert.equal(validateOwnerRecord({ pid: 7 }).pid, 7);
+});
+
+// ------------------------------------------------------ cross-container lock --
+
+/**
+ * A work dir whose run is still alive must never be reclaimed, and the proof
+ * has to hold ACROSS containers: the archive runs inside the app container,
+ * so the next container has a different pid namespace and cannot compare
+ * pids at all.  The lock file on the shared volume is what crosses that
+ * boundary, and the kernel releases it the instant the holder dies.
+ */
+await test("a locked work dir is never reclaimed, however old it is", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-locked-"));
+  try {
+    const workDirBase = join(dir, "work");
+    const live = join(workDirBase, "run-live");
+    mkdirSync(live, { recursive: true });
+    writeFileSync(join(live, "snapshot.db"), "the snapshot a live run is writing");
+    const longAgo = new Date(Date.now() - 30 * DAY_MS);
+    utimesSync(live, longAgo, longAgo);
+
+    const lock = await holdArchiveLock(lockPathFor(live));
+    try {
+      assert.equal(lock.held, true, "the lock must be taken for the run to be safe");
+      assert.equal(
+        probeArchiveLock(live),
+        "locked",
+        "a held lock must read as locked, or another container could delete a live dir"
+      );
+      const reclaimed = reclaimStaleWorkDirs(workDirBase);
+      assert.deepEqual(reclaimed, [], "a locked work dir must never be reclaimed");
+      assert.ok(existsSync(live), "a running invocation's work dir must never be deleted");
+    } finally {
+      lock.release();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("a work dir whose lock is free is reclaimed even when it is young", async () => {
+  // This is the UM-1683 case: the container that ran the archive was
+  // replaced, the kernel dropped the lock with the killed process, and the
+  // new container's sweep must reclaim the multi-GB snapshot at once instead
+  // of waiting a day for the age guard.
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-free-lock-"));
+  try {
+    const workDirBase = join(dir, "work");
+    const dead = join(workDirBase, "run-dead");
+    mkdirSync(dead, { recursive: true });
+    writeFileSync(join(dead, "snapshot.db"), "the multi-GB snapshot a killed run left behind");
+    // A lock file that exists but is held by nobody: the run is gone.
+    writeFileSync(lockPathFor(dead), "");
+    const justNow = new Date();
+    utimesSync(dead, justNow, justNow);
+
+    assert.equal(probeArchiveLock(dead), "free", "an unheld lock must read as free");
+    const reclaimed = reclaimStaleWorkDirs(workDirBase);
+    assert.deepEqual(reclaimed, ["run-dead"]);
+    assert.ok(!existsSync(dead), "a dead run's work dir must be reclaimed at once");
+    assert.ok(
+      !existsSync(lockPathFor(dead)),
+      "the lock file must be cleaned up with the work dir"
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("a work dir with no lock file is not assumed dead", async () => {
+  // No lock file means no lock-aware run ever claimed this dir, so its
+  // absence is NOT evidence of death — the owner record and the age guard
+  // still decide.
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-no-lock-"));
+  try {
+    const workDirBase = join(dir, "work");
+    const young = join(workDirBase, "run-young");
+    mkdirSync(young, { recursive: true });
+    const justNow = new Date();
+    utimesSync(young, justNow, justNow);
+
+    assert.equal(probeArchiveLock(young), "unknown", "a missing lock file proves nothing");
+    assert.deepEqual(reclaimStaleWorkDirs(workDirBase), []);
+    assert.ok(existsSync(young), "a young dir with no lock must be left alone");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("releasing the lock frees it for the next container", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-release-"));
+  try {
+    const work = join(dir, "run-x");
+    mkdirSync(work, { recursive: true });
+    const lock = await holdArchiveLock(lockPathFor(work));
+    assert.equal(probeArchiveLock(work), "locked");
+    await lock.release();
+    assert.equal(
+      probeArchiveLock(work),
+      "free",
+      "a finished run must leave the lock free, or the dir would never be reclaimed"
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 await test("the reclaim-only mode sweeps abandoned dirs without a credential", async () => {

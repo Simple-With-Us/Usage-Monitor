@@ -45,16 +45,17 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { mkdtempSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { hostname } from "node:os";
 import { createGunzip, createGzip } from "node:zlib";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -88,10 +89,54 @@ const DEFAULTS = {
   staleWorkDirMs: 24 * 60 * 60 * 1000,
 };
 
-// The record that says which run owns a work dir. Written before the heavy
-// work starts, so a killed run can be recognised as dead rather than merely
-// old.
+/** The record that says which run owns a work dir. Written before the heavy
+ * work starts, so a killed run can be recognised as dead rather than merely
+ * old.
+ */
 const OWNER_FILE = "owner.json";
+
+/**
+ * The archive lock: one file on the shared work-dir volume, held by the run
+ * that owns the work dir for as long as that run lives.
+ *
+ * Why a lock and not the pid (UM-1683): the archive runs INSIDE the app
+ * container, and a container has a PRIVATE pid namespace — the host sees the
+ * container's init as pid 617578 while the container itself calls it pid 1.
+ * The pid a run records is therefore meaningless to the container that
+ * replaces it, which is exactly the container whose startup sweep has to
+ * decide whether that run's dir is abandoned.  Worse, a pid can be REUSED:
+ * the replacement container's own pid 4711 may be some unrelated process,
+ * which makes "the owner is gone" a guess, and the guess is wrong exactly when
+ * it matters — while the old container is still running the archive, the new
+ * one would delete a LIVE run's work dir out from under it.
+ *
+ * flock(2) has no such blind spot.  The lock lives on the shared volume, so
+ * every container that mounts it sees the same lock; and the kernel drops it
+ * the instant the holder dies, including the SIGKILL that a container
+ * replacement sends.  "Can I take this lock?" therefore answers "is that run
+ * still alive?" correctly across containers, and a pid is not needed at all.
+ */
+const ARCHIVE_LOCK_FILE = ".archive.lock";
+
+/**
+ * The pid namespace this process lives in, e.g. "pid:[4026532628]".
+ *
+ * Pids are only comparable within one namespace, so the namespace is recorded
+ * with the owner and a record from another namespace is never used to judge
+ * a pid here.
+ */
+export function readPidNamespace(readlink = readlinkSync) {
+  try {
+    const value = readlink("/proc/self/ns/pid");
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+// The archive lock: one file on the shared work-dir volume, held for the
+// whole life of an archive run.
+//
 
 /**
  * The kernel's start time for a pid, in clock ticks since boot, read from
@@ -138,13 +183,24 @@ export function readProcStat(pid, readFile = readFileSync) {
  *            (pid reuse), or the host rebooted since the record was written.
  * "unknown"— the platform cannot answer (no /proc); the caller then falls
  *            back to the age guard.
+ *
+ * A record from a DIFFERENT pid namespace never yields "dead": its pid is
+ * not comparable here, so the only honest answer is "unknown".  In practice
+ * the archive runs inside the app container, so a record written by a
+ * PREVIOUS container always lands in another namespace — the case the
+ * container-replacement reclaim depends on.  That is why the lock above is
+ * the real liveness proof and this is the fallback.
  */
 export function ownerStatus(
   owner,
-  { readProc = readProcStat, bootId = readBootId() } = {}
+  { readProc = readProcStat, bootId = readBootId(), pidNamespace = readPidNamespace() } = {}
 ) {
   if (!owner || typeof owner.pid !== "number" || owner.pid <= 0) return "unknown";
   if (owner.bootId && bootId && owner.bootId !== bootId) return "dead";
+  if (owner.pidNamespace && pidNamespace && owner.pidNamespace !== pidNamespace) {
+    // Another container's pid space: a pid means nothing here.
+    return "unknown";
+  }
   const stat = readProc(owner.pid);
   if (stat === undefined) return "unknown";
   if (stat === null) return "dead";
@@ -156,12 +212,42 @@ export function ownerStatus(
   return "alive";
 }
 
+/**
+ * The owner record, validated.
+ *
+ * The record is read back from disk and used to decide whether a work dir
+ * may be deleted, so a malformed record must never be half-trusted: a
+ * record that does not match this shape exactly is treated as no record at
+ * all, which sends the dir to the age guard instead of to the delete path.
+ */
+export function validateOwnerRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { pid, startTicks, bootId, pidNamespace, startedAt } = value;
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  if (startTicks !== undefined && startTicks !== null) {
+    if (typeof startTicks !== "string" || !/^\d+$/.test(startTicks)) return null;
+  }
+  if (bootId !== undefined && bootId !== null && typeof bootId !== "string") return null;
+  if (pidNamespace !== undefined && pidNamespace !== null && typeof pidNamespace !== "string") {
+    return null;
+  }
+  if (startedAt !== undefined && startedAt !== null && typeof startedAt !== "string") return null;
+  return {
+    pid,
+    startTicks: startTicks ?? null,
+    bootId: bootId ?? null,
+    pidNamespace: pidNamespace ?? null,
+    startedAt: startedAt ?? null,
+  };
+}
+
 /** The owner record for this process, written into its work dir. */
 export function writeOwnerRecord(workDir, { now = new Date() } = {}) {
   const record = {
     pid: process.pid,
     startTicks: parseStartTicks(readProcStat(process.pid) ?? "") ?? null,
     bootId: readBootId(),
+    pidNamespace: readPidNamespace(),
     startedAt: now.toISOString(),
   };
   try {
@@ -180,10 +266,193 @@ export function writeOwnerRecord(workDir, { now = new Date() } = {}) {
 export function readOwnerRecord(workDir) {
   try {
     const parsed = JSON.parse(readFileSync(join(workDir, OWNER_FILE), "utf8"));
-    return parsed && typeof parsed === "object" ? parsed : null;
+    return validateOwnerRecord(parsed);
   } catch {
     return null;
   }
+}
+
+/**
+ * The lock file for a work dir.
+ *
+ * It sits NEXT TO the work dir, not inside it: the reclaim deletes the work
+ * dir when the run is gone, so a lock inside it would be deleted along with
+ * the evidence.  A sibling file survives the deletion and keeps answering
+ * "was there a live run?" for as long as the volume exists.
+ */
+export function lockPathFor(workDir) {
+  return `${workDir}.lock`;
+}
+
+/**
+ * The name a run uses for its work dir, and therefore for its lock file.
+ *
+ * The name is chosen BEFORE anything is created, because the lock has to be
+ * held BEFORE the work dir becomes visible: a reclaimer that found the dir
+ * before the lock was held would have no way to tell a starting run from a
+ * dead one.
+ */
+export function newRunName() {
+  return `run-${randomBytes(6).toString("hex")}`;
+}
+
+/**
+ * Is `flock` usable here?  A missing binary surfaces as a spawn error, and
+ * an unusable one as a usage message on stderr.
+ */
+function flockUnsupported(result) {
+  if (result.error) return true;
+  const stderr = String(result.stderr ?? "");
+  return /unrecognized option|invalid option|applet not found|Usage:/.test(stderr);
+}
+
+/**
+ * Probe whether the run that owns a work dir still holds its lock.
+ *
+ * "locked"  — a live run holds it, so the work dir must not be touched.
+ * "free"    — nobody holds it, so the owning run is gone and the dir is
+ *             reclaimable.
+ * "unknown" — the platform cannot answer (no flock, or the file is absent),
+ *             and the caller falls back to the owner record and the age
+ *             guard rather than guessing.
+ *
+ * The exit code is read without -E, because util-linux's flock and busybox's
+ * disagree about what -E means: util-linux reads it as the conflict exit
+ * code, busybox does not know the option at all.  Both report a conflict as
+ * exit 1, so the portable reading is "0 means the lock was free, anything
+ * else means it was not".
+ */
+export function probeArchiveLock(workDir, { run = spawnSync } = {}) {
+  const lockPath = lockPathFor(workDir);
+  // A dir with NO lock file was never claimed by a lock-aware run, so its
+  // absence is not evidence of death: the answer is "unknown".
+  if (!existsSync(lockPath)) return "unknown";
+  const result = run("flock", ["-n", lockPath, "true"], {
+    stdio: ["ignore", "ignore", "pipe"],
+    encoding: "utf8",
+  });
+  if (flockUnsupported(result)) return "unknown";
+  // Exit 0 means this probe took the lock, so nobody held it.  Every other
+  // outcome is read as "locked": over-estimating liveness only delays a
+  // reclaim, while under-estimating it would delete a live run's dir.
+  return result.status === 0 ? "free" : "locked";
+}
+
+/**
+ * Take the archive lock for a run and hold it until released.
+ *
+ * The lock is taken by a `flock` child whose command announces itself on
+ * stdout and then blocks reading the pipe this process owns.  Waiting for
+ * that announcement is what makes the ordering safe: the caller creates the
+ * work dir only once the lock is provably held, so a reclaimer that sees the
+ * dir always knows the lock was taken, and a reclaimer that sees the lock
+ * free knows the run is gone.
+ *
+ * When this process ends — cleanly or by SIGKILL — the kernel closes the
+ * pipe, the command sees EOF and exits, and the kernel drops the flock.  So a
+ * killed run leaves NO lock behind, which is what makes the lock a usable
+ * liveness proof: the next container can take it and know the old run is
+ * gone.  A pid cannot offer that, because the next container has a
+ * different pid namespace and the recorded pid means nothing there.
+ *
+ * The child runs in its own process group on purpose.  `flock` passes its lock
+ * fd to the command it runs, so killing the `flock` process alone would leave
+ * that command holding the lock FOREVER — the work dir could then never be
+ * reclaimed.  Killing the whole group takes the fd with it.
+ */
+export async function holdArchiveLock(lockPath, { spawnImpl = spawn, timeoutMs = 10_000 } = {}) {
+  let child;
+  try {
+    child = spawnImpl("flock", ["-x", lockPath, "sh", "-c", "echo ready; exec cat"], {
+      stdio: ["pipe", "pipe", "inherit"],
+      detached: true,
+    });
+  } catch (error) {
+    log(`WARNING: could not start flock (${error.code || error.message}); the archive runs without a lock`);
+    return { lockPath, held: false, async release() {} };
+  }
+  // A missing flock binary surfaces as an async 'error' event, not a throw.
+  child.on?.("error", (error) => {
+    log(`WARNING: flock failed to start (${error.code || error.message}); the archive runs without a lock`);
+  });
+
+  // Wait until the lock is provably held: the command only announces itself
+  // after flock has taken the lock.
+  const ready = await new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    timer.unref?.();
+    let buffered = "";
+    child.stdout?.on("data", (chunk) => {
+      buffered += String(chunk);
+      if (buffered.includes("ready")) finish(true);
+    });
+    child.on("exit", () => finish(false));
+    child.on("error", () => finish(false));
+  });
+  if (!ready) {
+    log("WARNING: the archive lock could not be confirmed; the reclaim falls back to the age guard");
+  }
+
+  let released = false;
+  return {
+    lockPath,
+    held: ready,
+    async release() {
+      if (released) return;
+      released = true;
+      // Closing the pipe is what releases the lock: the command sees EOF,
+      // exits, and the kernel drops the flock it was holding.
+      try {
+        child.stdin?.end();
+      } catch {
+        /* the child is already gone */
+      }
+      const exited = await waitForChildExit(child, 2000);
+      if (!exited) {
+        // The backstop: take down the whole group, so no surviving process
+        // keeps the lock held.
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            /* the child is already gone */
+          }
+        }
+      }
+      try {
+        child.stdin?.destroy();
+      } catch {
+        /* already closed */
+      }
+    },
+  };
+}
+
+/** Resolve true when the child has exited, false when it is still running. */
+function waitForChildExit(child, timeoutMs) {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (exited) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(exited);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    timer.unref?.();
+    child.once("exit", () => finish(true));
+    child.once("error", () => finish(true));
+  });
 }
 
 /**
@@ -192,17 +461,26 @@ export function readOwnerRecord(workDir) {
  * The age guard alone was too slow: a run killed by an app-container
  * replacement (UM-1683) leaves an 8.5 GB snapshot behind, and because the
  * next attempt is another day away the bytes sat on the root filesystem for a
- * full day — three attempts in one day left 26 GB there.  The owner record
- * makes the question answerable: a run whose process is provably gone is
- * reclaimable NOW, while a run that is still alive is never touched however
- * old its dir is.
+ * full day — three attempts in one day left 26 GB there.
  *
- * The age guard stays as the fallback for a dir with no readable owner
- * record, which is what a run from before this change leaves behind.
+ * The answer comes from the archive LOCK first, because that is the only
+ * signal that survives a container replacement: the lock lives on the shared
+ * volume and the kernel releases it when the holder dies, while a pid does
+ * not even mean the same thing in the next container.  The owner record is
+ * the fallback for a dir whose lock cannot be probed, and the age guard is
+ * the last resort.
+ *
+ * A run that is provably alive is never touched, however old its directory
+ * is; a run that is provably gone is reclaimed at once.
  */
 export function reclaimStaleWorkDirs(
   workDirBase,
-  { now = Date.now(), staleWorkDirMs = DEFAULTS.staleWorkDirMs, status = ownerStatus } = {}
+  {
+    now = Date.now(),
+    staleWorkDirMs = DEFAULTS.staleWorkDirMs,
+    status = ownerStatus,
+    probeLock = probeArchiveLock,
+  } = {}
 ) {
   mkdirSync(workDirBase, { recursive: true });
   const staleCutoff = now - staleWorkDirMs;
@@ -217,18 +495,31 @@ export function reclaimStaleWorkDirs(
     } catch {
       continue; // vanished underneath us; nothing to reclaim
     }
-    const ownerState = owner ? status(owner) : "unknown";
-    if (ownerState === "alive") continue; // still running: never touch it
-    if (ownerState === "dead") {
+    // The lock is the primary signal: it is shared by every container on the
+    // volume, and the kernel releases it the instant the owning run dies.
+    const lockState = probeLock(stalePath);
+    if (lockState === "locked") continue; // a live run owns it: never touch it
+    if (lockState === "free") {
       log(`reclaiming work dir of a run that is gone: ${entry.name}`);
       rmSync(stalePath, { recursive: true, force: true });
+      rmSync(lockPathFor(stalePath), { force: true });
       reclaimed.push(entry.name);
       continue;
     }
-    // No owner record, or the platform cannot say: fall back to age.
+    // No usable lock: fall back to the owner record, then to the age guard.
+    const ownerState = owner ? status(owner) : "unknown";
+    if (ownerState === "alive") continue;
+    if (ownerState === "dead") {
+      log(`reclaiming work dir of a run that is gone: ${entry.name}`);
+      rmSync(stalePath, { recursive: true, force: true });
+      rmSync(lockPathFor(stalePath), { force: true });
+      reclaimed.push(entry.name);
+      continue;
+    }
     if (mtimeMs >= staleCutoff) continue;
     log(`reclaiming stale work dir from a previous run: ${entry.name}`);
     rmSync(stalePath, { recursive: true, force: true });
+    rmSync(lockPathFor(stalePath), { force: true });
     reclaimed.push(entry.name);
   }
   return reclaimed;
@@ -703,7 +994,15 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
     throw new Error(`database not found at ${config.dbPath}`);
   }
 
-  const workDir = mkdtempSync(join(config.workDirBase, "run-"));
+  // Take the archive lock BEFORE the work dir exists, and only then create
+  // the dir.  That ordering is what makes the reclaim safe: a reclaimer that
+  // sees a work dir always knows its lock was already taken, so "the lock is
+  // free" can only mean "the run is gone", never "the run has not started
+  // yet".  The lock lives on the shared volume and the kernel drops it the
+  // instant the run dies, so this holds across containers.
+  const workDir = join(config.workDirBase, newRunName());
+  const lock = await holdArchiveLock(lockPathFor(workDir));
+  mkdirSync(workDir, { recursive: true });
   // Record the owner before the heavy work starts, so a run that is killed
   // mid-snapshot is recognised as dead by the next sweep (UM-1683).
   writeOwnerRecord(workDir);
@@ -860,7 +1159,12 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
     );
     return result;
   } finally {
+    // Remove the work dir BEFORE releasing the lock: the reclaim in another
+    // container reads the lock to decide whether the dir is live, and it must
+    // never see a dir whose lock is already free.
     rmSync(workDir, { recursive: true, force: true });
+    await lock.release();
+    rmSync(lock.lockPath, { force: true });
   }
 }
 
