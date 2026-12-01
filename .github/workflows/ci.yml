@@ -306,6 +306,9 @@ jobs:
       - name: Test R2 weekly archive
         run: npm run test:r2-archive
 
+      - name: Test R2 weekly archive host wrapper
+        run: npm run test:r2-archive-host
+
       - name: Test startup configuration
         run: npm run test:startup-config
 
