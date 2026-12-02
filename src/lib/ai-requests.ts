@@ -195,13 +195,33 @@ async function mergeCodexApiIntoStoredCompletion(input: AiRequestInput): Promise
   const startMs = input.occurredAt.getTime() - (input.durationMs ?? 0);
   const totalMs = Math.max(0, completion.occurredAt.getTime() - startMs);
   const update = coalesceUpdate(completion, { ...input, durationMs: undefined });
-  await prisma.aiRequest.update({
-    where: { id: completion.id },
-    data: {
-      ...update,
-      durationMs: Math.min(totalMs, 2_147_483_647),
-    },
-  });
+  const durationMs = Math.min(totalMs, 2_147_483_647);
+  try {
+    await prisma.aiRequest.update({
+      where: { id: completion.id },
+      data: {
+        ...update,
+        durationMs,
+        // The row answers to the api_request's key from here on.  The
+        // api_request was never stored under its own key, because it joined
+        // this row, so a redelivered api_request would not find it and would
+        // add a second, token-less row for the same model call.  With the key
+        // handed over, the redelivery finds THIS row and is a duplicate.  The
+        // completion's own replay is still caught by its (sessionId,
+        // occurredAt) check, because the row keeps the completion's time.
+        dedupeKey: input.dedupeKey,
+      },
+    });
+  } catch (error) {
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== "P2002") throw error;
+    // The api_request already has a row of its own, so its key cannot be
+    // taken over.  Merge the fields and leave the completion's key in place;
+    // the api_request's own row is the one a redelivery finds.
+    await prisma.aiRequest.update({
+      where: { id: completion.id },
+      data: { ...update, durationMs },
+    });
+  }
   return "merged";
 }
 

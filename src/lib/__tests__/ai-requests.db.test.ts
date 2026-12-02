@@ -103,6 +103,28 @@ describe("codex api_request / response.completed stitch", () => {
     expect(await prisma.aiRequest.count()).toBe(1);
   });
 
+  it("treats a redelivered api_request that already joined a completion as a duplicate", async () => {
+    const [completion] = completionInputs();
+    const [api] = apiInputs();
+
+    // The completion was stored first and the api_request joined its row.
+    await persistAiRequests([completion]);
+    await persistAiRequests([api]);
+    expect(await prisma.aiRequest.count()).toBe(1);
+
+    // The exporter redelivers the same api_request.  It was never stored
+    // under its own key, so without the key handover this added a second,
+    // token-less row for the same model call.
+    const again = await persistAiRequests([api]);
+    expect(again.inserted).toBe(0);
+    expect(again.merged).toBe(0);
+    expect(await prisma.aiRequest.count()).toBe(1);
+
+    const rows = await prisma.aiRequest.findMany();
+    expect(rows[0].outputTokens).toBe(1200);
+    expect(rows[0].durationMs).toBe(TOTAL_MS);
+  });
+
   it("keeps two different calls in one conversation as two rows", async () => {
     const [api] = apiInputs();
     const [completion] = completionInputs();
