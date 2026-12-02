@@ -181,13 +181,13 @@ async function main() {
   }
   if (result.usageAck) {
     log(
-      `usage ingest ack: ${JSON.stringify({ received: result.usageAck.received, persisted: result.usageAck.persisted, rejected: result.usageAck.rejected, conflicted: result.usageAck.conflicted ?? 0 })}`,
+      `usage ingest ack: ${JSON.stringify({ received: result.usageAck.received, persisted: result.usageAck.persisted, duplicates: result.usageAck.duplicates ?? 0, pruned: result.usageAck.pruned ?? 0, rejected: result.usageAck.rejected, conflicted: result.usageAck.conflicted ?? 0 })}`,
     );
     if (result.usageAck.rejected > 0) fail(`Ingest reported rejections: ${result.usageAck.rejected}`);
   }
   if (result.spendAck) {
     log(
-      `spend ingest ack: ${JSON.stringify({ received: result.spendAck.received, persisted: result.spendAck.persisted, rejected: result.spendAck.rejected, conflicted: result.spendAck.conflicted ?? 0 })}`,
+      `spend ingest ack: ${JSON.stringify({ received: result.spendAck.received, persisted: result.spendAck.persisted, duplicates: result.spendAck.duplicates ?? 0, pruned: result.spendAck.pruned ?? 0, rejected: result.spendAck.rejected, conflicted: result.spendAck.conflicted ?? 0 })}`,
     );
     if (result.spendAck.rejected > 0) fail(`Ingest reported rejections: ${result.spendAck.rejected}`);
   }

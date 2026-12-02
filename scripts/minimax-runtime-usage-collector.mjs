@@ -262,7 +262,9 @@ async function main() {
         received: ack.received,
         persisted: ack.persisted,
         duplicates: ack.duplicates ?? 0,
+        pruned: ack.pruned ?? 0,
         rejected: ack.rejected,
+        conflicted: ack.conflicted ?? 0,
         dryRun: ack.dryRun ?? false,
       })}`
     );

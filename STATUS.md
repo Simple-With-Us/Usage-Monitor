@@ -1,3 +1,26 @@
+## Current (2026-12-02 MM — UM-1686: the collectors dropped the ingest acknowledgement counters)
+
+The ingest acknowledgement's counters were dropped on the way back to the
+collectors, so every collector logged `duplicates=0, pruned=0` whatever the
+receiver had reported.  The receiver itself always added up (`persisted +
+duplicates + pruned + rejected === received`), and no batch was lost: the
+collector refuses an acknowledgement that does not add up and retries it before
+failing loudly, so the checkpoint never advanced on an unexplained batch.  The
+counters now travel with the acknowledgement to the collector's log line, a new
+exported `usageIngestAckAddsUp` holds that invariant and warns when a batch
+fails it, and the two places that rebuilt the counters from parts (the deepseek
+reducer and the fleet totals) sum them with a zero default, so an injected
+acknowledgement cannot print `NaN` where a count belongs.
+
+Verification: `npm run test:session-token-collectors` passes with 7 new
+assertions; `npx eslint` over all 18 changed files is clean.  The full `vitest`
+suite and `npm run test:collector-runtime` cannot run in this server worktree
+(the native `better_sqlite3` module fails to self-register through the symlinked
+`node_modules`, and the collector-runtime gate wants Node 24 while the host runs
+Node 22) and fail identically on the clean baseline, so CI on Node 24 is the
+authoritative gate for those two.  Rollout:
+`docs/rollouts/2026-12-02-um-1686-ack-counters.md`.
+
 ## Current (2026-11-30 MM — Weekly R2 archive recovers its credentials)
 
 The host cron runs `docker exec` into the app container, which carries only the Infisical bootstrap identity, so the weekly second-vendor archive wrote `credentials_missing` on 2026-11-21 11:00pm even though the app's own process env held every `R2_ARCHIVE_*` value.  The entrypoint now re-runs itself once through `scripts/infisical-run.mjs` when the archive keys are absent but a bootstrap identity is present, guarded against a loop and with an operator opt-out.  A failed injector now writes its own failure receipt, so a broken hand-off can no longer leave the previous week's `ok: true` in place, and the work dir a killed run leaves behind is reclaimed even on a week that cannot archive.

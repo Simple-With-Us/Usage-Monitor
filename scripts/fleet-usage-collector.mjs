@@ -275,7 +275,10 @@ export function fleetIngestJobs({ quotaEvents = [], sessionResults = {} } = {}) 
 export async function postFleetJobs(jobs, { ingestUrl, dryRun = false, log = () => {}, post = postUsageBatches }) {
   let received = 0;
   let persisted = 0;
+  let duplicates = 0;
+  let pruned = 0;
   let rejected = 0;
+  let conflicted = 0;
   let sawDryRun = false;
   const failedSeats = [];
   for (const job of jobs) {
@@ -290,7 +293,10 @@ export async function postFleetJobs(jobs, { ingestUrl, dryRun = false, log = () 
       });
       received += ack.received;
       persisted += ack.persisted;
+      duplicates += ack.duplicates ?? 0;
+      pruned += ack.pruned ?? 0;
       rejected += ack.rejected;
+      conflicted += ack.conflicted ?? 0;
       sawDryRun = sawDryRun || Boolean(ack.dryRun);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -298,7 +304,7 @@ export async function postFleetJobs(jobs, { ingestUrl, dryRun = false, log = () 
       log(`  ! seat ${job.producerId} upload failed: ${message}`);
     }
   }
-  return { received, persisted, rejected, dryRun: sawDryRun, failedSeats };
+  return { received, persisted, duplicates, pruned, rejected, conflicted, dryRun: sawDryRun, failedSeats };
 }
 
 async function main() {
@@ -340,13 +346,13 @@ async function main() {
     return;
   }
 
-  const { received, persisted, rejected, dryRun, failedSeats } = await postFleetJobs(jobs, {
+  const { received, persisted, duplicates, pruned, rejected, conflicted, dryRun, failedSeats } = await postFleetJobs(jobs, {
     ingestUrl: INGEST_URL,
     dryRun: DRY || args.dryRun,
     log,
   });
   log(
-    `Pass complete: seats=${jobs.length} received=${received} persisted=${persisted} rejected=${rejected} failedSeats=${failedSeats.length}${
+    `Pass complete: seats=${jobs.length} received=${received} persisted=${persisted} duplicates=${duplicates} pruned=${pruned} rejected=${rejected} conflicted=${conflicted} failedSeats=${failedSeats.length}${
       dryRun ? " (dry-run)" : ""
     }`
   );
