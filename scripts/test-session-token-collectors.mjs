@@ -32,6 +32,7 @@ import {
   parseGrokUpdatesJsonl,
   parseOpencodeMessageRows,
   splitInclusiveCache,
+  usageIngestAckAddsUp,
 } from "./lib/session-token-collectors.mjs";
 import { collectDeepSeekEvents } from "./deepseek-usage-collector.mjs";
 import { collectCodexEvents } from "./codex-usage-collector.mjs";
@@ -1537,6 +1538,62 @@ assert(
   } finally {
     globalThis.fetch = realFetch;
   }
+}
+
+// UM-1686: the acknowledgement has to add up, and every counter has to reach
+// the collector's log line.  The receiver counts a replayed event as a
+// duplicate, so a batch whose events are already stored is not a lost batch;
+// but the collector used to drop the duplicate and pruned counters before it
+// logged them, so the line read "received 63, persisted 0, duplicates 0,
+// rejected 0", which is not a state the receiver can be in.
+{
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({ ok: true, received: 3, persisted: 0, duplicates: 3, pruned: 0, rejected: 0 }),
+      { status: 200 }
+    );
+  const logs = [];
+  try {
+    const ack = await postUsageBatches({
+      events: [
+        { eventId: "dup-1", occurredAt: "2026-11-19T01:00:00.000Z" },
+        { eventId: "dup-2", occurredAt: "2026-11-19T01:00:01.000Z" },
+        { eventId: "dup-3", occurredAt: "2026-11-19T01:00:02.000Z" },
+      ],
+      ingestUrl: "http://localhost/ingest",
+      ingestToken: "t",
+      producerId: "test",
+      log: (m) => logs.push(m),
+    });
+    assert(
+      ack.received === 3 && ack.persisted === 0 && ack.duplicates === 3 && ack.pruned === 0,
+      `the duplicate counter reaches the collector: ${JSON.stringify(ack)}`
+    );
+    assert(
+      !logs.some((m) => m.includes("does not add up")),
+      "an acknowledgement that adds up is not warned about"
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  // The invariant itself:  the five counters account for every received event.
+  assert(
+    usageIngestAckAddsUp({ received: 3, persisted: 0, duplicates: 3, pruned: 0, rejected: 0 }),
+    "a fully duplicated batch adds up"
+  );
+  assert(
+    usageIngestAckAddsUp({ received: 4, persisted: 3, duplicates: 0, pruned: 1, rejected: 0, conflicted: 0 }),
+    "a pruned batch adds up"
+  );
+  assert(
+    usageIngestAckAddsUp({ received: 2, persisted: 1, duplicates: 0, pruned: 0, rejected: 0, conflicted: 1 }),
+    "a batch with an isolated conflict adds up"
+  );
+  assert(
+    !usageIngestAckAddsUp({ received: 63, persisted: 0, duplicates: 0, pruned: 0, rejected: 0 }),
+    "the shape UM-1686 reported does not add up"
+  );
 }
 
 // AFC-667: the claude-code quota batch must present its ingest bearer, and a

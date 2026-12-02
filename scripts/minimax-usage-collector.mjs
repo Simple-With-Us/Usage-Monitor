@@ -100,7 +100,7 @@ async function main() {
     dryRun: DRY,
     log,
   });
-  log(`ingest ack: ${JSON.stringify({ received: ack.received, persisted: ack.persisted, rejected: ack.rejected, dryRun: ack.dryRun ?? false })}`);
+  log(`ingest ack: ${JSON.stringify({ received: ack.received, persisted: ack.persisted, duplicates: ack.duplicates ?? 0, pruned: ack.pruned ?? 0, rejected: ack.rejected, conflicted: ack.conflicted ?? 0, dryRun: ack.dryRun ?? false })}`);
   if (ack.rejected > 0) throw new Error(`Ingest reported rejections: ${ack.rejected}`);
 }
 
