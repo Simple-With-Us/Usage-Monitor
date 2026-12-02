@@ -950,12 +950,12 @@ const claudeCrossHostFixture = [
 ].join("\n");
 const claudeServerHost = parseClaudeSessionJsonl(claudeCrossHostFixture, {
   fileKey: claudeTranscriptFileKey(
-    "/home/jay/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
   ),
 });
 const claudeMacHost = parseClaudeSessionJsonl(claudeCrossHostFixture, {
   fileKey: claudeTranscriptFileKey(
-    "/Users/jay/.claude/projects/ssh-39fed919-b9a5-4ec5-b4bb-16bc76432fb4/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
+    "/Users/test-user/.claude/projects/ssh-39fed919-b9a5-4ec5-b4bb-16bc76432fb4/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
   ),
 });
 assert(
@@ -967,10 +967,10 @@ assert(
 // different roots is the same key.
 assert(
   claudeTranscriptFileKey(
-    "/home/jay/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
   ) ===
     claudeTranscriptFileKey(
-      "/Users/jay/.claude/projects/ssh-39fed919-b9a5-4ec5-b4bb-16bc76432fb4/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
+      "/Users/test-user/.claude/projects/ssh-39fed919-b9a5-4ec5-b4bb-16bc76432fb4/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
     ),
   "the transcript file key does not carry the host's path"
 );
@@ -978,7 +978,7 @@ assert(
 // sessionId on its lines, so the copy carries the original's identity.
 const claudeResumedCopy = parseClaudeSessionJsonl(claudeCrossHostFixture, {
   fileKey: claudeTranscriptFileKey(
-    "/home/jay/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/resumed-3f1c9a.jsonl"
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/resumed-3f1c9a.jsonl"
   ),
 });
 assert(
@@ -991,7 +991,7 @@ assert(
 // the id names the call and not the place the transcript happens to sit.
 const claudeCopiedIntoAnotherFile = parseClaudeSessionJsonl(claudeCrossHostFixture, {
   fileKey: claudeTranscriptFileKey(
-    "/home/jay/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/39fed919-b9a5-4ec5-b4bb-16bc76432fb4/subagents/agent-aa9b9aa96be01dd4f.jsonl"
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/39fed919-b9a5-4ec5-b4bb-16bc76432fb4/subagents/agent-aa9b9aa96be01dd4f.jsonl"
   ),
 });
 assert(
@@ -1016,7 +1016,7 @@ const claudeSecondCallFixture = [
 ].join("\n");
 const claudeTwoCalls = parseClaudeSessionJsonl(claudeSecondCallFixture, {
   fileKey: claudeTranscriptFileKey(
-    "/home/jay/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
   ),
 });
 const claudeTwoCallIds = new Set(claudeTwoCalls.map((event) => event.eventId));
@@ -1039,12 +1039,12 @@ const claudeNoSessionFixture = [
 ].join("\n");
 const claudeNoSessionServer = parseClaudeSessionJsonl(claudeNoSessionFixture, {
   fileKey: claudeTranscriptFileKey(
-    "/home/jay/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
   ),
 });
 const claudeNoSessionMac = parseClaudeSessionJsonl(claudeNoSessionFixture, {
   fileKey: claudeTranscriptFileKey(
-    "/Users/jay/.claude/projects/ssh-d12acb3f-99af-5fe5-a096-fed5af294f23/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
+    "/Users/test-user/.claude/projects/ssh-d12acb3f-99af-5fe5-a096-fed5af294f23/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
   ),
 });
 assert(
