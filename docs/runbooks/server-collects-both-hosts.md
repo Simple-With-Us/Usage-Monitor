@@ -41,9 +41,14 @@ run, so the collector reads a copy that is minutes old at most:
 
     */15 5,20,35,50 * * * jay /usr/local/sbin/um-mac-claude-sync.sh
 
-The collector's own cron entry carries the extra root:
+The collector's own run reads the extra root from the seat's secrets file,
+which its wrapper sources before it starts:
 
     USAGE_MONITOR_CLAUDE_PROJECT_ROOTS=/mnt/fleet-extra/apps/runtime/mac-claude-projects
+
+The variable is in the secrets file rather than in the cron line, so the
+collector's token and its extra roots are read from one place, and the cron
+line carries nothing but the command.
 
 ## What has to be true before the Mac's collector stops
 
