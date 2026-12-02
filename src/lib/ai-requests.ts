@@ -18,6 +18,12 @@ import type { AiRequestInput } from "@/lib/otlp/ai-request-mapper";
 // is stored on its own.  A replayed completion is recognised by its exact
 // (sessionId, occurredAt) on an already-completed row.
 //
+// The two records travel in separate OTLP batches, so they can be persisted
+// in either order (UM-1600).  When the completion is stored first it becomes
+// a row with tokens and no duration, and the api_request that arrives later
+// joins that row instead of adding a second half-row for the same call.  One
+// model call is one AiRequest row either way.
+//
 // Callers must hold the ingest admission token: rows are read then written.
 // ---------------------------------------------------------------------------
 
@@ -163,13 +169,60 @@ async function stitchCodexCompletion(input: AiRequestInput): Promise<"inserted" 
   return "merged";
 }
 
+/**
+ * The Codex api_request of a call whose completion was already stored: join
+ * that row instead of inserting a second half-row for the same model call.
+ * The completion row keeps its own time; the duration is the total, measured
+ * from the api_request's start (its headers time minus its own duration).
+ */
+async function mergeCodexApiIntoStoredCompletion(input: AiRequestInput): Promise<"merged" | null> {
+  if (!input.sessionId) return null;
+  const completion = await prisma.aiRequest.findFirst({
+    where: {
+      harness: "codex",
+      sessionId: input.sessionId,
+      durationMs: null,
+      outputTokens: { not: null },
+      occurredAt: {
+        gte: input.occurredAt,
+        lte: new Date(input.occurredAt.getTime() + CODEX_STITCH_WINDOW_MS),
+      },
+    },
+    orderBy: { occurredAt: "asc" },
+  });
+  if (!completion) return null;
+
+  const startMs = input.occurredAt.getTime() - (input.durationMs ?? 0);
+  const totalMs = Math.max(0, completion.occurredAt.getTime() - startMs);
+  const update = coalesceUpdate(completion, { ...input, durationMs: undefined });
+  await prisma.aiRequest.update({
+    where: { id: completion.id },
+    data: {
+      ...update,
+      durationMs: Math.min(totalMs, 2_147_483_647),
+    },
+  });
+  return "merged";
+}
+
+/** A Codex api_request: join the completion that arrived first, else store it. */
+async function persistCodexApi(input: AiRequestInput): Promise<"inserted" | "merged" | "duplicate"> {
+  const merged = await mergeCodexApiIntoStoredCompletion(input);
+  if (merged) return merged;
+  return upsertCoalesce(input);
+}
+
 export async function persistAiRequests(inputs: AiRequestInput[]): Promise<PersistAiRequestsResult> {
   const result: PersistAiRequestsResult = { inserted: 0, merged: 0, duplicates: 0, persistedInputs: [] };
   // Oldest first, so a Codex api_request in the same batch precedes its completion.
   const ordered = [...inputs].sort((a, b) => a.occurredAt.getTime() - b.occurredAt.getTime());
   for (const input of ordered) {
     const outcome =
-      input.kind === "codex-completion" ? await stitchCodexCompletion(input) : await upsertCoalesce(input);
+      input.kind === "codex-completion"
+        ? await stitchCodexCompletion(input)
+        : input.kind === "codex-api"
+          ? await persistCodexApi(input)
+          : await upsertCoalesce(input);
     if (outcome === "inserted") {
       result.inserted += 1;
       result.persistedInputs.push(input);

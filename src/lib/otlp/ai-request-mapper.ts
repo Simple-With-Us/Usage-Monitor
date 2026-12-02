@@ -52,6 +52,15 @@ import {
 //     platform default seat).  A `codex exec` launched by another seat is
 //     attributed to CODEX unless that launcher exports OTEL_RESOURCE_ATTRIBUTES.
 //
+// Dedupe keys (UM-1600): a Codex api_request/websocket_request and its
+// response.completed are two OTLP records for one model call, so each record
+// needs its own key.  Codex puts the same conversation-level fields on every
+// event and its `event.timestamp` has millisecond resolution, so the key also
+// carries the record's own `timeUnixNano`: two different calls can then never
+// share a key, while a replayed record (same `timeUnixNano`) still maps to
+// the same row.  `auth.request_id` (the upstream response id of that one
+// call) and the endpoint/model are part of the key for the same reason.
+//
 // Served vs requested model: neither harness exports a separate response-model
 // attribute (Claude Code's llm_request span has gen_ai.request.model equal to
 // `model` and only gen_ai.response.id; Codex events carry `model` and `slug`
@@ -128,6 +137,18 @@ function int(value: unknown): number | undefined {
 function num(value: unknown): number | undefined {
   const n = typeof value === "string" && value.trim() ? Number(value) : value;
   return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+/**
+ * The OTLP record's own identity.  Codex stamps every log event with the same
+ * conversation-level fields and `event.timestamp` has millisecond resolution,
+ * so those fields alone cannot separate two calls that start in the same
+ * millisecond.  `timeUnixNano` is per record and survives an exporter retry,
+ * so a replayed record still maps to the same row.
+ */
+function recordIdentity(record: OtlpLogRecord): string {
+  const nanos = record.timeUnixNano ?? record.observedTimeUnixNano;
+  return nanos == null ? "" : String(nanos);
 }
 
 function hash(parts: unknown[]): string {
@@ -293,7 +314,8 @@ function codexBase(attrs: FlatAttributes, arrays: Record<string, string>) {
 function codexApiRequest(
   attrs: FlatAttributes,
   arrays: Record<string, string>,
-  occurredAt: Date
+  occurredAt: Date,
+  record: OtlpLogRecord
 ): AiRequestInput {
   const statusCode = int(attrs["http.response.status_code"]);
   const errorMessage = str(attrs["error.message"], ERROR_MAX);
@@ -310,6 +332,10 @@ function codexApiRequest(
       attrs["attempt"],
       attrs["duration_ms"],
       attrs["event.name"],
+      attrs["model"],
+      attrs["endpoint"],
+      attrs["auth.request_id"],
+      recordIdentity(record),
     ])}`,
     kind: "codex-api",
     durationMs: int(attrs["duration_ms"]),
@@ -322,7 +348,8 @@ function codexApiRequest(
 function codexCompletion(
   attrs: FlatAttributes,
   arrays: Record<string, string>,
-  occurredAt: Date
+  occurredAt: Date,
+  record: OtlpLogRecord
 ): AiRequestInput {
   const input = int(attrs["input_token_count"]);
   const cacheRead = int(attrs["cached_token_count"]);
@@ -331,7 +358,14 @@ function codexCompletion(
     input != null ? Math.max(0, input - (cacheRead ?? 0) - (cacheWrite ?? 0)) : undefined;
   return {
     ...codexBase(attrs, arrays),
-    dedupeKey: `codex|done|${hash([attrs["conversation.id"], attrs["event.timestamp"], input, attrs["output_token_count"]])}`,
+    dedupeKey: `codex|done|${hash([
+      attrs["conversation.id"],
+      attrs["event.timestamp"],
+      input,
+      attrs["output_token_count"],
+      attrs["model"],
+      recordIdentity(record),
+    ])}`,
     kind: "codex-completion",
     servedModel: str(attrs["model"]),
     ttftMs: int(attrs["ttft_ms"]),
@@ -391,13 +425,13 @@ export function mapOtlpLogsToAiRequests(request: OtlpExportLogsServiceRequest): 
           // also reports its own housekeeping HTTP calls through this event),
           // and no response.completed will ever arrive to complete it.  Storing
           // it left permanent zero-token rows grouped as model "unknown" (UM-1610).
-          if (str(attrs["model"])) mapped = codexApiRequest(attrs, arrays, occurredAt);
+          if (str(attrs["model"])) mapped = codexApiRequest(attrs, arrays, occurredAt, record);
         } else if (
           name === "codex.sse_event" &&
           attrs["event.kind"] === "response.completed" &&
           attrs["output_token_count"] !== undefined
         ) {
-          mapped = codexCompletion(attrs, arrays, occurredAt);
+          mapped = codexCompletion(attrs, arrays, occurredAt, record);
         }
         if (mapped && requests.length < MAX_REQUESTS_PER_BATCH) requests.push(mapped);
         else ignored += 1;
