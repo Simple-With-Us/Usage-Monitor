@@ -1054,6 +1054,62 @@ assert(
   "a transcript without its own sessionId still gets one event id on both hosts"
 );
 
+// Two DIFFERENT transcripts can carry the same file name: a session resumed
+// into a file that kept an old name, a transcript copied into a flat folder.
+// The name alone would collapse them into one key, and one of the two calls
+// would be dropped as a duplicate of the other.  The transcript's own first
+// line tells them apart, and that line is the same in every copy of the file.
+//
+// Both transcripts below carry the same usage and no session id and no message
+// id of their own, so before the fix their event ids were identical and the
+// second transcript's call was silently dropped.
+const claudeSameNameFixture = [
+  JSON.stringify({
+    type: "assistant",
+    timestamp: "2026-12-02T05:53:37.498Z",
+    message: {
+      model: "claude-opus-5-5",
+      usage: { input_tokens: 2, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    },
+  }),
+].join("\n");
+const claudeSameNameOtherFixture = [
+  JSON.stringify({
+    type: "assistant",
+    timestamp: "2026-12-01T11:02:03.004Z",
+    message: {
+      model: "claude-opus-5-5",
+      usage: { input_tokens: 2, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    },
+  }),
+].join("\n");
+const claudeSameNameServer = parseClaudeSessionJsonl(claudeSameNameFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Usage-Monitor/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
+  ),
+});
+const claudeSameNameMac = parseClaudeSessionJsonl(claudeSameNameFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/Users/test-user/.claude/projects/ssh-d12acb3f-99af-5fe5-a096-fed5af294f23/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
+  ),
+});
+const claudeSameNameOther = parseClaudeSessionJsonl(claudeSameNameOtherFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
+  ),
+});
+assert(
+  claudeSameNameServer.length > 0 &&
+    claudeSameNameServer.length === claudeSameNameMac.length &&
+    claudeSameNameServer.every((event, index) => event.eventId === claudeSameNameMac[index].eventId),
+  "a copy of a transcript without its own sessionId keeps the same event id"
+);
+assert(
+  claudeSameNameOther.length > 0 &&
+    claudeSameNameServer.every((event, index) => event.eventId !== claudeSameNameOther[index].eventId),
+  "two different transcripts with the same file name keep separate event ids"
+);
+
 // End to end through the collector itself: the same session under two hosts'
 // homes must produce the same event ids, because the collector derives the
 // identity from the transcript's own ids and not from the path.

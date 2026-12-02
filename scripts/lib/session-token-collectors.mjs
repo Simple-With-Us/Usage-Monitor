@@ -405,6 +405,35 @@ export function claudeTranscriptFileKey(file) {
 }
 
 /**
+ * A discriminator for a transcript file whose name alone does not identify it.
+ *
+ * Claude names a transcript after the session inside it, so the name is
+ * normally unique.  It is not an identity, though: two DIFFERENT transcripts
+ * can carry the same name - a session resumed into a file that kept an old
+ * name, a transcript copied into a flat folder - and a key built from the name
+ * alone collapses them into one, so the second transcript's call is dropped as
+ * a duplicate of the first (UM-1689 review finding).
+ *
+ * The transcript's own first line is the discriminator.  It is the file's first
+ * record, so it is the same bytes in every copy of the file on every host, and
+ * it does not move when the transcript grows: Claude Code appends to the end of
+ * the file, so the first line is written once and stays.
+ */
+function claudeTranscriptFingerprintFromLines(lines) {
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    return createHash("sha256").update(trimmed).digest("hex").slice(0, 16);
+  }
+  return "";
+}
+
+/** The same discriminator, for a caller that holds the transcript's text. */
+export function claudeTranscriptContentFingerprint(text) {
+  return claudeTranscriptFingerprintFromLines(String(text ?? "").split("\n"));
+}
+
+/**
  * The session a transcript line belongs to, in a form every host agrees on.
  *
  * A Claude transcript carries the session's own id on every line, and that id
@@ -414,10 +443,14 @@ export function claudeTranscriptFileKey(file) {
  * apart, and one call from another, is the call's own id (see
  * `claudeCallExtraId`).
  */
-export function resolveClaudeSessionKey(fileKey, sessionId) {
+export function resolveClaudeSessionKey(fileKey, sessionId, contentFingerprint) {
   if (sessionId) return sessionId;
   if (!fileKey) return "claude";
-  return fileKey;
+  // Without a session id of its own, the line is identified by the file it sits
+  // in, and the file's name is not enough: two different transcripts can carry
+  // the same name.  The file's own first line tells them apart, and it is the
+  // same line in every copy of the file, on every host.
+  return contentFingerprint ? `${fileKey}#${contentFingerprint}` : fileKey;
 }
 
 /**
@@ -467,6 +500,7 @@ export function parseClaudeSessionJsonl(
   const fallbackIso = fallbackOccurredAt ?? new Date(0).toISOString();
   const events = [];
   const lines = text.split("\n");
+  const contentFingerprint = claudeTranscriptFingerprintFromLines(lines);
   for (let lineNo = 0; lineNo < lines.length; lineNo += 1) {
     const line = lines[lineNo].trim();
     if (!line.startsWith("{")) continue;
@@ -515,7 +549,7 @@ export function parseClaudeSessionJsonl(
       // call two different event ids, so the receiver stores the same usage
       // twice.  The sessionId is the same string in every copy of the
       // transcript.
-      sessionKey: resolveClaudeSessionKey(fileKey, sessionId),
+      sessionKey: resolveClaudeSessionKey(fileKey, sessionId, contentFingerprint),
       occurredAtIso,
       model,
       ...(messageId ? { collectorCallId: messageId } : {}),

@@ -136,6 +136,14 @@ the two hosts: the Mac's collector wrote 23,535 rows and this server wrote
 rows.  That is the live cost of the defect, and it is what the cleanup has to
 remove.
 
+## The fallback session key, and the third id generation
+
+A transcript line that carries no `sessionId` of its own falls back to the file's name as the session key.  The name alone is not an identity: two different transcripts can carry the same name - a session resumed into a file that kept an old name, a transcript copied into a flat folder - and the two collapse into one key, so one of their calls is dropped as a duplicate of the other.  The transcript's own first line is the discriminator: it is the same bytes in every copy of the file on every host, and it does not move when the transcript grows, because Claude Code appends to the end of the file.
+
+That adds a third id generation, and it is a small one.  Over the seven days to Dec 2, 60 of the 108,928 claude-code rows carried no `session.id` at all, and all 60 were written by the Mac's collector.  The other 108,868 rows name their session, and their ids are the ones the second generation covers.
+
+The rows without a session id carry no `call.id` either, so they do not share the (call id, label, occurrence) group of the rows that do.  The cleanup's keeper for them is their own fallback key: the file's name and the file's first-line digest.
+
 ## Follow-ups, deliberately not in this change
 
 - **The server has to collect for both hosts.**  This change makes one call
