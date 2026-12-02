@@ -1094,7 +1094,8 @@ const twoRootsMacOnlyFixture = [
   }),
 ].join("\n");
 const claudeMacOnlyEvents = parseClaudeSessionJsonl(twoRootsMacOnlyFixture, {
-  fileKey: "5d2f4c1e-8b3a-4d90-9f21-77c0a1b2c3d4",
+  // A name, not a secret: the file key is the transcript's own file name.
+  fileKey: "mac-only-session-file",
 });
 const twoRootsRoot = await mkdtemp(join(tmpdir(), "um-claude-two-roots-"));
 const twoRootsServerHome = join(twoRootsRoot, "server", ".claude");
