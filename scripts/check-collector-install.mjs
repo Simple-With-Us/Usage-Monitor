@@ -139,16 +139,41 @@ export function checkCollectorInstall(source, destination) {
   if (!stat(scripts)) return { sourceSha: head, zodSpec, installDependencies: custody.installDependencies, checked: 0 };
   directory(destination); directory(scripts);
   let previous;
-  function baseline() {
-    if (previous) return previous;
+  let previousCommit;
+  function baselineCommit() {
+    if (previousCommit) return previousCommit;
     const version = custody.version;
     if (version === null) throw new Error("Installed collector baseline is not verifiable");
     const matches = [...version.matchAll(/^sha=([a-f0-9]{7,40})$/gm)];
     if (matches.length !== 1) throw new Error("Installed collector baseline is not verifiable");
     const commit = git(source, ["rev-parse", "--verify", "--end-of-options", `${matches[0][1]}^{commit}`]).trim();
     if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error("Installed collector baseline is not verifiable");
-    previous = tracked(source, commit);
+    previousCommit = commit;
+    return commit;
+  }
+  function baseline() {
+    if (previous) return previous;
+    previous = tracked(source, baselineCommit());
     return previous;
+  }
+  // The installed set is not always one commit's tree: an owner-directed additive patch can
+  // put a known upstream version of a collector file on top of the recorded baseline.  The
+  // property that makes such a set safe is that every installed file is a version upstream
+  // has actually produced, so the acceptable installed states of one path are the tracked
+  // versions of that path in the source HEAD's ancestry.  Bytes matching none of them are an
+  // independent modification, and that is still refused and preserved.
+  const versions = new Map();
+  function trackedVersions(name) {
+    if (versions.has(name)) return versions.get(name);
+    const found = new Set();
+    const commits = git(source, ["rev-list", "--full-history", head, "--", `scripts/${name}`]).split("\n").filter(Boolean);
+    for (const commit of commits) {
+      const row = git(source, ["ls-tree", "-z", commit, "--", `scripts/${name}`]);
+      const parsed = /^(100644|100755) blob ([a-f0-9]{40})\t/.exec(row);
+      if (parsed) found.add(`${parsed[2]}:${parsed[1]}`);
+    }
+    versions.set(name, found);
+    return found;
   }
   let checked = 0;
   function walk(dir = "") {
@@ -159,12 +184,13 @@ export function checkCollectorInstall(source, destination) {
       }
       if (!entry.isFile() || entry.isSymbolicLink() || !selected(name)) throw new Error(`Preserving unrecognized installed collector path: ${name}`);
       const desired = incoming.get(name);
-      if (!desired && !baseline().has(name)) throw new Error(`Preserving unrecognized installed collector helper: ${name}`);
+      if (!desired && !baseline().has(name) && !trackedVersions(name).size) throw new Error(`Preserving unrecognized installed collector helper: ${name}`);
       const current = inspect(join(scripts, name));
       checked += 1;
       if (desired?.sha256 === current.sha256 && desired.mode === current.mode) continue;
       const old = baseline().get(name);
-      if (!old || old.blob !== current.blob || old.mode !== current.mode) throw new Error(`Preserving independently modified installed collector: ${name}`);
+      if (old && old.blob === current.blob && old.mode === current.mode) continue;
+      if (!trackedVersions(name).has(`${current.blob}:${current.mode}`)) throw new Error(`Preserving independently modified installed collector: ${name}`);
     }
   }
   walk();

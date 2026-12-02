@@ -148,6 +148,49 @@ test("a previously tracked obsolete collector is identifiable without adopting u
   assert.equal(checkCollectorInstall(source, destination).checked, 4);
 }));
 
+test("a collector file added after the recorded baseline installs", () => fixture(({ source, destination, commit }) => {
+  const name = "lib/added-later.mjs";
+  writeFileSync(join(source, "scripts", name), "export const addedLater = 1;\n");
+  commit();
+  cpSync(join(source, "scripts", name), join(destination, "scripts", name));
+  writeFileSync(join(source, "scripts", name), "export const addedLater = 2;\n");
+  const sha = commit();
+  // The installed copy holds a tracked version of a path the recorded baseline does not
+  // have at all.  That is an installed state, so the preflight must let the install
+  // through instead of reading it as an independent modification.
+  assert.deepEqual(checkCollectorInstall(source, destination), { sourceSha: sha, zodSpec: "^4.6.6", installDependencies: true, checked: 4 });
+}));
+
+test("a collector file added after the recorded baseline is refused when its bytes are independent", () => fixture(({ source, destination, commit }) => {
+  const name = "lib/added-later.mjs";
+  writeFileSync(join(source, "scripts", name), "export const addedLater = 1;\n");
+  commit();
+  const path = join(destination, "scripts", name);
+  const independent = "export const addedLater = 'edited on the host';\n";
+  writeFileSync(path, independent);
+  writeFileSync(join(source, "scripts", name), "export const addedLater = 2;\n");
+  commit();
+  assert.throws(() => checkCollectorInstall(source, destination), /Preserving independently modified installed collector: lib\/added-later\.mjs/);
+  assert.equal(readFileSync(path, "utf8"), independent);
+}));
+
+test("a collector file added and retired after the recorded baseline stays identifiable", () => fixture(({ source, destination, commit }) => {
+  const name = "lib/added-then-retired.mjs";
+  writeFileSync(join(source, "scripts", name), "export const retired = true;\n");
+  commit();
+  cpSync(join(source, "scripts", name), join(destination, "scripts", name));
+  rmSync(join(source, "scripts", name)); commit();
+  assert.equal(checkCollectorInstall(source, destination).checked, 4);
+}));
+
+test("a collector file that was never tracked is still refused", () => fixture(({ source, destination }) => {
+  const name = "lib/never-tracked.mjs";
+  const path = join(destination, "scripts", name);
+  writeFileSync(path, "export const neverTracked = true;\n");
+  assert.throws(() => checkCollectorInstall(source, destination), /Preserving unrecognized installed collector helper: lib\/never-tracked\.mjs/);
+  assert.equal(readFileSync(path, "utf8"), "export const neverTracked = true;\n");
+}));
+
 test("an independently modified installed injector is preserved and refused", () => fixture(context => {
   const injector = join(context.source, "scripts", "collector-injector.mjs");
   writeFileSync(injector, "export {};\n");
@@ -207,6 +250,21 @@ test("a fresh fixture installation copies verified source and records the full p
   assert.match(readFileSync(join(fresh, "VERSION"), "utf8"), new RegExp(`^sha=${sha}\\n`));
   assert.equal(readFileSync(join(fresh, "scripts", "grok-usage-collector.mjs"), "utf8"), "export const original = true;\n");
   assert.equal(existsSync(join(fresh, "scripts", "check-collector-install.node-test.mjs")), false);
+}));
+
+test("a tree that does not parse is not recorded as installed", () => fixture(({ root, source, commit }) => {
+  writeFileSync(join(source, "scripts", "collector-injector.mjs"), "export {};\n");
+  writeFileSync(join(source, "scripts", "lib", "collector-sentry-bridge.mjs"), "export {};\n");
+  writeFileSync(join(source, "scripts", "run-subscription-quota-collector.sh"), "#!/bin/sh\nexit 0\n");
+  writeFileSync(join(source, "scripts", "grok-usage-collector.mjs"), "export const = ;\n");
+  commit();
+  const fresh = join(root, "broken-installed");
+  mkdirSync(join(fresh, "node_modules", "zod"), { recursive: true });
+  writeFileSync(join(fresh, "node_modules", "zod", "package.json"), '{"name":"zod"}\n');
+  const result = spawnSync("bash", [join(source, "scripts", "install-collectors.sh")], { encoding: "utf8", timeout: 15000, env: { ...process.env, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, UM_COLLECTORS_HOME: fresh } });
+  assert.notEqual(result.status, 0, "a tree that does not parse fails the install");
+  assert.equal(existsSync(join(fresh, "VERSION")), false, "a broken tree is never recorded as installed");
+  assert.equal(existsSync(join(fresh, ".VERSION.tmp")), false);
 }));
 
 for (const state of ["unchanged", "fresh"]) for (const kind of ["symlink", "dangling-symlink", "directory", "fifo", "hardlink"]) test(`VERSION ${kind} is refused on the ${state} scripts fast path`, () => fixture(context => {

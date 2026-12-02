@@ -62,15 +62,23 @@ if [[ "$INSTALL_ZOD" == 1 ]]; then
   (cd "$DEST" && npm install --omit=dev --no-audit --no-fund --silent "zod@${ZOD_VERSION}")
 fi
 
-printf 'sha=%s\ninstalled=%s\nsource=%s\n' "$SHA" "$(date -u +%FT%TZ)" "$SRC" > "$DEST/VERSION"
-
-# Syntax-check entry points, then resolve the common bridge dependency graph.
+# Syntax-check entry points, then resolve the common bridge dependency graph.  A tree
+# that does not parse is not an installed state, so the version is recorded only after
+# these pass: a broken source fails the install loudly instead of being recorded as
+# installed and left running.
 for f in "$DEST"/scripts/*-collector.mjs; do
   node --check "$f"
 done
 node --check "$DEST/scripts/collector-injector.mjs"
 node --input-type=module -e 'await import(process.argv[1]);' "$DEST/scripts/lib/collector-sentry-bridge.mjs"
 bash -n "$DEST/scripts/run-subscription-quota-collector.sh"
+
+# Record the installed version atomically.  An interrupted write that left a partial
+# VERSION would make the baseline unverifiable, and every later install would refuse.
+version_tmp="$(mktemp "$DEST/.VERSION.XXXXXX")"
+printf 'sha=%s\ninstalled=%s\nsource=%s\n' "$SHA" "$(date -u +%FT%TZ)" "$SRC" > "$version_tmp"
+chmod 644 "$version_tmp"
+mv -f "$version_tmp" "$DEST/VERSION"
 echo "installed $SHA -> $DEST"
 
 [[ "$APPLY_PLISTS" == 1 ]] || { echo "LaunchAgents untouched (pass --plists to repoint them)."; exit 0; }

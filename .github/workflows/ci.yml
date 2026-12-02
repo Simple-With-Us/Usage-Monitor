@@ -427,6 +427,15 @@ jobs:
       - name: Test detached collector runtime updates
         run: npm run test:collector-runtime
 
+      # The collector installer's drift guard was in neither `npm run verify` nor
+      # CI, so the assertions that protect the installed collector copy ran
+      # nowhere.  It is fully offline: git fixtures in a temp directory, a fake
+      # rsync/npm on PATH for the refusal cases, and node --check on the tree the
+      # installer writes.  It gates the check that decides whether a host's
+      # installed collectors can be refreshed at all, so it has to run on a push.
+      - name: Test collector install drift guard
+        run: npm run test:collector-install
+
       - name: Test Claude Duplicate Cleanup
         env:
           VITEST: "true"
