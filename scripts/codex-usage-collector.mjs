@@ -47,6 +47,7 @@ import {
   resolveCollectorToken,
   walkFiles,
   withCorrelationMetadata,
+  warnWhenBotFleetExclusionUnset,
 } from "./lib/codex-run-session-token-collector.mjs";
 
 const DRY = process.argv.includes("--dry-run");
@@ -105,6 +106,7 @@ export async function collectCodexEvents({
 }
 
 async function main() {
+  warnWhenBotFleetExclusionUnset(process.env, log);
   const passStartedAt = new Date();
   let args;
   try {

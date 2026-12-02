@@ -44,7 +44,7 @@
 # collector test's Mac-only fixture, because the option it is passed in is
 # called fileKey and the fixture's name is uuid-shaped.  Not a secret: the
 # fixture carries its own session id, so the file name never took part in the
-# assertion, and the commit above replaces it with a plain name.  This ignores
-# the first-commit finding, which stays in this branch's history, where a
-# full-history scan still walks it.
+# assertion, and the later commit on the second pull request replaces it with
+# a plain name.  This ignores the first-commit finding, which stays in that
+# branch's history, where a full-history scan still walks it.
 12735f85fcd994bc3beaa84ec7bed85164af55d4:scripts/test-session-token-collectors.mjs:generic-api-key:1097

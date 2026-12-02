@@ -46,6 +46,7 @@ import {
   readIfFresh,
   sessionKeyFor,
   walkFiles,
+  warnWhenBotFleetExclusionUnset,
 } from "./lib/run-session-token-collector.mjs";
 import { antigravityGroupDisplayName } from "./lib/quota-event.mjs";
 
@@ -309,6 +310,7 @@ export async function postFleetJobs(jobs, { ingestUrl, dryRun = false, log = () 
 }
 
 async function main() {
+  warnWhenBotFleetExclusionUnset(process.env, log);
   let args;
   try {
     args = parseCollectorArgs(process.argv);

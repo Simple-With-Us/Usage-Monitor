@@ -55,6 +55,7 @@ import {
   resolveCollectorArgs,
   resolveCollectorToken,
   walkFiles,
+  warnWhenBotFleetExclusionUnset,
 } from "./lib/claude-run-session-token-collector.mjs";
 
 const DRY = process.argv.includes("--dry-run");
@@ -215,6 +216,7 @@ export async function collectClaudeEvents({
 }
 
 async function main() {
+  warnWhenBotFleetExclusionUnset(process.env, log);
   const passStartedAt = new Date();
   let args;
   try {

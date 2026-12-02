@@ -19,8 +19,10 @@ import {
   // specced but never built. Tests are tracked as `it.todo` so the gap is
   // visible without breaking CI. Re-enable when
   // scripts/lib/session-token-collectors.mjs exports parseAntigravityTranscriptJsonl.
+  claudeTranscriptContentFingerprint,
   claudeTranscriptFileKey,
   parseClaudeSessionJsonl,
+  resolveClaudeSessionKey,
   parseCodexJsonl,
   parseCopilotEventsJsonl,
   parseCursorSessionJsonl,
@@ -565,7 +567,9 @@ describe("parseClaudeSessionJsonl", () => {
       producerId: CLAUDE_PRODUCER_ID,
       provider: "anthropic",
       service: "claude-code",
-      sessionKey: "s",
+      // The line carries no sessionId of its own, so the session key is the
+      // file's name plus the file's own content discriminator.
+      sessionKey: resolveClaudeSessionKey("s", undefined, claudeTranscriptContentFingerprint(line)),
       occurredAtIso: "2026-10-29T14:00:00.000Z",
       model: "claude-opus-4",
       breakdown: splitInclusiveCache({ input: 5000, output: 10, cacheRead: 1200 }),
@@ -656,6 +660,67 @@ describe("parseClaudeSessionJsonl", () => {
       ),
     });
     expect(inSession.map((e) => e.eventId)).toEqual(inSubagent.map((e) => e.eventId));
+  });
+
+  it("keeps two different transcripts that carry the same file name apart", () => {
+    const usage = { input_tokens: 5, output_tokens: 40 };
+    // Two different transcripts, same file name, same usage, no session id and
+    // no message id of their own: the name alone would collapse them into one
+    // key and drop one of the two calls.
+    const first = JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-10-29T14:00:00.000Z",
+      message: { model: "claude-opus-5-5", usage },
+    });
+    const second = JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-10-30T09:00:00.000Z",
+      message: { model: "claude-opus-5-5", usage },
+    });
+    const a = parseClaudeSessionJsonl(first, {
+      fileKey: claudeTranscriptFileKey("/home/jay/.claude/projects/-mnt-fleet-extra-Code-A/sess.jsonl"),
+    });
+    const b = parseClaudeSessionJsonl(second, {
+      fileKey: claudeTranscriptFileKey("/home/jay/.claude/projects/-mnt-fleet-extra-Code-B/sess.jsonl"),
+    });
+    expect(a.length).toBeGreaterThan(0);
+    expect(a.map((e) => e.eventId)).not.toEqual(b.map((e) => e.eventId));
+  });
+
+  it("gives a transcript without a session id the same fallback id in every copy of the file", () => {
+    const usage = { input_tokens: 5, output_tokens: 40 };
+    const line = JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-10-29T14:00:00.000Z",
+      message: { model: "claude-opus-5-5", usage },
+    });
+    const server = parseClaudeSessionJsonl(line, {
+      fileKey: claudeTranscriptFileKey("/home/jay/.claude/projects/-mnt-fleet-extra-Code-A/sess.jsonl"),
+    });
+    const mac = parseClaudeSessionJsonl(line, {
+      fileKey: claudeTranscriptFileKey("/Users/jay/.claude/projects/ssh-sess-1/sess.jsonl"),
+    });
+    expect(server.length).toBeGreaterThan(0);
+    expect(server.map((e) => e.eventId)).toEqual(mac.map((e) => e.eventId));
+  });
+
+  it("keeps a transcript's fallback event id when the file grows", () => {
+    const usage = { input_tokens: 5, output_tokens: 40 };
+    const first = JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-10-29T14:00:00.000Z",
+      message: { model: "claude-opus-5-5", usage },
+    });
+    const later = JSON.stringify({
+      type: "assistant",
+      timestamp: "2026-10-29T14:00:01.000Z",
+      message: { model: "claude-opus-5-5", usage },
+    });
+    const before = parseClaudeSessionJsonl(first, { fileKey: "sess" });
+    const after = parseClaudeSessionJsonl([first, later].join("\n"), { fileKey: "sess" });
+    // The first line's own rows keep their ids; the second line is a call of
+    // its own and adds its own rows.
+    expect(after.slice(0, before.length).map((e) => e.eventId)).toEqual(before.map((e) => e.eventId));
   });
 
   it("reads usage from a top-level obj.usage as a fallback", () => {

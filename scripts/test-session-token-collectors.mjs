@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -56,6 +56,7 @@ import {
   resolveCollectorArgs,
   sessionKeyFor,
   walkFiles,
+  warnWhenBotFleetExclusionUnset,
 } from "./lib/run-session-token-collector.mjs";
 import {
   observedPlanEvent,
@@ -1054,6 +1055,62 @@ assert(
   "a transcript without its own sessionId still gets one event id on both hosts"
 );
 
+// Two DIFFERENT transcripts can carry the same file name: a session resumed
+// into a file that kept an old name, a transcript copied into a flat folder.
+// The name alone would collapse them into one key, and one of the two calls
+// would be dropped as a duplicate of the other.  The transcript's own first
+// line tells them apart, and that line is the same in every copy of the file.
+//
+// Both transcripts below carry the same usage and no session id and no message
+// id of their own, so before the fix their event ids were identical and the
+// second transcript's call was silently dropped.
+const claudeSameNameFixture = [
+  JSON.stringify({
+    type: "assistant",
+    timestamp: "2026-12-02T05:53:37.498Z",
+    message: {
+      model: "claude-opus-5-5",
+      usage: { input_tokens: 2, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    },
+  }),
+].join("\n");
+const claudeSameNameOtherFixture = [
+  JSON.stringify({
+    type: "assistant",
+    timestamp: "2026-12-01T11:02:03.004Z",
+    message: {
+      model: "claude-opus-5-5",
+      usage: { input_tokens: 2, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    },
+  }),
+].join("\n");
+const claudeSameNameServer = parseClaudeSessionJsonl(claudeSameNameFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Usage-Monitor/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
+  ),
+});
+const claudeSameNameMac = parseClaudeSessionJsonl(claudeSameNameFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/Users/test-user/.claude/projects/ssh-d12acb3f-99af-5fe5-a096-fed5af294f23/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
+  ),
+});
+const claudeSameNameOther = parseClaudeSessionJsonl(claudeSameNameOtherFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
+  ),
+});
+assert(
+  claudeSameNameServer.length > 0 &&
+    claudeSameNameServer.length === claudeSameNameMac.length &&
+    claudeSameNameServer.every((event, index) => event.eventId === claudeSameNameMac[index].eventId),
+  "a copy of a transcript without its own sessionId keeps the same event id"
+);
+assert(
+  claudeSameNameOther.length > 0 &&
+    claudeSameNameServer.every((event, index) => event.eventId !== claudeSameNameOther[index].eventId),
+  "two different transcripts with the same file name keep separate event ids"
+);
+
 // End to end through the collector itself: the same session under two hosts'
 // homes must produce the same event ids, because the collector derives the
 // identity from the transcript's own ids and not from the path.
@@ -1898,6 +1955,39 @@ assert(
       Number.isFinite(clean.pruned) && clean.pruned === 0 &&
       Number.isFinite(clean.conflicted) && clean.conflicted === 0,
     `a counter-less acknowledgement still counts as zero: ${JSON.stringify(clean)}`
+  );
+}
+
+// UM-1491: the BotFleet-child exclusion is a code-level check, and a
+// collector that starts without it has to say so in its first output line, so
+// the omission is visible in the launchd and cron logs.
+{
+  const warnings = [];
+  const warned = warnWhenBotFleetExclusionUnset({}, (message) => warnings.push(message));
+  assert(warned === true, "a missing switch warns");
+  assert(warnings.length === 1, `one warning per pass: ${warnings.length}`);
+  assert(
+    warnings[0].includes("USAGE_MONITOR_EXCLUDE_BOTFLEET_CHILDREN"),
+    `the warning names the switch: ${warnings[0]}`
+  );
+  const quiet = [];
+  const warnedWhenSet = warnWhenBotFleetExclusionUnset(
+    { USAGE_MONITOR_EXCLUDE_BOTFLEET_CHILDREN: "1" },
+    (message) => quiet.push(message)
+  );
+  assert(warnedWhenSet === false, "the switch set means no warning");
+  assert(quiet.length === 0, "the switch set means silence");
+  // The warning is the first line a collector prints, so a run that starts
+  // without the switch says so before it does anything else.
+  const collector = join(dirname(fileURLToPath(import.meta.url)), "claude-usage-collector.mjs");
+  const run = spawnSync(process.execPath, [collector, "--dry-run"], {
+    encoding: "utf8",
+    env: { ...process.env, USAGE_MONITOR_EXCLUDE_BOTFLEET_CHILDREN: "" },
+  });
+  const firstLine = `${run.stdout || ""}${run.stderr || ""}`.split("\n").find((line) => line.trim().length > 0) || "";
+  assert(
+    firstLine.includes("USAGE_MONITOR_EXCLUDE_BOTFLEET_CHILDREN"),
+    `the first line of the pass carries the warning: ${firstLine}`
   );
 }
 
