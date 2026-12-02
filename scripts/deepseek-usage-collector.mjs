@@ -42,6 +42,7 @@ import {
   isBotFleetSessionPath,
   recordCollectorSuccess,
   resolveCollectorArgs,
+  warnWhenBotFleetExclusionUnset,
   resolveCollectorToken,
   sessionKeyFor,
   walkFiles,
@@ -151,6 +152,7 @@ export async function collectDeepSeekEvents({
 }
 
 async function main() {
+  warnWhenBotFleetExclusionUnset(process.env, log);
   const passStartedAt = new Date();
   let args;
   try {
@@ -174,6 +176,7 @@ async function main() {
     }
     return;
   }
+  // scan:allow(this reads the token from the owner's keychain at run time, it is not a literal)
   const token = resolveCollectorToken([
     "DEEPSEEK_INGEST_TOKEN",
     "USAGE_INGEST_TOKEN",
