@@ -102,6 +102,40 @@ ones the collector will never post again, while the newest is the one the
 current scheme will keep re-posting as a duplicate.  Keeping the oldest row
 instead would let the duplicate come back on the next pass.
 
+## The size of the re-key, measured
+
+The re-post after this change is one hour wide, and that is what decides how
+the cleanup reads the ledger.
+
+The collector resumes from its checkpoint minus a sixty minute replay
+overlap, and the checkpoint is the last pass's watermark, so the first pass
+after the change re-posts the last hour of calls under the new ids and
+nothing older.  The live state file on this host carries the checkpoint, and
+the last pass logged that it parsed its events over a sixty minute window,
+which is the overlap and not the lookback.
+
+So a (call id, label, occurrence) group holds two old rows and one new row
+only for the calls inside that hour.  Every older duplicated call keeps two
+old rows and no new row, and there the keeper is one of the two old rows,
+because the collector will never post those calls again.  An old row can only
+be kept safely once the Mac's collector is retired, because until then its
+next pass writes the same old-id rows back.
+
+The stored `session.id` and `call.id` metadata are unchanged by this change:
+the session id was already the transcript's own session id and the call id
+was already the message id.  The group key is therefore the same in both id
+generations, and the two old rows and the new row of one call land in one
+group.
+
+## The ledger, measured live from inside the app container
+
+Over the twenty-four hours to Dec 2, the claude-code producer held 47,809
+rows in 23,508 call groups, and 23,505 of those groups were duplicated across
+the two hosts: the Mac's collector wrote 23,535 rows and this server wrote
+23,508 rows for the same calls.  The whole claude-code ledger holds 1,302,926
+rows.  That is the live cost of the defect, and it is what the cleanup has to
+remove.
+
 ## Follow-ups, deliberately not in this change
 
 - **The server has to collect for both hosts.**  This change makes one call
