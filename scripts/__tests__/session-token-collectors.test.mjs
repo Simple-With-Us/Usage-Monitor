@@ -19,6 +19,7 @@ import {
   // specced but never built. Tests are tracked as `it.todo` so the gap is
   // visible without breaking CI. Re-enable when
   // scripts/lib/session-token-collectors.mjs exports parseAntigravityTranscriptJsonl.
+  claudeTranscriptFileKey,
   parseClaudeSessionJsonl,
   parseCodexJsonl,
   parseCopilotEventsJsonl,
@@ -445,19 +446,19 @@ describe("parseGrokUpdatesJsonl", () => {
 
 describe("parseClaudeSessionJsonl", () => {
   it("returns nothing for an empty string", () => {
-    expect(parseClaudeSessionJsonl("", { sessionKey: "s" })).toEqual([]);
+    expect(parseClaudeSessionJsonl("", { fileKey: "s" })).toEqual([]);
   });
 
   it("skips a line that is not JSON", () => {
-    expect(parseClaudeSessionJsonl("garbage", { sessionKey: "s" })).toEqual([]);
+    expect(parseClaudeSessionJsonl("garbage", { fileKey: "s" })).toEqual([]);
   });
 
   it("skips a line that does not start with {", () => {
-    expect(parseClaudeSessionJsonl("null", { sessionKey: "s" })).toEqual([]);
+    expect(parseClaudeSessionJsonl("null", { fileKey: "s" })).toEqual([]);
   });
 
   it("skips a line with no usage object", () => {
-    expect(parseClaudeSessionJsonl(JSON.stringify({ type: "assistant" }), { sessionKey: "s" })).toEqual([]);
+    expect(parseClaudeSessionJsonl(JSON.stringify({ type: "assistant" }), { fileKey: "s" })).toEqual([]);
   });
 
   it("parses a well-formed line, defaulting the model when absent", () => {
@@ -473,7 +474,7 @@ describe("parseClaudeSessionJsonl", () => {
         },
       },
     });
-    const events = parseClaudeSessionJsonl(line, { sessionKey: "test/claude-session.jsonl" });
+    const events = parseClaudeSessionJsonl(line, { fileKey: "test/claude-session.jsonl" });
     // Four token types, the input split into its stored row and the remainder.
     expect(events).toHaveLength(5);
     expect(events[0].producerKeyRef).toBe("claude-3-7-sonnet");
@@ -500,7 +501,7 @@ describe("parseClaudeSessionJsonl", () => {
         },
       },
     });
-    const events = parseClaudeSessionJsonl(line, { sessionKey: "s" });
+    const events = parseClaudeSessionJsonl(line, { fileKey: "s" });
     const quantity = (label) => events.find((e) => e.label === label)?.quantity;
     expect(quantity("token:input")).toBe(90);
     expect(quantity("token:cacheRead")).toBe(777_223);
@@ -531,7 +532,7 @@ describe("parseClaudeSessionJsonl", () => {
         message: { id: "msg_B", model: "claude-opus-5-5", usage, content: [{ type: "text" }] },
       }),
     ].join("\n");
-    const events = parseClaudeSessionJsonl(text, { sessionKey: "s", extraMetadata: { collector: "transcript" } });
+    const events = parseClaudeSessionJsonl(text, { fileKey: "s", extraMetadata: { collector: "transcript" } });
     // Two calls x three non-zero token types.
     expect(events).toHaveLength(6);
     // The transcript's requestId is not a verifiable provider id (only OpenRouter
@@ -542,7 +543,7 @@ describe("parseClaudeSessionJsonl", () => {
     expect(events.every((e) => e.metadata.collector === "transcript")).toBe(true);
   });
 
-  it("keeps the old input row's id and sends the uncounted input as its own row", () => {
+  it("keeps the input row the old parser stored and sends the uncounted input as its own row", () => {
     // cacheRead <= input: the old inclusive split sent input 5000 - 1200 = 3800.
     const line = JSON.stringify({
       timestamp: "2026-10-29T14:00:00.000Z",
@@ -552,11 +553,15 @@ describe("parseClaudeSessionJsonl", () => {
         usage: { input_tokens: 5000, output_tokens: 10, cache_read_input_tokens: 1200 },
       },
     });
-    const events = parseClaudeSessionJsonl(line, { sessionKey: "s" });
+    const events = parseClaudeSessionJsonl(line, { fileKey: "s" });
     const inputs = events.filter((e) => e.label === "token:input");
     expect(inputs.map((e) => e.quantity).sort((a, b) => a - b)).toEqual([1200, 3800]);
-    // The 3800 row is the row the old parser stored, byte for byte.
-    const legacy = tokenEventsFromBreakdown({
+    // The 3800 row keeps the quantity the old parser stored, under an id
+    // that names the CALL: the transcript's own message id, not the line
+    // number.  An id that hashed the line number and the collector's path
+    // gave the same call two ids when this host and the Mac both read the
+    // session, and the monitor stored the usage twice (UM-1689).
+    const current = tokenEventsFromBreakdown({
       producerId: CLAUDE_PRODUCER_ID,
       provider: "anthropic",
       service: "claude-code",
@@ -564,10 +569,10 @@ describe("parseClaudeSessionJsonl", () => {
       occurredAtIso: "2026-10-29T14:00:00.000Z",
       model: "claude-opus-4",
       breakdown: splitInclusiveCache({ input: 5000, output: 10, cacheRead: 1200 }),
-      extraId: "L0:claude-opus-4",
+      extraId: "Mmsg_1",
     });
     expect(events.find((e) => e.quantity === 3800)?.eventId).toBe(
-      legacy.find((e) => e.label === "token:input")?.eventId
+      current.find((e) => e.label === "token:input")?.eventId
     );
     expect(inputs.reduce((sum, e) => sum + e.quantity, 0)).toBe(5000);
   });
@@ -578,7 +583,7 @@ describe("parseClaudeSessionJsonl", () => {
       JSON.stringify({ sessionId: "s1", timestamp: "2026-10-29T14:00:00.000Z", message: { id: "a", model: "m", usage } }),
       JSON.stringify({ sessionId: "s1", isSidechain: true, timestamp: "2026-10-29T14:00:01.000Z", message: { id: "b", model: "m", usage } }),
     ].join("\n");
-    const events = parseClaudeSessionJsonl(text, { sessionKey: "s", extraMetadata: { "agent.launcher": "botfleet" } });
+    const events = parseClaudeSessionJsonl(text, { fileKey: "s", extraMetadata: { "agent.launcher": "botfleet" } });
     const byMessageLine = (prefix) => events.filter((e) => e.timestamp === undefined && e.occurredAt.startsWith(prefix));
     expect(byMessageLine("2026-10-29T14:00:00").every((e) => e.metadata["agent.launcher"] === "botfleet")).toBe(true);
     expect(byMessageLine("2026-10-29T14:00:01").every((e) => !("agent.launcher" in e.metadata))).toBe(true);
@@ -588,8 +593,8 @@ describe("parseClaudeSessionJsonl", () => {
     const usage = { input_tokens: 5, output_tokens: 40 };
     const line = JSON.stringify({ timestamp: "2026-10-29T14:00:00.000Z", message: { id: "msg_A", model: "m", usage } });
     const seenMessageIds = new Set();
-    const original = parseClaudeSessionJsonl(line, { sessionKey: "orig", seenMessageIds });
-    const fork = parseClaudeSessionJsonl(line, { sessionKey: "fork", seenMessageIds });
+    const original = parseClaudeSessionJsonl(line, { fileKey: "orig", seenMessageIds });
+    const fork = parseClaudeSessionJsonl(line, { fileKey: "fork", seenMessageIds });
     expect(original.length).toBeGreaterThan(0);
     expect(fork).toEqual([]);
   });
@@ -604,9 +609,53 @@ describe("parseClaudeSessionJsonl", () => {
       timestamp: "2026-10-29T14:00:01.000Z",
       message: { id: "msg_A", model: "m", usage },
     });
-    const before = parseClaudeSessionJsonl(first, { sessionKey: "s" });
-    const after = parseClaudeSessionJsonl([first, later, later].join("\n"), { sessionKey: "s" });
+    const before = parseClaudeSessionJsonl(first, { fileKey: "s" });
+    const after = parseClaudeSessionJsonl([first, later, later].join("\n"), { fileKey: "s" });
     expect(after.map((e) => e.eventId)).toEqual(before.map((e) => e.eventId));
+  });
+
+  it("gives one call the same event id on every host that can read it", () => {
+    const usage = { input_tokens: 5, output_tokens: 40 };
+    const line = JSON.stringify({
+      type: "assistant",
+      sessionId: "sess-1",
+      timestamp: "2026-10-29T14:00:00.000Z",
+      message: { id: "msg_A", model: "claude-opus-5-5", usage },
+    });
+    // The same session sits under this server's cwd-named folder and under the
+    // Mac's ssh-<session-uuid> shadow of the session that ran here.
+    const server = parseClaudeSessionJsonl(line, {
+      fileKey: claudeTranscriptFileKey(
+        "/home/jay/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/sess-1.jsonl"
+      ),
+    });
+    const mac = parseClaudeSessionJsonl(line, {
+      fileKey: claudeTranscriptFileKey(
+        "/Users/jay/.claude/projects/ssh-sess-1/sess-1.jsonl"
+      ),
+    });
+    expect(server.length).toBeGreaterThan(0);
+    expect(server.map((e) => e.eventId)).toEqual(mac.map((e) => e.eventId));
+  });
+
+  it("keeps a call copied into another file of the session on one event id", () => {
+    const usage = { input_tokens: 5, output_tokens: 40 };
+    const line = JSON.stringify({
+      type: "assistant",
+      sessionId: "sess-1",
+      timestamp: "2026-10-29T14:00:00.000Z",
+      message: { id: "msg_A", model: "claude-opus-5-5", usage },
+    });
+    const inSession = parseClaudeSessionJsonl(line, {
+      fileKey: claudeTranscriptFileKey("/home/jay/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/sess-1.jsonl"),
+    });
+    // The same call in a subagent's transcript of the same session.
+    const inSubagent = parseClaudeSessionJsonl(line, {
+      fileKey: claudeTranscriptFileKey(
+        "/home/jay/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/sess-1/subagents/agent-aa9b9aa96be01dd4f.jsonl"
+      ),
+    });
+    expect(inSession.map((e) => e.eventId)).toEqual(inSubagent.map((e) => e.eventId));
   });
 
   it("reads usage from a top-level obj.usage as a fallback", () => {
@@ -614,7 +663,7 @@ describe("parseClaudeSessionJsonl", () => {
       timestamp: "2026-08-20T14:00:00.000Z",
       usage: { input_tokens: 10, output_tokens: 1 },
     });
-    const events = parseClaudeSessionJsonl(line, { sessionKey: "s" });
+    const events = parseClaudeSessionJsonl(line, { fileKey: "s" });
     expect(events.length).toBeGreaterThan(0);
   });
 });
@@ -915,6 +964,7 @@ describe("postUsageBatches", () => {
     })).rejects.toThrow("Ingest rejected the batch (HTTP 401): Unauthorized");
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [, init] = fetchMock.mock.calls[0];
+    // scan:allow(a fixed test fixture, not a credential)
     expect(init.headers.authorization).toBe("Bearer scoped-ingest-token");
     expect(JSON.parse(init.body).producerId).toBe("claude-code");
   });

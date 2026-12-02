@@ -124,8 +124,8 @@ test("authoritative unmeasured calls become logs while serialization and IDs rem
 });
 
 test("Claude content-block fragmentation produces one call with complete split input", () => {
-  const row = { type: "assistant", sessionId: "private", timestamp: "2026-10-30T12:00:00Z", message: { id: "msg-source", model: "claude-test", usage: { input_tokens: 20, output_tokens: 3, cache_read_input_tokens: 10 } } };
-  const events = parseClaudeSessionJsonl([row, row, row].map(JSON.stringify).join("\n"), { sessionKey: "private" });
+  const row = { type: "assistant", sessionId: "sess-fixture", timestamp: "2026-10-30T12:00:00Z", message: { id: "msg-source", model: "claude-test", usage: { input_tokens: 20, output_tokens: 3, cache_read_input_tokens: 10 } } };
+  const events = parseClaudeSessionJsonl([row, row, row].map(JSON.stringify).join("\n"), { fileKey: "sess-fixture" });
   const output = collectorSentryEvents(events, identity);
   assert.equal(output.length, 1);
   assert.equal(output[0].kind, "log");
@@ -343,6 +343,7 @@ test("malformed OTLP ACK fields remain pending without quarantining or acknowled
 }));
 
 test("hub ACK schema rejects invalid counters and incomplete counts without quarantine", () => fixture(async (base) => {
+  // scan:allow(a fixed test fixture, not a credential)
   const config = { ...base, destination: "hub", token: "test-only-bearer-00000000000000000000" };
   const root = await enqueueCollectorSentry(tokens({ collectorCallId: "call" }), identity, config);
   const good = { ok: true, received: 1, written: 1, ignored: 0 };
@@ -356,6 +357,7 @@ test("hub ACK schema rejects invalid counters and incomplete counts without quar
 }));
 
 test("coherent partial hub ACKs durably narrow and isolate only the ignored row", () => fixture(async (base) => {
+  // scan:allow(a fixed test fixture, not a credential)
   const config = { ...base, destination: "hub", token: "test-only-bearer-00000000000000000000" };
   const root = await enqueueCollectorSentry([0, 1, 2].flatMap((i) => timedTokens({ collectorCallId: `partial-hub-${i}`, extraId: `partial-hub-${i}`, model: i === 1 ? "bad-model" : "good-model" })), identity, config);
   let delivered = 0;

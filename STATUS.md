@@ -1,3 +1,30 @@
+## Current (2026-12-02 MM — UM-1689: one Claude Code call, one event id, on every host)
+
+The same Claude Code call was stored twice, because the Mac's transcript
+collector and the server's both read the same sessions and each posted the
+usage under its own event id.  An event's id hashed the transcript's path
+relative to the collector's home, so this server's copy of a session and the
+Mac's `ssh-<session-uuid>` shadow of it hashed differently and the receiver
+stored both.  An id now names the CALL: the session key is the transcript's
+own `sessionId`, the call's identity inside the session is the call's own
+`message.id`, and the collector no longer stamps a host label on a transcript
+row, so two hosts posting one call is a clean duplicate instead of an
+idempotency conflict.  Measured on the real trees: for a session both hosts
+hold, all 2,145 of the Mac's event ids are now identical to the server's, and
+a subagent transcript gives 32 ids that match on both hosts; over the
+server's 547 transcript files the new key produces 51,450 keys with no
+collision.  Every Claude event re-keyed once, so the duplicate cleanup has to
+keep the newest row of each (call id, label, occurrence) group.  Verification:
+`npm run test:session-token-collectors` passes with the new cross-host
+assertions, `npx vitest run --config scripts/vitest.collectors.config.mjs`
+passes 122 tests over 4 files, and `npx eslint` over the changed files is
+clean.  The full `vitest` suite and `npm run test:collector-runtime` cannot run
+in this server worktree (the native `better_sqlite3` module fails to
+self-register through the symlinked `node_modules`, and the collector-runtime
+gate wants Node 24 while the host runs Node 22) and fail identically on the
+clean baseline, so CI on Node 24 is the authoritative gate for those two.
+Rollout: `docs/rollouts/2026-12-02-um-1689-claude-call-identity.md`.
+
 ## Current (2026-12-02 MM — UM-1686: the collectors dropped the ingest acknowledgement counters)
 
 The ingest acknowledgement's counters were dropped on the way back to the
