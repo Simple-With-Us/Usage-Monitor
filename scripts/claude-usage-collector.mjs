@@ -32,13 +32,13 @@ import { flushCollectorSentry } from "./lib/collector-sentry-bridge.mjs";
 //   CLAUDE_HOME (default ~/.claude)
 
 import { stat } from "node:fs/promises";
-import { hostname } from "node:os";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
   CLAUDE_PRODUCER_ID,
+  claudeTranscriptFileKey,
   filterEventsSince,
   parseClaudeSessionJsonl,
   postUsageBatches,
@@ -54,7 +54,6 @@ import {
   recordCollectorSuccess,
   resolveCollectorArgs,
   resolveCollectorToken,
-  sessionKeyFor,
   walkFiles,
   warnWhenBotFleetExclusionUnset,
 } from "./lib/claude-run-session-token-collector.mjs";
@@ -170,13 +169,17 @@ export async function collectClaudeEvents({
       isBotFleetSessionPath(file);
     if (botFleetChild && botFleetChildExclusionEnabled()) continue;
     const parsed = parseClaudeSessionJsonl(text, {
-      sessionKey: sessionKeyFor(claudeHome, file),
+      fileKey: claudeTranscriptFileKey(file),
       seenMessageIds,
       extraMetadata: {
         collector: TRANSCRIPT_COLLECTOR_MARKER,
-        // The machine identity, so the receiver can tell this machine's
-        // transcript rows from another machine's native OTLP rows.
-        "host.name": hostname(),
+        // The host is deliberately NOT stamped here.  The batch's
+        // `producerInstanceId` already records which machine sent the event,
+        // and the receiver ignores that label when it compares a replay with
+        // the row it stored (UM-1469).  A second host label in the metadata
+        // would make the same call, read from this host and from the Mac,
+        // compare as an idempotency CONFLICT instead of a duplicate, because
+        // the two posts would differ only in that label.
         ...(botFleetChild ? BOTFLEET_LAUNCHER_METADATA : {}),
       },
     });

@@ -39,3 +39,12 @@
 2ec155692fa91b960fcdca32b9f4c152772d659b:.um1646-child-pair-plan.json:generic-api-key:12
 2ec155692fa91b960fcdca32b9f4c152772d659b:.um1646-child-pair-plan.json:generic-api-key:13
 2ec155692fa91b960fcdca32b9f4c152772d659b:.um1646-child-pair-plan.json:sentry-access-token:19
+
+# False-positive: generic-api-key matched a transcript file name in the
+# collector test's Mac-only fixture, because the option it is passed in is
+# called fileKey and the fixture's name is uuid-shaped.  Not a secret: the
+# fixture carries its own session id, so the file name never took part in the
+# assertion, and the later commit on the second pull request replaces it with
+# a plain name.  This ignores the first-commit finding, which stays in that
+# branch's history, where a full-history scan still walks it.
+12735f85fcd994bc3beaa84ec7bed85164af55d4:scripts/test-session-token-collectors.mjs:generic-api-key:1097
