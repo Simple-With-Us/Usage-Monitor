@@ -1134,6 +1134,67 @@ assert(
 );
 await rm(crossHostRoot, { recursive: true, force: true });
 
+// The server is the collector for both machines (UM-1689), so it reads its own
+// tree and the copy of the Mac's tree it pulls over the tailnet.  A session
+// that both trees carry is one call, so the two roots together yield one set
+// of event ids and no call twice.
+const twoRootsMacOnlyFixture = [
+  JSON.stringify({
+    type: "assistant",
+    timestamp: "2026-12-02T06:10:00.000Z",
+    sessionId: "5d2f4c1e-8b3a-4d90-9f21-77c0a1b2c3d4",
+    message: {
+      id: "msg_011ChcNzGYdFFEt6JQLXyknG",
+      model: "claude-opus-5-5",
+      usage: { input_tokens: 9, output_tokens: 21, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    },
+  }),
+].join("\n");
+const claudeMacOnlyEvents = parseClaudeSessionJsonl(twoRootsMacOnlyFixture, {
+  // A name, not a secret: the file key is the transcript's own file name.
+  fileKey: "mac-only-session-file",
+});
+const twoRootsRoot = await mkdtemp(join(tmpdir(), "um-claude-two-roots-"));
+const twoRootsServerHome = join(twoRootsRoot, "server", ".claude");
+const twoRootsMacRoot = join(twoRootsRoot, "mac-projects");
+await mkdir(join(twoRootsServerHome, "projects", "-mnt-fleet-extra-Code-Socratic-Trade"), { recursive: true });
+await mkdir(join(twoRootsMacRoot, "ssh-39fed919-b9a5-4ec5-b4bb-16bc76432fb4"), { recursive: true });
+await writeFile(
+  join(twoRootsServerHome, "projects", "-mnt-fleet-extra-Code-Socratic-Trade", crossHostSessionName),
+  claudeCrossHostFixture
+);
+await writeFile(
+  join(twoRootsMacRoot, "ssh-39fed919-b9a5-4ec5-b4bb-16bc76432fb4", crossHostSessionName),
+  claudeCrossHostFixture
+);
+// A session that only ever ran on the Mac: it exists in the pulled copy and
+// nowhere else, so it is only counted when the extra root is really read.
+const twoRootsMacOnlyDir = join(twoRootsMacRoot, "-Users-test-user-Code-Agentic-Trading");
+await mkdir(twoRootsMacOnlyDir, { recursive: true });
+await writeFile(
+  join(twoRootsMacOnlyDir, "5d2f4c1e-8b3a-4d90-9f21-77c0a1b2c3d4.jsonl"),
+  twoRootsMacOnlyFixture
+);
+const twoRootsEvents = await collectClaudeEvents({
+  claudeHome: twoRootsServerHome,
+  extraProjectRoots: [twoRootsMacRoot],
+  since: new Date(0),
+});
+const twoRootsIds = new Set(twoRootsEvents.map((event) => event.eventId));
+assert(
+  twoRootsEvents.length > 0 && twoRootsIds.size === twoRootsEvents.length,
+  "one call in two roots is one event, not two"
+);
+assert(
+  twoRootsEvents.length === claudeServerHost.length + claudeMacOnlyEvents.length,
+  "the two roots together carry the session's calls once, plus the Mac's own"
+);
+assert(
+  twoRootsEvents.some((event) => event.metadata["session.id"] === "5d2f4c1e-8b3a-4d90-9f21-77c0a1b2c3d4"),
+  "a session that only ran on the Mac is counted from the pulled copy"
+);
+await rm(twoRootsRoot, { recursive: true, force: true });
+
 // The collector's own rows must not carry a host label: the same call posted
 // by this host and by the Mac has to compare as a duplicate, not as an
 // idempotency conflict, and the batch's producerInstanceId already records
