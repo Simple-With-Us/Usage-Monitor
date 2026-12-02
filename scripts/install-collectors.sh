@@ -53,6 +53,7 @@ rsync -a --delete --delete-excluded \
   --include='/*-collector.mjs' \
   --include='/collector-injector.mjs' \
   --include='/run-subscription-quota-collector.sh' \
+  --include='/sync-mac-claude-transcripts.sh' \
   --include='/antigravity-statusline-telemetry.mjs' \
   --exclude='*' \
   "$SRC/scripts/" "$DEST/scripts/"

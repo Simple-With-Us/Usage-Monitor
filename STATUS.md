@@ -1,3 +1,7 @@
+## Current (2026-12-02 MM — UM-1689: the server collects the Claude Code transcripts for both machines)
+
+The owner ruled that the server is the Claude Code transcript collector for the Mac and for the server.  The Mac's transcripts are now pulled onto the server over the tailnet by `scripts/sync-mac-claude-transcripts.sh`, which finds the Mac at run time from the tailnet's peer list, so no address is written down, and takes only the recent window, because the collector reads the last few days and the Mac's whole tree is far larger than that.  The collector reads its own tree and the pulled copy together, through `USAGE_MONITOR_CLAUDE_PROJECT_ROOTS`, and a root that is not there is skipped so a server that has not pulled yet still collects its own.  Measured on the host: the pull brings 413 files and 1.8 GB, and reading both roots together yields 255,144 events with 255,144 distinct event ids, so a session the two trees share is one call and not two.  The Mac's own Claude collector is retired last, and only after the pull is on a timer and the server's collector is seen counting a session that only ever ran on the Mac.  Rollout: `docs/runbooks/server-collects-both-hosts.md`.
+
 ## Current (2026-12-02 MM — UM-1689: one Claude Code call, one event id, on every host)
 
 The same Claude Code call was stored twice, because the Mac's transcript
