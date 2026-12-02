@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -54,6 +54,7 @@ import {
   resolveCollectorArgs,
   sessionKeyFor,
   walkFiles,
+  warnWhenBotFleetExclusionUnset,
 } from "./lib/run-session-token-collector.mjs";
 import {
   observedPlanEvent,
@@ -1627,6 +1628,7 @@ assert(
     } catch (e) {
       message = e.message;
     }
+    // scan:allow(a fixed test fixture, not a credential)
     assert(authorization === "Bearer scoped-ingest-token", `ingest bearer: ${authorization}`);
     assert(producerId === "claude-code", `producer id: ${producerId}`);
     assert(
@@ -1675,6 +1677,39 @@ assert(
       Number.isFinite(clean.pruned) && clean.pruned === 0 &&
       Number.isFinite(clean.conflicted) && clean.conflicted === 0,
     `a counter-less acknowledgement still counts as zero: ${JSON.stringify(clean)}`
+  );
+}
+
+// UM-1491: the BotFleet-child exclusion is a code-level check, and a
+// collector that starts without it has to say so in its first output line, so
+// the omission is visible in the launchd and cron logs.
+{
+  const warnings = [];
+  const warned = warnWhenBotFleetExclusionUnset({}, (message) => warnings.push(message));
+  assert(warned === true, "a missing switch warns");
+  assert(warnings.length === 1, `one warning per pass: ${warnings.length}`);
+  assert(
+    warnings[0].includes("USAGE_MONITOR_EXCLUDE_BOTFLEET_CHILDREN"),
+    `the warning names the switch: ${warnings[0]}`
+  );
+  const quiet = [];
+  const warnedWhenSet = warnWhenBotFleetExclusionUnset(
+    { USAGE_MONITOR_EXCLUDE_BOTFLEET_CHILDREN: "1" },
+    (message) => quiet.push(message)
+  );
+  assert(warnedWhenSet === false, "the switch set means no warning");
+  assert(quiet.length === 0, "the switch set means silence");
+  // The warning is the first line a collector prints, so a run that starts
+  // without the switch says so before it does anything else.
+  const collector = join(dirname(fileURLToPath(import.meta.url)), "claude-usage-collector.mjs");
+  const run = spawnSync(process.execPath, [collector, "--dry-run"], {
+    encoding: "utf8",
+    env: { ...process.env, USAGE_MONITOR_EXCLUDE_BOTFLEET_CHILDREN: "" },
+  });
+  const firstLine = `${run.stdout || ""}${run.stderr || ""}`.split("\n").find((line) => line.trim().length > 0) || "";
+  assert(
+    firstLine.includes("USAGE_MONITOR_EXCLUDE_BOTFLEET_CHILDREN"),
+    `the first line of the pass carries the warning: ${firstLine}`
   );
 }
 

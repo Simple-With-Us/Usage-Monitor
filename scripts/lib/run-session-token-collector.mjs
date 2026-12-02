@@ -471,6 +471,30 @@ export function botFleetChildExclusionEnabled(env = process.env) {
   return env.USAGE_MONITOR_EXCLUDE_BOTFLEET_CHILDREN === "1";
 }
 
+/**
+ * Say out loud, once per pass, when the BotFleet-child exclusion is off.
+ *
+ * The exclusion is a code-level check, not a comment: a collector skips a
+ * BotFleet child session only when this switch is set, because BotFleet
+ * reports those turns under its own producer and the receiver's dedupe is
+ * producer-scoped.  A collector that starts without the switch therefore
+ * ingests somebody else's sessions under its own producer id, and nothing in
+ * the run says so.  This puts it in the first line of the pass, where a
+ * launchd or cron log shows it.
+ *
+ * The switch stays default-off until BotFleet's durable sender ships, so the
+ * warning is the visible cost of that window.
+ */
+export function warnWhenBotFleetExclusionUnset(env = process.env, warn = console.warn) {
+  if (botFleetChildExclusionEnabled(env)) return false;
+  warn(
+    "[collector] USAGE_MONITOR_EXCLUDE_BOTFLEET_CHILDREN is not set to 1, so BotFleet child " +
+      "sessions are ingested under this collector's producer id and the receiver cannot tell them " +
+      "apart from this host's own sessions"
+  );
+  return true;
+}
+
 /** The metadata a collector stamps on a session it recognises as BotFleet's
  *  child, when it sends the session instead of dropping it.  The monitor drops
  *  such a row at ingest only when a stored `botfleet` turn names the same
