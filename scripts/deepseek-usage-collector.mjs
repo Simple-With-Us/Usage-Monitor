@@ -205,10 +205,13 @@ async function main() {
       (sum, part) => ({
         received: sum.received + part.received,
         persisted: sum.persisted + part.persisted,
+        duplicates: sum.duplicates + (part.duplicates ?? 0),
+        pruned: sum.pruned + (part.pruned ?? 0),
         rejected: sum.rejected + part.rejected,
+        conflicted: sum.conflicted + (part.conflicted ?? 0),
         dryRun: sum.dryRun || Boolean(part.dryRun),
       }),
-      { received: 0, persisted: 0, rejected: 0, dryRun: false },
+      { received: 0, persisted: 0, duplicates: 0, pruned: 0, rejected: 0, conflicted: 0, dryRun: false },
     );
     log(`ingest ack: ${JSON.stringify({ received: ack.received, persisted: ack.persisted, duplicates: ack.duplicates ?? 0, pruned: ack.pruned ?? 0, rejected: ack.rejected, conflicted: ack.conflicted ?? 0, dryRun: ack.dryRun ?? false })}`);
     if (ack.rejected > 0) fail(`Ingest reported rejections: ${ack.rejected}`);

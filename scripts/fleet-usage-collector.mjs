@@ -293,10 +293,10 @@ export async function postFleetJobs(jobs, { ingestUrl, dryRun = false, log = () 
       });
       received += ack.received;
       persisted += ack.persisted;
-      duplicates += ack.duplicates;
-      pruned += ack.pruned;
+      duplicates += ack.duplicates ?? 0;
+      pruned += ack.pruned ?? 0;
       rejected += ack.rejected;
-      conflicted += ack.conflicted;
+      conflicted += ack.conflicted ?? 0;
       sawDryRun = sawDryRun || Boolean(ack.dryRun);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

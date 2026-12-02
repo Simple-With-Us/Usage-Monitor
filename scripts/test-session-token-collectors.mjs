@@ -1667,6 +1667,15 @@ assert(
     `failedSeats surfaces the failing seat: ${JSON.stringify(result.failedSeats)}`);
   const clean = await postFleetJobs(jobs.slice(0, 1), { ingestUrl: "http://localhost/ingest", post, log: () => {} });
   assert(clean.failedSeats.length === 0 && clean.received === 2, "clean pass has no failedSeats");
+  // An injected post that answers without the duplicate, pruned and conflicted
+  // counters must not turn the totals into NaN:  the log line would then print
+  // NaN where a count belongs.
+  assert(
+    Number.isFinite(clean.duplicates) && clean.duplicates === 0 &&
+      Number.isFinite(clean.pruned) && clean.pruned === 0 &&
+      Number.isFinite(clean.conflicted) && clean.conflicted === 0,
+    `a counter-less acknowledgement still counts as zero: ${JSON.stringify(clean)}`
+  );
 }
 
 console.log("ok session-token-collectors");
