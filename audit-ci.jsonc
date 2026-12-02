@@ -31,6 +31,18 @@
   // Re-review if npm reports a high or critical advisory whose affected range
   // has no patched release and whose affected paths never see
   // attacker-controlled input.
+  //
+  // 2026-12-02 (MM) - the three advisories that landed after the 2026-11-22
+  // entry (GHSA-37g9-w4hg-h9qr on ws, GHSA-cf2h-pxjq-68xw on minimatch,
+  // GHSA-ghv9-86vm-4v8m on cross-spawn) each HAVE a patched release, so the
+  // fix was a pin in the package.json overrides block and not an allowlist
+  // id:  ws moves to ^8.23.0 (resolved 8.23.1), minimatch to ^11.0.8
+  // (resolved 11.0.10) and cross-spawn to ^7.1.2 (resolved 7.1.2), and npm
+  // audit reports 0 high advisories at this tree again.  All three paths are
+  // build- or test-time tooling that never sees attacker-controlled input,
+  // but a pin removes the advisory where an allowlist entry would only
+  // suppress it.  Expect this gate to go red again on the next fresh
+  // advisory, and pin the patched version rather than adding an allowlist id.
   "high": true,
   "allowlist": []
 }
