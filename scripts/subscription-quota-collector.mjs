@@ -632,7 +632,7 @@ async function main() {
           log,
         });
         log(
-          `${result.providerKey} ingest ack: received=${ack.received} persisted=${ack.persisted} rejected=${ack.rejected}`,
+          `${result.providerKey} ingest ack: ${JSON.stringify({ received: ack.received, persisted: ack.persisted, duplicates: ack.duplicates ?? 0, pruned: ack.pruned ?? 0, rejected: ack.rejected, conflicted: ack.conflicted ?? 0 })}`,
         );
         if (ack.rejected > 0) result.status = "failed";
       } catch (error) {

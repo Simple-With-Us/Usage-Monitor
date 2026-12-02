@@ -976,6 +976,26 @@ export function filterEventsSince(events, since) {
   });
 }
 
+/**
+ * True when an acknowledgement accounts for every event it received.
+ *
+ * The receiver counts a replayed event as a duplicate and a retention-tombstoned
+ * one as pruned, so the counters always add up:  persisted + duplicates +
+ * pruned + rejected === received.  A collector that drops a counter cannot tell
+ * a stored batch from a lost one (UM-1686), so the counters travel with the
+ * acknowledgement all the way to the collector's log line.
+ */
+export function usageIngestAckAddsUp(ack) {
+  const received = Number(ack?.received ?? 0);
+  const accounted =
+    Number(ack?.persisted ?? 0) +
+    Number(ack?.duplicates ?? 0) +
+    Number(ack?.pruned ?? 0) +
+    Number(ack?.rejected ?? 0) +
+    Number(ack?.conflicted ?? 0);
+  return accounted === received;
+}
+
 export async function postUsageBatches({
   events,
   ingestUrl,
@@ -994,7 +1014,7 @@ export async function postUsageBatches({
   });
   if (dryRun) {
     log(`--dry-run; would send ${events.length} event(s) as ${chunkEvents(events).length} batch(es)`);
-    return { received: 0, persisted: 0, rejected: 0, dryRun: true, events };
+    return { received: 0, persisted: 0, duplicates: 0, pruned: 0, rejected: 0, conflicted: 0, dryRun: true, events };
   }
   let sentryRoot;
   let sentryConfig;
@@ -1012,6 +1032,8 @@ export async function postUsageBatches({
   if (!ingestToken) { await sentryDelivery; throw new Error("Missing ingest token"); }
   let received = 0;
   let persisted = 0;
+  let duplicates = 0;
+  let pruned = 0;
   let rejected = 0;
   let conflicted = 0;
   const batches = chunkEvents(events);
@@ -1027,6 +1049,8 @@ export async function postUsageBatches({
     }); } catch (error) { await sentryDelivery; throw error; }
     received += parsed.received;
     persisted += parsed.persisted;
+    duplicates += parsed.duplicates;
+    pruned += parsed.pruned;
     rejected += parsed.rejected;
     conflicted += parsed.conflicted;
     // Authenticated ingest allows 10 req / 1s.  A 400-day backfill is 100+
@@ -1046,7 +1070,17 @@ export async function postUsageBatches({
   // UM has already acknowledged these rows; retaining the source checkpoint
   // only retries their idempotent replay until the Sentry spool is durable.
   if (spoolError) throw new Error("Usage Monitor delivered; collector Sentry outbox failed, checkpoint must not advance");
-  return { received, persisted, rejected, conflicted };
+  // The acknowledgement has to add up:  every received event is persisted, a
+  // duplicate, pruned, rejected, or one of the conflicts this pass isolated.
+  // A batch that does not add up is a batch whose fate is unknown, and that
+  // has to be loud rather than quiet (UM-1686).
+  if (!usageIngestAckAddsUp({ received, persisted, duplicates, pruned, rejected, conflicted })) {
+    log(
+      `WARNING: the ingest acknowledgement does not add up: received=${received} persisted=${persisted} ` +
+        `duplicates=${duplicates} pruned=${pruned} rejected=${rejected} conflicted=${conflicted}`
+    );
+  }
+  return { received, persisted, duplicates, pruned, rejected, conflicted };
 }
 
 /**
@@ -1069,6 +1103,8 @@ async function postBatchIsolatingConflicts({ ingestUrl, ingestToken, bodyFor, ev
     return {
       received: parsed.received,
       persisted: parsed.persisted,
+      duplicates: parsed.duplicates ?? 0,
+      pruned: parsed.pruned ?? 0,
       rejected: parsed.rejected,
       conflicted: 0,
     };
@@ -1078,10 +1114,10 @@ async function postBatchIsolatingConflicts({ ingestUrl, ingestToken, bodyFor, ev
       log(
         `skipping event ${events[0].eventId} (${events[0].label ?? events[0].metricType}): ${error.message}`
       );
-      return { received: 1, persisted: 0, rejected: 0, conflicted: 1 };
+      return { received: 1, persisted: 0, duplicates: 0, pruned: 0, rejected: 0, conflicted: 1 };
     }
     const mid = Math.ceil(events.length / 2);
-    const total = { received: 0, persisted: 0, rejected: 0, conflicted: 0 };
+    const total = { received: 0, persisted: 0, duplicates: 0, pruned: 0, rejected: 0, conflicted: 0 };
     for (const half of [events.slice(0, mid), events.slice(mid)]) {
       const part = await postBatchIsolatingConflicts({
         ingestUrl,
@@ -1092,6 +1128,8 @@ async function postBatchIsolatingConflicts({ ingestUrl, ingestToken, bodyFor, ev
       });
       total.received += part.received;
       total.persisted += part.persisted;
+      total.duplicates += part.duplicates;
+      total.pruned += part.pruned;
       total.rejected += part.rejected;
       total.conflicted += part.conflicted;
       await sleep(120);
