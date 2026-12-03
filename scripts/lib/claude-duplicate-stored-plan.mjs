@@ -47,6 +47,80 @@ export const HOST_KEYS = ["host.name", "_producerInstanceId"];
 export const PROJECT_KEYS = ["project", "project.name", "projectName"];
 
 /**
+ * The shape a stored Claude Code token row must have for the cleanup to touch
+ * it.
+ *
+ * These are the conditions that do not depend on which pair is being checked:
+ * the row has to be a transcript row of the Claude Code collector, priced as an
+ * estimate, with none of the fields a poll, a verification or a tiered price
+ * would have filled in.  They live here, in one place, because the plan that
+ * finds the rows and the library that approves them have to agree on them: a
+ * plan that nominated a keeper the library would refuse would count rows as
+ * removable that the apply path then refuses, one by one, and the cleanup
+ * would delete nothing while the plan claimed it would.
+ */
+export const STORED_ROW_SHAPE = {
+  columns: {
+    sourceApp: "claude-code",
+    provider: "anthropic",
+    service: "claude-code",
+    metricType: "usage",
+    unit: "token",
+    billingMode: "estimated",
+    confidence: "estimated",
+  },
+  nullColumns: [
+    "costUsd",
+    "requests",
+    "credits",
+    "limit",
+    "providerRequestId",
+    "verifiedCostUsd",
+    "verifiedAt",
+    "verificationStatus",
+    "verifiedSource",
+    "windowStart",
+    "windowEnd",
+    "limitWindow",
+    "tier",
+  ],
+  collector: "transcript",
+};
+
+/**
+ * The SQL that selects the rows of this shape.
+ *
+ * The plan's query uses it so that the rows it considers are exactly the rows
+ * the library will approve, and the model's key must be the row's own model,
+ * which is what the library checks against the pair's model.
+ */
+export function storedRowPredicateSql() {
+  const parts = Object.entries(STORED_ROW_SHAPE.columns).map(
+    ([column, value]) => `"${column}" = '${value}'`,
+  );
+  for (const column of STORED_ROW_SHAPE.nullColumns) parts.push(`"${column}" IS NULL`);
+  parts.push(`json_extract("metadata", '$.collector') = '${STORED_ROW_SHAPE.collector}'`);
+  parts.push(`json_extract("metadata", '$.model') IS NOT NULL`);
+  parts.push(`"keyRef" = json_extract("metadata", '$.model')`);
+  return parts.join(" AND ");
+}
+
+/** Whether a stored row has the shape the cleanup is allowed to touch. */
+export function isStoredRowEligible(row) {
+  if (!row) return false;
+  for (const [column, value] of Object.entries(STORED_ROW_SHAPE.columns)) {
+    if (row[column] !== value) return false;
+  }
+  for (const column of STORED_ROW_SHAPE.nullColumns) {
+    if (row[column] != null) return false;
+  }
+  if (row.metadata?.collector !== STORED_ROW_SHAPE.collector) return false;
+  if (typeof row.metadata?.model !== "string" || !row.metadata.model) return false;
+  if (row.keyRef !== row.metadata.model) return false;
+  return true;
+}
+
+/**
  * Whether a candidate and its keeper are the same call stored by two
  * collector instances.
  *
@@ -65,16 +139,9 @@ export function sameGroupKeys(row, keeper, proof = {}) {
 }
 
 function matches(row, proof, keeper = false) {
-  return row && row.sourceApp === "claude-code" && row.provider === "anthropic" &&
-    row.service === "claude-code" && row.metricType === "usage" && row.unit === "token" &&
-    row.label === proof.label && row.quantity === proof.quantity && row.costUsd == null &&
-    row.requests == null && row.credits == null && row.limit == null &&
-    row.providerRequestId == null && row.verifiedCostUsd == null && row.verifiedAt == null &&
-    row.verificationStatus == null && row.verifiedSource == null &&
-    row.windowStart == null && row.windowEnd == null && row.limitWindow == null && row.tier == null &&
-    row.billingMode === "estimated" && row.confidence === "estimated" &&
+  return isStoredRowEligible(row) &&
+    row.label === proof.label && row.quantity === proof.quantity &&
     row.keyRef === proof.model && row.metadata?.model === proof.model &&
-    row.metadata?.collector === "transcript" &&
     new Date(row.occurredAt).toISOString() === (keeper ? proof.keeperOccurredAt : proof.occurredAt);
 }
 
