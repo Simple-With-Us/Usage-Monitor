@@ -117,75 +117,136 @@ export async function pruneCollectorSentryOutboxes({
   try {
     entries = await readdir(stateRoot, { withFileTypes: true });
   } catch {
-    return { stateRoot, pruned: 0, outboxes: 0, skipped: [], reclaimed: [], orphaned: [] };
+    return {
+      stateRoot,
+      pruned: 0,
+      outboxes: 0,
+      skipped: [],
+      reclaimed: [],
+      orphaned: [],
+      unreadable: [],
+      errors: [],
+    };
   }
-  const summary = { stateRoot, pruned: 0, outboxes: 0, skipped: [], reclaimed: [], orphaned: [] };
+  const summary = {
+    stateRoot,
+    pruned: 0,
+    outboxes: 0,
+    skipped: [],
+    reclaimed: [],
+    orphaned: [],
+    unreadable: [],
+    errors: [],
+  };
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const root = join(stateRoot, entry.name);
-    // The file timestamps are read BEFORE the sweep opens the outbox, because
-    // opening it is itself a write and would make a dead outbox look live.
-    const fileIdleMs = await outboxIdleMs(root, now);
-    const identity = await readCollectorSentryIdentity(root);
-    const producerId =
-      identity?.producerId ?? (await readCollectorSentryProducerFromReceipts(root));
-    if (!producerId) {
-      summary.skipped.push({ outbox: entry.name, reason: "producer-unknown" });
-      continue;
+    try {
+      await sweepOutbox(entry.name, summary, {
+        stateRoot,
+        checkpointRoot,
+        retentionDays,
+        maxBatches,
+        orphanAfterDays,
+        now,
+        dryRun,
+        log,
+      });
+    } catch (error) {
+      // One outbox that cannot be swept must not stop the others: a busy
+      // database, a corrupt file or a clock that moved backwards is a problem
+      // with that outbox, not with the sweep.
+      const reason = error instanceof Error ? error.message : String(error);
+      summary.errors.push({ outbox: entry.name, reason });
+      log(`failed to sweep the ${entry.name} outbox: ${reason}`);
     }
-    const successfulThrough = await readCollectorCheckpoint(producerId, checkpointRoot);
-    if (!successfulThrough) {
-      summary.skipped.push({ outbox: entry.name, reason: "no-checkpoint", producerId });
-      continue;
-    }
-    summary.outboxes += 1;
-    let removed = 0;
-    if (!dryRun) {
-      for (let batch = 0; batch < maxBatches; batch += 1) {
-        const result = await pruneCollectorSentryReceipts(root, {
-          successfulThrough,
-          retentionDays,
-          now,
-        });
-        removed += result.removed;
-        if (result.removed === 0) break;
-      }
-    }
-    summary.pruned += removed;
-    log(
-      `pruned ${removed} receipt(s) from the ${producerId} outbox ` +
-        `(checkpoint ${successfulThrough}, ${retentionDays} day retention)`,
-    );
-    // The most recent evidence of activity is what decides: an instance is
-    // alive if it either wrote to the outbox or delivered from it recently.
-    // The last delivery is the evidence that survives the sweep, because a
-    // prune removes receipts but never rewrites `sent_at`, while the database
-    // file's own timestamp moves every time the sweep opens it.
-    const lastDelivery = await readCollectorSentryLastDelivery(root);
-    const idleMs = Math.min(
-      fileIdleMs ?? Number.POSITIVE_INFINITY,
-      lastDelivery ? now - lastDelivery : Number.POSITIVE_INFINITY,
-    );
-    if (!Number.isFinite(idleMs) || idleMs < orphanAfterDays * DAY) continue;
-    const idleDays = Math.floor(idleMs / DAY);
-    const remaining = await countCollectorSentryReceipts(root);
-    if (remaining > 0) {
-      summary.orphaned.push({ outbox: entry.name, producerId, idleDays, receipts: remaining });
-      log(
-        `orphaned ${producerId} outbox ${entry.name}: nothing written for ${idleDays} day(s), ` +
-          `${remaining} receipt(s) still held`,
-      );
-      continue;
-    }
-    if (dryRun) {
-      summary.reclaimed.push({ outbox: entry.name, producerId, idleDays });
-      continue;
-    }
-    await rm(root, { recursive: true, force: true });
-    summary.reclaimed.push({ outbox: entry.name, producerId, idleDays });
-    log(`reclaimed the empty ${producerId} outbox ${entry.name} (idle ${idleDays} day(s))`);
   }
   return summary;
+}
+
+/** Sweep one outbox.  Throws only when that outbox could not be swept. */
+async function sweepOutbox(name, summary, options) {
+  const {
+    stateRoot,
+    checkpointRoot,
+    retentionDays,
+    maxBatches,
+    orphanAfterDays,
+    now,
+    dryRun,
+    log,
+  } = options;
+  const root = join(stateRoot, name);
+  // The file timestamps are read BEFORE the sweep opens the outbox, because
+  // opening it is itself a write and would make a dead outbox look live.
+  const fileIdleMs = await outboxIdleMs(root, now);
+  const identity = await readCollectorSentryIdentity(root);
+  const producerId = identity?.producerId ?? (await readCollectorSentryProducerFromReceipts(root));
+  if (!producerId) {
+    summary.skipped.push({ outbox: name, reason: "producer-unknown" });
+    return;
+  }
+  const successfulThrough = await readCollectorCheckpoint(producerId, checkpointRoot);
+  if (!successfulThrough) {
+    summary.skipped.push({ outbox: name, reason: "no-checkpoint", producerId });
+    return;
+  }
+  summary.outboxes += 1;
+  let removed = 0;
+  if (!dryRun) {
+    for (let batch = 0; batch < maxBatches; batch += 1) {
+      const result = await pruneCollectorSentryReceipts(root, {
+        successfulThrough,
+        retentionDays,
+        now,
+      });
+      removed += result.removed;
+      if (result.removed === 0) break;
+    }
+  }
+  summary.pruned += removed;
+  log(
+    `pruned ${removed} receipt(s) from the ${producerId} outbox ` +
+      `(checkpoint ${successfulThrough}, ${retentionDays} day retention)`,
+  );
+  // The most recent evidence of activity is what decides: an instance is
+  // alive if it either wrote to the outbox or delivered from it recently.
+  // The last delivery is the evidence that survives the sweep, because a
+  // prune removes receipts but never rewrites `sent_at`, while the database
+  // file's own timestamp moves every time the sweep opens it.
+  const lastDelivery = await readCollectorSentryLastDelivery(root);
+  const idleMs = Math.min(
+    fileIdleMs ?? Number.POSITIVE_INFINITY,
+    lastDelivery ? now - lastDelivery : Number.POSITIVE_INFINITY,
+  );
+  if (!Number.isFinite(idleMs) || idleMs < orphanAfterDays * DAY) return;
+  const idleDays = Math.floor(idleMs / DAY);
+  const remaining = await countCollectorSentryReceipts(root);
+  if (remaining === null) {
+    // The receipts could not be read, so this outbox holds receipts nobody has
+    // inspected.  It is reported and left alone: reclaiming it would delete
+    // data the sweep never saw.
+    summary.unreadable.push({ outbox: name, producerId, idleDays });
+    log(
+      `unreadable ${producerId} outbox ${name}: the receipts could not be read, ` +
+        `so it was left alone`,
+    );
+    return;
+  }
+  if (remaining > 0) {
+    summary.orphaned.push({ outbox: name, producerId, idleDays, receipts: remaining });
+    log(
+      `orphaned ${producerId} outbox ${name}: nothing written for ${idleDays} day(s), ` +
+        `${remaining} receipt(s) still held`,
+    );
+    return;
+  }
+  if (dryRun) {
+    summary.reclaimed.push({ outbox: name, producerId, idleDays });
+    return;
+  }
+  await rm(root, { recursive: true, force: true });
+  summary.reclaimed.push({ outbox: name, producerId, idleDays });
+  log(`reclaimed the empty ${producerId} outbox ${name} (idle ${idleDays} day(s))`);
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -211,6 +272,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       skippedCount: summary.skipped.length,
       orphanedCount: summary.orphaned.length,
       reclaimedCount: summary.reclaimed.length,
+      unreadableCount: summary.unreadable.length,
+      errorCount: summary.errors.length,
     }),
   );
 }

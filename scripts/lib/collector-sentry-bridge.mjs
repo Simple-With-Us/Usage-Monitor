@@ -208,6 +208,39 @@ export async function recordCollectorSentryIdentity(root, identity) {
 }
 
 /**
+ * The shape of a stored receipt payload, as far as the producer id is concerned.
+ *
+ * The payload is written by the collector and read back by a maintenance job,
+ * so it is untrusted input.  A malformed or unexpected shape must not decide
+ * which producer's checkpoint governs an outbox, because the checkpoint is
+ * what proves a receipt may be removed.
+ */
+const ReceiptPayload = z
+  .object({
+    platform: z.string().min(1).optional(),
+    attributes: z
+      .array(
+        z
+          .object({
+            key: z.string(),
+            value: z.object({ stringValue: z.string().min(1).optional() }).passthrough().optional(),
+          })
+          .passthrough()
+          .catch(null),
+      )
+      .optional(),
+  })
+  .passthrough();
+
+/** The identity row, as the maintenance job reads it back. */
+const OutboxIdentity = z
+  .object({
+    producerId: z.string().min(1),
+    producerInstanceId: z.string().min(1).nullish(),
+  })
+  .passthrough();
+
+/**
  * Which producer an outbox belongs to, as recorded when it was last written.
  *
  * The outbox directory is named by a hash of the producer identity, so this row
@@ -225,12 +258,11 @@ export async function readCollectorSentryIdentity(root) {
   try {
     const row = db.prepare("SELECT value FROM metadata WHERE key='identity'").get();
     if (!row) return null;
-    const parsed = JSON.parse(row.value);
-    if (!parsed || typeof parsed.producerId !== "string" || !parsed.producerId) return null;
+    const parsed = OutboxIdentity.safeParse(JSON.parse(row.value));
+    if (!parsed.success) return null;
     return {
-      producerId: parsed.producerId,
-      producerInstanceId:
-        typeof parsed.producerInstanceId === "string" ? parsed.producerInstanceId : null,
+      producerId: parsed.data.producerId,
+      producerInstanceId: parsed.data.producerInstanceId ?? null,
     };
   } catch {
     return null;
@@ -259,10 +291,11 @@ export async function readCollectorSentryProducerFromReceipts(root) {
   try {
     const row = db.prepare("SELECT payload FROM events ORDER BY rowid LIMIT 1").get();
     if (!row) return null;
-    const payload = JSON.parse(row.payload);
-    const platform = payload?.platform;
-    if (typeof platform === "string" && platform) return platform;
-    const attribute = (payload?.attributes ?? []).find((entry) => entry?.key === "agent.platform");
+    const parsed = ReceiptPayload.safeParse(JSON.parse(row.payload));
+    if (!parsed.success) return null;
+    const platform = parsed.data.platform;
+    if (platform) return platform;
+    const attribute = (parsed.data.attributes ?? []).find((entry) => entry?.key === "agent.platform");
     const named = attribute?.value?.stringValue;
     return typeof named === "string" && named ? named : null;
   } catch {
@@ -272,17 +305,26 @@ export async function readCollectorSentryProducerFromReceipts(root) {
   }
 }
 
-/** How many receipts an outbox still holds, in any state. */
+/**
+ * How many receipts an outbox still holds, in any state, or null when that
+ * cannot be read.
+ *
+ * A count that cannot be read is not a count of zero.  An outbox whose database
+ * cannot be opened holds receipts this job has never seen, and treating it as
+ * empty is how a maintenance job deletes data it did not inspect.
+ */
 export async function countCollectorSentryReceipts(root) {
   let db;
   try {
     db = await openOutbox(root, { create: false });
   } catch {
-    return 0;
+    return null;
   }
   try {
     const row = db.prepare("SELECT COUNT(*) AS n FROM events").get();
-    return row?.n ?? 0;
+    return typeof row?.n === "number" ? row.n : null;
+  } catch {
+    return null;
   } finally {
     db.close();
   }
@@ -460,6 +502,17 @@ export async function pruneCollectorSentryReceipts(root, { successfulThrough, re
   try {
     db.exec("BEGIN IMMEDIATE");
     const result = db.prepare("DELETE FROM events WHERE id IN (SELECT id FROM events WHERE state='sent' AND sent_at < ? AND json_extract(payload, '$.ts') < ? ORDER BY rowid LIMIT ?)").run(now - retentionDays * 86400000, cutoff, limit);
+    if (result.changes === 0) {
+      // Nothing was prunable, so nothing is written.  Recording the boundary
+      // would move the outbox's file timestamp, and the sweep measures that
+      // timestamp to decide whether an instance is still alive: a maintenance
+      // job that refreshed it would keep an empty outbox looking freshly
+      // written, and it would never age out.  The boundary therefore records
+      // the last cutoff at which receipts were actually removed, which is what
+      // it is an audit of.
+      db.exec("ROLLBACK");
+      return { removed: 0, replayBefore: cutoff };
+    }
     db.prepare("INSERT INTO metadata (key,value) VALUES ('receipt_prune_boundary',?) ON CONFLICT(key) DO UPDATE SET value=MAX(value,excluded.value)").run(cutoff);
     db.exec("COMMIT");
     return { removed: result.changes, replayBefore: cutoff };

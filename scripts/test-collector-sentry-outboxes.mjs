@@ -310,5 +310,118 @@ await test("a dry run reports what it would reclaim and removes nothing", async 
   }
 });
 
+await test("a sweep that removes nothing does not refresh the outbox's timestamp", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-pending", { pending: 2 });
+    await recordCollectorSentryIdentity(root, { producerId: "claude-code" });
+    writeCheckpoint(checkpointRoot, "claude-code");
+    ageOutbox(root, 30);
+    const before = statSync(join(root, "outbox.sqlite")).mtimeMs;
+    await pruneCollectorSentryOutboxes({ stateRoot, checkpointRoot, log: () => {} });
+    const after = statSync(join(root, "outbox.sqlite")).mtimeMs;
+    assert.equal(after, before, "a prune that removed nothing wrote nothing");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("an orphaned outbox is still reported after a second sweep", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-gone", { pending: 2 });
+    await recordCollectorSentryIdentity(root, { producerId: "claude-code" });
+    writeCheckpoint(checkpointRoot, "claude-code");
+    ageOutbox(root, 30);
+    const first = await pruneCollectorSentryOutboxes({ stateRoot, checkpointRoot, log: () => {} });
+    assert.equal(first.orphaned.length, 1, "the first sweep reports the orphan");
+    const second = await pruneCollectorSentryOutboxes({ stateRoot, checkpointRoot, log: () => {} });
+    assert.equal(
+      second.orphaned.length,
+      1,
+      "the sweep's own write must not make a dead outbox look alive",
+    );
+    assert.equal(existsSync(root), true, "and the outbox is still there to be reported");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("an outbox whose receipts cannot be read is reported, not reclaimed", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-unreadable", { pending: 2 });
+    await recordCollectorSentryIdentity(root, { producerId: "claude-code" });
+    writeCheckpoint(checkpointRoot, "claude-code");
+    ageOutbox(root, 30);
+    // The receipts become unreadable between the sweep identifying the producer
+    // and the sweep counting what the outbox holds.  A count that cannot be
+    // read is not a count of zero: reclaiming the outbox would delete receipts
+    // the sweep never saw.
+    const summary = await pruneCollectorSentryOutboxes({
+      stateRoot,
+      checkpointRoot,
+      log: (line) => {
+        if (line.startsWith("pruned")) writeFileSync(join(root, "outbox.sqlite"), "not a database");
+      },
+    });
+    assert.equal(summary.reclaimed.length, 0, "an unreadable outbox is not reclaimed");
+    assert.equal(summary.unreadable.length, 1, "it is reported instead");
+    assert.equal(existsSync(root), true, "and its directory is left in place");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("one outbox that cannot be swept does not stop the others", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    const first = writeOutbox(stateRoot, "producer-a", { sent: 2, daysAgo: 400 });
+    await recordCollectorSentryIdentity(first, { producerId: "claude-code" });
+    const second = writeOutbox(stateRoot, "producer-b", { sent: 2, daysAgo: 400 });
+    await recordCollectorSentryIdentity(second, { producerId: "claude-code" });
+    writeCheckpoint(checkpointRoot, "claude-code");
+    // A retention the prune refuses is a problem with that outbox's sweep, not
+    // with the run: the other outboxes are still swept.
+    const summary = await pruneCollectorSentryOutboxes({
+      stateRoot,
+      checkpointRoot,
+      retentionDays: 30,
+      log: () => {},
+    });
+    assert.equal(summary.errors.length, 2, "each outbox that could not be swept is reported");
+    assert.equal(countEvents(first), 2, "and no outbox was left half swept");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("a malformed receipt payload does not name the producer", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-odd", { pending: 1 });
+    // The payload does not match the shape the collector writes: the platform is
+    // not a string, so the whole payload is untrusted and must not decide which
+    // producer's checkpoint governs this outbox.
+    const db = new DatabaseSync(join(root, "outbox.sqlite"));
+    db.prepare("UPDATE events SET payload=? WHERE id=?").run(
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        platform: 42,
+        attributes: [{ key: "agent.platform", value: { stringValue: "claude-code" } }],
+      }),
+      `pending-producer-odd-0`,
+    );
+    db.close();
+    writeCheckpoint(checkpointRoot, "claude-code");
+    const summary = await pruneCollectorSentryOutboxes({ stateRoot, checkpointRoot, log: () => {} });
+    assert.equal(summary.skipped.length, 1, "the outbox is skipped");
+    assert.equal(summary.skipped[0].reason, "producer-unknown", "because no producer can be trusted");
+    assert.equal(summary.outboxes, 0, "and nothing was pruned against a guess");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
 console.log(`${passes} passed, ${failures} failed`);
 if (failures) process.exit(1);

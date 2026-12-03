@@ -66,12 +66,16 @@ instead of sweeping the wrong tree.
 
 ## Verification
 
-`scripts/test-collector-sentry-outboxes.mjs` passes 13 assertions, covering the
+`scripts/test-collector-sentry-outboxes.mjs` passes 18 assertions, covering the
 identity row, the prune of what a checkpoint makes prunable, the receipt the collector
 might still replay, the receipt that was never sent, the outbox with no known producer,
 the producer with no checkpoint, a corrupt checkpoint, an outbox whose producer only its
 receipts name, the orphan that is reported rather than removed, the empty orphan that is
-reclaimed, the live outbox that is never touched, and the dry run that removes nothing.
+reclaimed, the live outbox that is never touched, the dry run that removes nothing, the
+prune that writes nothing when it removes nothing, the orphan that is still reported
+after a second sweep, the outbox whose receipts cannot be read, the outbox that fails
+without stopping the others, and the malformed payload that names no producer.{g}Each of
+the five new ones was run against the code before the change and fails there.
 
 The sweep was also run against this host's real outbox, read-only, and matched four of
 the six outboxes to their producers and their checkpoints.  The fifth names a platform
@@ -81,3 +85,37 @@ on the next collector pass, because the identity row is written every pass.
 That test file was in neither `npm run verify` nor CI, so the rules that decide which
 receipts may be deleted were ungated, and it is now `npm run test:collector-outbox-prune`,
 in the verify chain and in CI.
+
+## What the review changed
+
+Five findings came back on the first review, and four of them were real defects in
+the sweep itself.
+
+**The sweep's own write kept a dead outbox looking alive.**  The prune recorded the
+boundary in a transaction it committed even when it removed nothing, and that write
+moves the outbox's file timestamp, which is the very signal the sweep reads to decide
+whether an instance is still alive.  So a dead outbox holding receipts was reported
+once and then never again, and the file the sweep measures as "last written" was the
+sweep's own last write.  A prune that removes nothing now writes nothing: the delete
+is rolled back, and the boundary records the last cutoff at which receipts were
+actually removed, which is what it is an audit of.  This was measured rather than
+assumed: a read-only open of the outbox leaves the timestamp alone, a delete of no
+rows followed by a rollback leaves it alone, and the committed boundary write is the
+one that moved it.
+
+**One outbox that could not be swept stopped every other one.**  The loop had no error
+handling, so a busy or corrupt database aborted the whole run.  Each outbox is now
+swept on its own, and an outbox that failed is reported and the sweep continues.
+
+**A receipt payload was read before it was validated.**  The producer id was taken
+from a payload that had been parsed but never checked against the shape the collector
+writes, so a malformed payload could decide which producer's checkpoint governs an
+outbox, and the checkpoint is what proves a receipt may be removed.  The payload and
+the identity row are now parsed through a Zod schema, and a payload that does not
+match is not trusted at all.
+
+**An unreadable outbox was reported as an empty one.**  A count that could not be
+read returned zero, and zero is the sweep's signal that an outbox holds nothing and
+can be reclaimed, so a database that could not be opened was deleted with receipts
+nobody had inspected.  The count is now null when it cannot be read, and the sweep
+reports such an outbox and leaves it alone.
