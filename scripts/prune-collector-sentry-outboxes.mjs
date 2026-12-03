@@ -36,9 +36,11 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 
 import {
   countCollectorSentryReceipts,
+  isBusyDatabase,
   pruneCollectorSentryReceipts,
   reclaimEmptyCollectorSentryOutbox,
   readCollectorSentryIdentity,
@@ -58,6 +60,19 @@ const DEFAULT_ORPHAN_AFTER_DAYS = 7;
 const PRUNE_BATCH_LIMIT = 1000;
 const PRUNE_ATTEMPTS = 3;
 const PRUNE_BACKOFF_MS = 250;
+
+/**
+ * The shape of a collector checkpoint file.
+ *
+ * The file is written by the collector and read by this job, so it is untrusted
+ * input, and a watermark authorizes the deletion of receipts: its fields are
+ * read only after the file has been validated against this schema.
+ */
+const CheckpointSchema = z.object({
+  version: z.literal(1),
+  producerId: z.string().min(1),
+  successfulThrough: z.string().min(1),
+});
 
 /**
  * The producer's recorded watermark, or null when there is no usable one.
@@ -106,11 +121,17 @@ function sanitizeCheckpointKey(key) {
 
 /** One checkpoint file, or null when it cannot be read or parsed. */
 async function readCheckpointFile(path) {
+  let raw;
   try {
-    return JSON.parse(await readFile(path, "utf8"));
+    raw = JSON.parse(await readFile(path, "utf8"));
   } catch {
     return null;
   }
+  // The file is untrusted input, and the watermark it holds decides which
+  // receipts may be removed, so its shape is checked before any field of it is
+  // read.
+  const parsed = CheckpointSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
 }
 
 /** The watermark of a checkpoint, when it is one this job may act on. */
@@ -367,12 +388,14 @@ async function pruneWithRetry(root, options) {
   throw lastError;
 }
 
-/** Whether an error is SQLite reporting that another process holds the lock. */
-export function isBusyDatabase(error) {
-  const code = error?.code ?? "";
-  const message = error instanceof Error ? error.message : String(error ?? "");
-  return code === "SQLITE_BUSY" || /database is locked|database table is locked/i.test(message);
-}
+/**
+ * Whether an error is SQLite reporting that another process holds the lock.
+ *
+ * The check lives in the bridge, because the collector and this job share the
+ * outbox and have to recognise a busy database the same way; it is re-exported
+ * here for the callers that have always read it from this script.
+ */
+export { isBusyDatabase };
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2);

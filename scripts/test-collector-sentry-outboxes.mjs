@@ -15,6 +15,7 @@ import { DatabaseSync } from "node:sqlite";
 import {
   recordCollectorSentryIdentity,
   readCollectorSentryIdentity,
+  reclaimEmptyCollectorSentryOutbox,
 } from "./lib/collector-sentry-bridge.mjs";
 import {
   pruneCollectorSentryOutboxes,
@@ -589,6 +590,77 @@ await test("a collector that writes after the prune keeps its outbox from being 
     assert.equal(existsSync(root), true, "and its directory is left in place");
     try { writer.exec("COMMIT"); } catch { /* the directory is gone: the row went with it */ }
     assert.equal(countEvents(root), 1, "with the row the collector added still in it");
+    writer.close();
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("an identity recorded without a checkpoint key keeps the one already recorded", async () => {
+  // The pass that sends events does not know the checkpoint key, while the pass
+  // that finds nothing to send does.  The key that was already recorded is what
+  // tells a maintenance job which checkpoint governs the outbox, so the event
+  // path must not reset it.
+  const { base, stateRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-keyed", { daysAgo: 400 });
+    await recordCollectorSentryIdentity(root, { producerId: "minimax-code", checkpointKey: "minimax-runtime" });
+    await recordCollectorSentryIdentity(root, { producerId: "minimax-code" });
+    const identity = await readCollectorSentryIdentity(root);
+    assert.equal(identity.checkpointKey, "minimax-runtime", "the recorded key survives a pass that does not carry one");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("a checkpoint file is checked against its schema before its fields are read", async () => {
+  // The checkpoint file is untrusted input, and the watermark it holds decides
+  // which receipts may be removed, so a file that is not the shape of a
+  // checkpoint proves nothing.
+  const { base, checkpointRoot } = scratch();
+  try {
+    writeFileSync(
+      join(checkpointRoot, "claude-code.json"),
+      JSON.stringify({ version: 1, producerId: "claude-code", successfulThrough: 1767225600000 }),
+    );
+    assert.equal(await readCollectorCheckpoint("claude-code", checkpointRoot), null, "a watermark that is not a date proves nothing");
+    writeFileSync(
+      join(checkpointRoot, "claude-code.json"),
+      JSON.stringify({ version: 1, producerId: "claude-code", successfulThrough: new Date().toISOString() }),
+    );
+    assert.ok(await readCollectorCheckpoint("claude-code", checkpointRoot), "a checkpoint of the right shape is a watermark");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("the reclaim waits for a collector's write instead of failing", async () => {
+  // The reclaim takes the same write lock the collector's own writes take, so
+  // a collector that is writing at that moment holds the lock for longer than
+  // the reclaim's first attempt waits.  The reclaim waits for it rather than
+  // failing the outbox for a lock that lasts a moment.
+  const { base, stateRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-locked", { daysAgo: 400 });
+    const writer = new DatabaseSync(join(root, "outbox.sqlite"));
+    writer.exec("PRAGMA busy_timeout=1000;");
+    writer.exec("BEGIN IMMEDIATE");
+    writer.prepare("INSERT INTO events (id,payload,state,sent_at) VALUES (?,?,?,?)").run(
+      "held-row",
+      JSON.stringify({ ts: new Date().toISOString() }),
+      "sent",
+      Date.now(),
+    );
+    // The write holds the lock for longer than the reclaim's busy timeout, so
+    // the reclaim has to try again to get it.
+    const release = setTimeout(() => {
+      try { writer.exec("COMMIT"); } catch { /* the reclaim took the lock first */ }
+    }, 1400);
+    const result = await reclaimEmptyCollectorSentryOutbox(root);
+    clearTimeout(release);
+    assert.equal(result.reclaimed, false, "an outbox that holds a receipt is not reclaimed");
+    assert.equal(result.receipts, 1, "and the collector's row is counted once the lock is held");
+    try { writer.exec("ROLLBACK"); } catch { /* the write was committed */ }
     writer.close();
   } finally {
     rmSync(base, { recursive: true, force: true });

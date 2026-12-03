@@ -120,6 +120,26 @@ async function processBirth(pid) {
   }
 }
 
+/**
+ * Make sure the outbox holds the schema the collectors use.
+ *
+ * The statements need the write lock, and a collector writing at this moment
+ * holds it, so a job that only reads an outbox would fail whenever a
+ * collector happened to be writing.  The schema is therefore read first, and
+ * changed only when it really is missing something.
+ */
+function ensureOutboxSchema(db) {
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row) => row.name);
+  if (!tables.includes("events")) {
+    db.exec("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', owner TEXT, pid INTEGER, birth TEXT, sent_at INTEGER)");
+  }
+  const columns = db.prepare("PRAGMA table_info(events)").all().map((column) => column.name);
+  if (!columns.includes("birth")) db.exec("ALTER TABLE events ADD COLUMN birth TEXT");
+  if (!columns.includes("sent_at")) db.exec("ALTER TABLE events ADD COLUMN sent_at INTEGER");
+  if (!columns.includes("retry_batch_size")) db.exec("ALTER TABLE events ADD COLUMN retry_batch_size INTEGER NOT NULL DEFAULT 100");
+  if (!tables.includes("metadata")) db.exec("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+}
+
 async function openOutbox(root, { create = true } = {}) {
   const path = join(root, "outbox.sqlite");
   if (create) await mkdir(root, { recursive: true, mode: 0o700 });
@@ -128,11 +148,7 @@ async function openOutbox(root, { create = true } = {}) {
   try {
     await chmod(path, 0o600);
     db.exec("PRAGMA busy_timeout=1000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
-    db.exec("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', owner TEXT, pid INTEGER, birth TEXT, sent_at INTEGER)");
-    if (!db.prepare("PRAGMA table_info(events)").all().some((column) => column.name === "birth")) db.exec("ALTER TABLE events ADD COLUMN birth TEXT");
-    if (!db.prepare("PRAGMA table_info(events)").all().some((column) => column.name === "sent_at")) db.exec("ALTER TABLE events ADD COLUMN sent_at INTEGER");
-    if (!db.prepare("PRAGMA table_info(events)").all().some((column) => column.name === "retry_batch_size")) db.exec("ALTER TABLE events ADD COLUMN retry_batch_size INTEGER NOT NULL DEFAULT 100");
-    db.exec("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    ensureOutboxSchema(db);
   } catch (error) { db.close(); throw error; }
   return db;
 }
@@ -196,6 +212,16 @@ async function persistCollectorSentry(events, identity, config) {
 export async function recordCollectorSentryIdentity(root, identity) {
   const db = await openOutbox(root);
   try {
+    // A pass that sends events does not know the checkpoint key, while the
+    // pass that finds nothing to send does.  The key that was already
+    // recorded is therefore kept when this call does not carry one, so the
+    // event path cannot reset it and leave the outbox unprunable.
+    const recorded = db.prepare("SELECT value FROM metadata WHERE key='identity'").get();
+    let previous = null;
+    if (recorded) {
+      try { previous = JSON.parse(recorded.value); } catch { previous = null; }
+    }
+    const known = typeof previous?.checkpointKey === "string" && previous.checkpointKey ? previous.checkpointKey : null;
     db.prepare("INSERT INTO metadata (key,value) VALUES ('identity',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(
       JSON.stringify({
         producerId: identity.producerId,
@@ -205,7 +231,7 @@ export async function recordCollectorSentryIdentity(root, identity) {
         // "minimax-runtime" while its outbox belongs to "minimax-code".  A
         // maintenance job needs to know which checkpoint governs this outbox,
         // and the collector is the only side that knows both.
-        checkpointKey: identity.checkpointKey || null,
+        checkpointKey: identity.checkpointKey || known || null,
       }),
     );
   } finally {
@@ -327,9 +353,8 @@ export async function readCollectorSentryProducerFromReceipts(root) {
  * held when the lock was taken.
  */
 export async function reclaimEmptyCollectorSentryOutbox(root) {
-  const db = await openOutbox(root, { create: false });
+  const db = await openOutboxForReclaim(root);
   try {
-    db.exec("BEGIN IMMEDIATE");
     const row = db.prepare("SELECT COUNT(*) AS n FROM events").get();
     const receipts = typeof row?.n === "number" ? row.n : 0;
     if (receipts !== 0) {
@@ -352,6 +377,51 @@ export async function reclaimEmptyCollectorSentryOutbox(root) {
     db.close();
   }
 }
+
+/**
+ * Open an outbox and take its write lock, waiting for a collector that holds
+ * it.
+ *
+ * The collector's own write takes this lock, so a busy database is worth
+ * another try: the reclaim is the step that removes an empty outbox, and a
+ * collector that happens to be writing at that moment should not leave the
+ * outbox behind for the next sweep.  The wait covers opening the outbox as
+ * well, because a schema that has to be changed needs the same lock.
+ */
+async function openOutboxForReclaim(root) {
+  for (let attempt = 0; ; attempt += 1) {
+    let db = null;
+    try {
+      db = await openOutbox(root, { create: false });
+      db.exec("BEGIN IMMEDIATE");
+      return db;
+    } catch (error) {
+      if (db) {
+        try { if (db.isTransaction) db.exec("ROLLBACK"); } catch { /* the lock was never taken */ }
+        db.close();
+      }
+      if (!isBusyDatabase(error) || attempt >= LOCK_ATTEMPTS - 1) throw error;
+      await new Promise((resolve) => setTimeout(resolve, LOCK_BACKOFF_MS * (attempt + 1)));
+    }
+  }
+}
+
+/**
+ * Whether an error is SQLite reporting that another process holds the lock.
+ *
+ * The collector and this maintenance job share the outbox, so a busy database
+ * is a normal state rather than a failure, and both sides need to recognise
+ * it the same way.
+ */
+export function isBusyDatabase(error) {
+  const code = error?.code ?? "";
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return code === "SQLITE_BUSY" || /database is locked|database table is locked/i.test(message);
+}
+
+/** How many times a busy lock is waited for, and how long between the tries. */
+const LOCK_ATTEMPTS = 3;
+const LOCK_BACKOFF_MS = 250;
 
 /**
  * How many receipts an outbox still holds, in any state, or null when that

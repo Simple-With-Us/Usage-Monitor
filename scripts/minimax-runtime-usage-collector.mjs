@@ -257,6 +257,11 @@ async function main() {
       ingestUrl,
       ingestToken: token,
       producerId: MINIMAX_RUNTIME_PRODUCER_ID,
+      // The checkpoint is written under the state key, so the outbox records
+      // that key on this path too: a maintenance job that prunes the outbox
+      // needs to know which checkpoint governs it, and the two names are not
+      // the same.
+      checkpointKey: MINIMAX_RUNTIME_STATE_KEY,
       dryRun: DRY || args.dryRun,
       log,
     });

@@ -1097,6 +1097,7 @@ export async function postUsageBatches({
   ingestToken,
   producerId,
   producerInstanceId,
+  checkpointKey,
   dryRun = false,
   log = console.log,
 }) {
@@ -1116,7 +1117,11 @@ export async function postUsageBatches({
   let spoolError;
   try {
     sentryConfig = collectorSentryConfig(process.env, producerId);
-    if (sentryConfig) sentryRoot = await enqueueCollectorSentry(events, { producerId, producerInstanceId: bodyFor([]).producerInstanceId }, sentryConfig);
+    // The checkpoint key travels with the identity, because the outbox's
+    // identity row is written on this path: a collector whose passes always
+    // find events would otherwise never record which checkpoint governs its
+    // outbox, and the sweep could not prune it.
+    if (sentryConfig) sentryRoot = await enqueueCollectorSentry(events, { producerId, producerInstanceId: bodyFor([]).producerInstanceId, checkpointKey }, sentryConfig);
   } catch {
     spoolError = true;
     log("WARNING: collector Sentry outbox unavailable; Usage Monitor delivery continues");
