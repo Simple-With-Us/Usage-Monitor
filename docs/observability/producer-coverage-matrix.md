@@ -66,6 +66,35 @@ Evidence: `/etc/cron.d/um-*`, the `/usr/local/sbin/um-*-collector.sh` wrappers, 
 - **Mac-side dark feeds visible from server receipts** (remediation belongs to a Mac session): `mac-host` heartbeat silent since 2026-11-18 23:16Z; the Mac Claude transcript collector stopped 2026-11-18 23:24Z — its last hub projection and last ledger event share the same millisecond, a collector-side stop rather than a receiver problem; the Mac Codex collector stopped 2026-11-14 15:14Z with the same both-paths signature; `antigravity-cli` quota silent since 2026-11-18 02:37Z.  Mac quota feeds (`subscription-quota`, `codecaps`, `muse`, `muse-code`) kept delivering throughout, so the Mac is partially alive — specific LaunchAgents died rather than the host.
 - **Server fleet-recall binding.**  The recall reader token moved to `~/.config/fleet-recall/reader-token` and `/etc/fleet/rag-nightly.env`'s `FLEET_RECALL_INFISICAL_TOKEN_FILE` was repointed the same day, because the current fleet-cli release refuses any `.secrets` path as a selector and the nightly ingest was failing on exactly that refusal.
 
+### Server Claude Feed Recurrence Check — Live Audit 2026-12-02 (UM-1679)
+
+Evidence: `/var/log/um-*-collector.log`, `/usr/local/sbin/um-*-collector.sh` and the November 19 wrapper backup, `/etc/cron.d/um-*`, collector watermarks, read-only SQLite aggregations of the production ledger, the server's Claude Code transcripts under `~/.claude/projects`, and the Mac's `~/.codex/config.toml`.
+
+- The November 19 stop was not a November 19 event.  The collector had been failing every 15-minute slot since November 4 04:45 UTC, and the rows the report read as November 19 activity were themselves written by the November 20 backfill.  The log holds 1,530 `Cannot find module '/mnt/fleet-extra/apps/usage-monitor-collectors/scripts/claude-usage-collector.mjs'` blocks, one per failed slot, and 1,530 slots at 15 minutes is 382.5 hours, which matches the sixteen days from the first failure to the November 19 22:17 America/Chicago repair of the four root-owned wrappers.  The last successful parse before the error block read 296 events since `2026-11-04T04:30:01.816Z` and the first success after it read 375,125 events since `2026-11-04T04:45:02.033Z`, so the collector's watermark stood still for the whole window and the recovery drained a sixteen-day backlog.  The one-off 63-event pass on November 22 replayed usage the ledger already held, because that exact window now holds 63 server rows, so the recovery lost nothing.  The three sibling collectors carry 1,517 blocks each, because all four wrappers pointed at the deleted directory and were repaired together.
+
+- The five-day hole itself had two causes rather than one.  The November 20 flush wrote 374,861 server rows whose `createdAt` is November 20 and whose `occurredAt` spans November 4 to November 19, so real-time collection had been empty since November 4 and the ledger filled in afterwards.  The remaining November 20 to November 24 zeros are a source-side condition: the server seat had hit its weekly limit, and every transcript record it wrote in that window is a synthetic `<synthetic>` notice carrying zero tokens, which the parser correctly emits nothing for.  A read-only re-parse of the same transcripts through the installed collector returns no November 20 to November 24 buckets at all, and the collector logged zero parsed events on every one of the 461 slots it ran across those five days.
+
+- Not recurring.  Every day from November 25 to December 1 the collector ran all 96 of its 15-minute slots, every acknowledgement after the repair carries `rejected: 0`, and no `MODULE_NOT_FOUND` appears after it.  The only post-repair ingest errors are 290 HTTP 503 admission rejections and 15 HTTP 502 responses, every one of which the collector retried to a successful acknowledgement.  The residual risk is structural rather than temporal: the four `/usr/local/sbin/um-*-collector.sh` wrappers are host-owned and hand-installed, and `scripts/install-collectors.sh` does not manage or verify them, so a future runtime move can break every cron-driven collector the same way.  That guard belongs to the installer lane.
+
+- December 1's zero rows are an idle day.  The collector ran all 96 slots and parsed nothing, because the only server transcript touched that day, a Socratic.Trade session file, holds 105 usage records that are all dated November 30 and were already ingested.  December 2 resumed with 23,502 rows.
+
+- The Codex OTLP-logs exporter still targets `/api/otlp/v1/logs`.  The Mac's `~/.codex/config.toml` names that endpoint under `[otel.exporter.otlp-http]` with `protocol = "json"`, and the receiver accepts and stores what it sends: `AiRequest` rows with `harness = "codex"` and `sources = "logs"` land daily, 637 on November 29, 1,373 on November 30, 1,382 on December 1, and 568 on December 2.  The quiet stretch was the producer, not the exporter and not the receiver: the Mac had no Codex session file between November 18 and November 26, so there was nothing to send.  The server's Codex seat has no OTLP exporter at all, and its ledger rows come from the server Codex collector's own v2 ingest rather than from OTLP.
+
+- The Claude Code request rows on Usage Monitor are trace-sourced.  `harness = "claude-code"` rows carry `sources = "traces"` on November 25, November 27, November 30, and December 1, because the Mac's Claude Code logs leg goes to Sentry and only traces and metrics reach this app.  The only days in this window with any logs-sourced Claude Code row are November 18 and November 30, and both are `logs+traces`.
+
+| Day | Server `claude-code` transcript rows (`host.name` = `fleet-hetzner-nbg1`) | Collector slots run | `AiRequest` `codex` rows (`sources = "logs"`) |
+| --- | --- | --- | --- |
+| Nov 25 | 203 | 96 | 0 |
+| Nov 26 | 130 | 96 | 1 |
+| Nov 27 | 67 | 96 | 0 |
+| Nov 28 | 13 | 96 | 0 |
+| Nov 29 | 11,165 | 96 | 637 |
+| Nov 30 | 18,276 | 96 | 1,373 |
+| Dec 1 | 0 (idle day) | 96 | 1,382 |
+| Dec 2 (in progress) | 23,502 | 66 | 568 |
+
+The only zero in the server column after the repair is December 1, and the collector ran every slot that day, so it is the seat producing nothing rather than a feed failing.
+
 ### Mac Collectors (15-Minute LaunchAgents Unless Noted)
 
 | Producer | Installed State On 2026-10-29 |
@@ -233,6 +262,8 @@ Fields the schema makes optional, and which producers actually send them.
 17. **Idle platforms read as zero, and only local inspection can tell idle from broken.**  On 2026-10-29 OpenCode, FX and MiniMax-runtime all parsed 0 with advancing watermarks: OpenCode and FX were genuinely idle (newest source writes 2026-10-28 and 2026-09-25), which is healthy, while the Antigravity sink (gap 15) is the same shape and broken.  Producer-staleness rules catch missing rows; they cannot catch a missing source directory.
 18. **Cursor billed usage still has no provisioned key.**  Collector, poller and matrix rows exist, but `CURSOR_ADMIN_API_KEY` is absent and `cursorAdminKeyConfigured=false` (UM-1625), so Cursor contributes hook turns only.  Provisioning the key is an owner step; no code change closes this gap.
 19. **The receiver's own disk is a telemetry dependency.**  The 2026-10-29 restart stalled on a pre-migration backup of a 4.1 GB SQLite database with the volume at 92–93% and Litestream replication hours stale on a storage-cap error.  Collector breadth cannot compensate for receiver headroom; disk and replica health belong on the same watch as producer freshness.
+
+20. A hand-installed host wrapper can break every cron-driven collector at once, and the ledger reads the result as an idle seat.  The four `/usr/local/sbin/um-*-collector.sh` wrappers sit outside `scripts/install-collectors.sh`, so the November 3 collector-runtime move left them pointing at a deleted directory and every 15-minute pass died on `MODULE_NOT_FOUND` for sixteen days while the ledger showed only a growing hole.  A wrapper that resolves its collector directory at run time and fails loudly, or an installer that verifies the wrapper path, is the durable fix.
 
 ## Sentry fanout for per-request telemetry (UM-1637)
 

@@ -32,13 +32,13 @@ import { flushCollectorSentry } from "./lib/collector-sentry-bridge.mjs";
 //   CLAUDE_HOME (default ~/.claude)
 
 import { stat } from "node:fs/promises";
-import { hostname } from "node:os";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import {
   CLAUDE_PRODUCER_ID,
+  claudeTranscriptFileKey,
   filterEventsSince,
   parseClaudeSessionJsonl,
   postUsageBatches,
@@ -54,8 +54,8 @@ import {
   recordCollectorSuccess,
   resolveCollectorArgs,
   resolveCollectorToken,
-  sessionKeyFor,
   walkFiles,
+  warnWhenBotFleetExclusionUnset,
 } from "./lib/claude-run-session-token-collector.mjs";
 
 const DRY = process.argv.includes("--dry-run");
@@ -136,18 +136,45 @@ async function oldestFirst(files) {
   return stamped.sort((a, b) => a.mtimeMs - b.mtimeMs).map((entry) => entry.file);
 }
 
+/**
+ * The extra transcript roots this collector reads, besides its own home.
+ *
+ * The server is the transcript collector for both machines (UM-1689), so it
+ * also reads the copy of the Mac's tree that the server pulls over the tailnet
+ * (`scripts/sync-mac-claude-transcripts.sh`).  The roots are a colon-separated
+ * list of absolute paths; a path that is not there is skipped, so a host that
+ * has not pulled the Mac's tree yet still collects its own.
+ */
+export function claudeExtraProjectRoots(raw = process.env.USAGE_MONITOR_CLAUDE_PROJECT_ROOTS) {
+  if (!raw) return [];
+  return raw
+    .split(":")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => expandHome(entry));
+}
+
 export async function collectClaudeEvents({
   claudeHome = expandHome(process.env.CLAUDE_HOME || join(homedir(), ".claude")),
+  extraProjectRoots = [],
   since,
   scanStatus,
 } = {}) {
   const markIncomplete = () => {
     if (scanStatus) scanStatus.complete = false;
   };
-  const projectsDir = join(claudeHome, "projects");
-  const files = await oldestFirst(
-    await walkFiles(projectsDir, { suffix: ".jsonl", onTraversalError: markIncomplete })
-  );
+  // The server is the transcript collector for BOTH machines (UM-1689), so it
+  // reads its own tree and the copy of the Mac's tree it pulls over the
+  // tailnet.  The roots are read as one set of files, oldest first, so a call
+  // that both copies carry is counted once; and because an event's id names
+  // the call and not the place the transcript sits, the two copies of one call
+  // carry the same id, so the receiver stores one row either way.
+  const projectRoots = [join(claudeHome, "projects"), ...extraProjectRoots];
+  const found = [];
+  for (const root of projectRoots) {
+    found.push(...(await walkFiles(root, { suffix: ".jsonl", onTraversalError: markIncomplete })));
+  }
+  const files = await oldestFirst(found);
   const events = [];
   // One call is counted once per pass even when a forked or resumed session
   // copied it into a second transcript; oldest first keeps the original's id.
@@ -169,13 +196,17 @@ export async function collectClaudeEvents({
       isBotFleetSessionPath(file);
     if (botFleetChild && botFleetChildExclusionEnabled()) continue;
     const parsed = parseClaudeSessionJsonl(text, {
-      sessionKey: sessionKeyFor(claudeHome, file),
+      fileKey: claudeTranscriptFileKey(file),
       seenMessageIds,
       extraMetadata: {
         collector: TRANSCRIPT_COLLECTOR_MARKER,
-        // The machine identity, so the receiver can tell this machine's
-        // transcript rows from another machine's native OTLP rows.
-        "host.name": hostname(),
+        // The host is deliberately NOT stamped here.  The batch's
+        // `producerInstanceId` already records which machine sent the event,
+        // and the receiver ignores that label when it compares a replay with
+        // the row it stored (UM-1469).  A second host label in the metadata
+        // would make the same call, read from this host and from the Mac,
+        // compare as an idempotency CONFLICT instead of a duplicate, because
+        // the two posts would differ only in that label.
         ...(botFleetChild ? BOTFLEET_LAUNCHER_METADATA : {}),
       },
     });
@@ -185,6 +216,7 @@ export async function collectClaudeEvents({
 }
 
 async function main() {
+  warnWhenBotFleetExclusionUnset(process.env, log);
   const passStartedAt = new Date();
   let args;
   try {
@@ -197,12 +229,16 @@ async function main() {
     fail(error instanceof Error ? error.message : String(error));
   }
   const scanStatus = { complete: true };
-  const events = await collectClaudeEvents({ since: args.since, scanStatus });
+  const extraProjectRoots = claudeExtraProjectRoots();
+  const events = await collectClaudeEvents({ extraProjectRoots, since: args.since, scanStatus });
   log(
     `parsed ${events.length} token event(s) since ${args.since.toISOString()}${
       args.resumedFromState ? " (incremental)" : ""
     }`
   );
+  if (extraProjectRoots.length > 0) {
+    log(`extra transcript roots: ${extraProjectRoots.join(", ")}`);
+  }
   if (DEBUG) {
     const models = new Set(events.map((e) => e.producerKeyRef).filter(Boolean));
     log(`models: ${[...models].join(", ") || "(none)"}`);

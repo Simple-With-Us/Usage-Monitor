@@ -24,7 +24,8 @@
 //   USAGE_MONITOR_INGEST_URL  - default https://usage.jays.services/api/ingest/usage
 //   ANTIGRAVITY_PRODUCER_ID   - default "antigravity-cli"; must equal the
 //                                producerId half of the USAGE_INGEST_PRODUCER_TOKENS pair
-//   ANTIGRAVITY_CLI_BIN       - default "agy"
+//   ANTIGRAVITY_CLI_BIN       - default "agy" (the interactive fallback, disabled
+//                                for unattended runs since 2026-11-17)
 //
 // OUTPUT SHAPE — verified against a real authenticated `agy` on 2026-08-12
 // (agy is not installed in CI, so scripts/test-antigravity-collector.mjs
@@ -131,33 +132,26 @@ function runAntigravityCli() {
     const raw = runQuotaCli(usageBin, ["quota", "--json", "--refresh"]);
     return { source: "antigravity-usage", raw };
   } catch (error) {
-    if (error.code !== "ENOENT") {
-      log(
-        `"${usageBin} quota --json" failed (${error.stderr?.toString().trim() || error.message}); falling back to agy /usage`
-      );
-    }
-  }
-
-  try {
-    const raw = runQuotaCli(CLI_BIN, ["-p", "/usage", "--output-format", "json"]);
-    return { source: "agy", raw };
-  } catch (error) {
+    // 2026-11-17: the direct agy fallback was removed, and the repository now
+    // carries the same rule the installed Mac copy has been running since.
+    // `agy` drops into an interactive OAuth flow - opening the default
+    // browser - when two invocations overlap or its saved login is rejected,
+    // and this job runs unattended, so that flow surfaced Safari sign-in
+    // windows with nobody present.  A background tick must fail instead; agy
+    // itself offers no supported non-interactive mode.  Run
+    // `antigravity-usage login` once in a terminal to restore collection after
+    // its login expires.
     if (error.code === "ENOENT") {
-      fail(`Neither antigravity-usage nor "${CLI_BIN}" is installed or on PATH.`, 127);
-    }
-    if (error.code === "ETIMEDOUT") {
       fail(
-        `"${CLI_BIN} -p /usage" did not answer within ${CLI_TIMEOUT_MS / 1000}s. ` +
-          "A healthy call takes about 10s, so this usually means another `agy` " +
-          "invocation was running at the same time and this one fell into the " +
-          "interactive login flow with nowhere to prompt. Re-run it on its own; " +
-          "if it still hangs, run `antigravity-usage quota --json` in a terminal."
+        `"${usageBin}" is not installed or on PATH; install antigravity-usage to restore quota collection.`,
+        127
       );
     }
     fail(
-      `"${CLI_BIN} -p /usage --output-format json" failed: ${
-        error.stderr?.toString().trim() || error.message
-      }`
+      `"${usageBin} quota --json" failed: ${error.stderr?.toString().trim() || error.message}. ` +
+        `The "${CLI_BIN}" fallback is disabled because it can open an interactive sign-in from an ` +
+        "unattended run. " +
+        "Run `antigravity-usage login` in a terminal if its login expired."
     );
   }
 }
@@ -628,8 +622,7 @@ async function main() {
     parsedJson = JSON.parse(raw);
   } catch {
     fail(
-      "Could not parse CLI output as JSON. Prefer `antigravity-usage quota --json`. " +
-        "The agy fallback is `-p \"/usage\" --output-format json` (agy v1.1.8+)."
+      "Could not parse CLI output as JSON. Prefer `antigravity-usage quota --json`."
     );
   }
 

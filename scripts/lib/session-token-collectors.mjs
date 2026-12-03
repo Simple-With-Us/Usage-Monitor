@@ -21,6 +21,7 @@
 
 import { createHash } from "node:crypto";
 import { hostname } from "node:os";
+import { basename } from "node:path";
 import { COLLECTOR_CALL_ID, collectorSentryConfig, enqueueCollectorSentry, drainCollectorSentry } from "./collector-sentry-bridge.mjs";
 
 export const GROK_COST_USD_TICKS = 1e10;
@@ -384,18 +385,105 @@ export function claudeUsageBreakdown(usage) {
 }
 
 /**
+ * The host-independent identity of a Claude Code transcript file: its own name
+ * without the extension.
+ *
+ * Claude files a session as `<session-uuid>.jsonl` and a subagent transcript as
+ * `agent-<uuid>.jsonl`, and that name is the same in every copy of the same
+ * session.  The path relative to a collector's home is not: the same session is
+ * filed under this server's cwd-named folder and under the Mac's
+ * `ssh-<session-uuid>` shadow of the session that ran here, so a path-derived
+ * key gives one call two different event ids and the receiver stores the same
+ * usage twice.
+ *
+ * This is the fallback identity, for a line whose transcript carries no
+ * `sessionId` of its own.
+ */
+export function claudeTranscriptFileKey(file) {
+  const name = basename(file);
+  return name.endsWith(".jsonl") ? name.slice(0, -".jsonl".length) : name;
+}
+
+/**
+ * A discriminator for a transcript file whose name alone does not identify it.
+ *
+ * Claude names a transcript after the session inside it, so the name is
+ * normally unique.  It is not an identity, though: two DIFFERENT transcripts
+ * can carry the same name - a session resumed into a file that kept an old
+ * name, a transcript copied into a flat folder - and a key built from the name
+ * alone collapses them into one, so the second transcript's call is dropped as
+ * a duplicate of the first (UM-1689 review finding).
+ *
+ * The transcript's own first line is the discriminator.  It is the file's first
+ * record, so it is the same bytes in every copy of the file on every host, and
+ * it does not move when the transcript grows: Claude Code appends to the end of
+ * the file, so the first line is written once and stays.
+ */
+function claudeTranscriptFingerprintFromLines(lines) {
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    return createHash("sha256").update(trimmed).digest("hex").slice(0, 16);
+  }
+  return "";
+}
+
+/** The same discriminator, for a caller that holds the transcript's text. */
+export function claudeTranscriptContentFingerprint(text) {
+  return claudeTranscriptFingerprintFromLines(String(text ?? "").split("\n"));
+}
+
+/**
+ * The session a transcript line belongs to, in a form every host agrees on.
+ *
+ * A Claude transcript carries the session's own id on every line, and that id
+ * is the same string in every copy of the session, on this server and on the
+ * Mac.  A subagent's transcript carries its parent session's id, so this key
+ * names the session and not the file; what tells two subagents of one session
+ * apart, and one call from another, is the call's own id (see
+ * `claudeCallExtraId`).
+ */
+export function resolveClaudeSessionKey(fileKey, sessionId, contentFingerprint) {
+  if (sessionId) return sessionId;
+  if (!fileKey) return "claude";
+  // Without a session id of its own, the line is identified by the file it sits
+  // in, and the file's name is not enough: two different transcripts can carry
+  // the same name.  The file's own first line tells them apart, and it is the
+  // same line in every copy of the file, on every host.
+  return contentFingerprint ? `${fileKey}#${contentFingerprint}` : fileKey;
+}
+
+/**
+ * The identity of one API call inside a transcript.
+ *
+ * The call's own `message.id` is the same in every copy of the transcript, on
+ * every host, and it does not move when the message grows new blocks, so it
+ * names the call better than the line number does.  A line with no message id
+ * keeps the line number, which is fixed once the line is written.
+ */
+export function claudeCallExtraId(messageId, lineNo) {
+  return messageId ? `M${messageId}` : `L${lineNo}`;
+}
+
+/**
  * Claude Code writes one assistant line per content block (thinking, text,
  * each tool_use), and every one of those lines repeats the same
  * `message.usage`.  Counting each line counted one API call two to three times
  * (2.18x over 6,523 lines on the server, Oct 29, 2026), so only the FIRST line
  * of each `message.id` is counted.
  *
- * The first line is the one to keep, not the last: its line number is fixed
- * once written, so its eventId (which hashes `L<line>`) is the eventId this
- * collector already sent for it, and a replay over rows the monitor already
- * stored stays byte-identical.  The last line moves as a streaming message
- * gains blocks between passes, which would mint a new eventId.  A line with no
- * `message.id` is counted as before.
+ * An event's id must name the CALL, not the place the transcript happens to
+ * sit, because the same call is read from more than one place: this server
+ * holds a session under its cwd-named folder and the Mac holds a shadow of the
+ * same session under `ssh-<session-uuid>`, and both collectors post it.  A
+ * path-derived id gave the two copies different ids, so the monitor stored the
+ * same usage twice (UM-1689).  The id is therefore built from the transcript's
+ * own ids: the session's `sessionId` and the call's `message.id`, both of which
+ * are the same strings in every copy of the transcript, on any host.
+ *
+ * A line with no `message.id` falls back to the line number, and a transcript
+ * with no `sessionId` falls back to the file's own name, which is the same in
+ * every copy of that file too.
  *
  * `seenMessageIds` may be shared across the files of one collector pass, so a
  * call copied into a forked or resumed session's transcript is counted once;
@@ -407,11 +495,12 @@ export function claudeUsageBreakdown(usage) {
  */
 export function parseClaudeSessionJsonl(
   text,
-  { sessionKey, fallbackOccurredAt, extraMetadata, seenMessageIds = new Set() } = {}
+  { fileKey, fallbackOccurredAt, extraMetadata, seenMessageIds = new Set() } = {}
 ) {
   const fallbackIso = fallbackOccurredAt ?? new Date(0).toISOString();
   const events = [];
   const lines = text.split("\n");
+  const contentFingerprint = claudeTranscriptFingerprintFromLines(lines);
   for (let lineNo = 0; lineNo < lines.length; lineNo += 1) {
     const line = lines[lineNo].trim();
     if (!line.startsWith("{")) continue;
@@ -454,7 +543,13 @@ export function parseClaudeSessionJsonl(
       producerId: CLAUDE_PRODUCER_ID,
       provider: "anthropic",
       service: "claude-code",
-      sessionKey: sessionKey ?? "claude",
+      // The session identity comes from the transcript's own sessionId, not
+      // from the file's path.  The same session is filed under a different
+      // path on every host that can see it, and a path-derived key gives one
+      // call two different event ids, so the receiver stores the same usage
+      // twice.  The sessionId is the same string in every copy of the
+      // transcript.
+      sessionKey: resolveClaudeSessionKey(fileKey, sessionId, contentFingerprint),
       occurredAtIso,
       model,
       ...(messageId ? { collectorCallId: messageId } : {}),
@@ -472,7 +567,7 @@ export function parseClaudeSessionJsonl(
       ...tokenEventsFromBreakdown({
         ...common,
         breakdown: { ...breakdown, input: legacy.input },
-        extraId: `L${lineNo}:${model}`,
+        extraId: claudeCallExtraId(messageId, lineNo),
       })
     );
     if (inputExclusiveDelta > 0) {
@@ -480,7 +575,7 @@ export function parseClaudeSessionJsonl(
         ...tokenEventsFromBreakdown({
           ...common,
           breakdown: { input: inputExclusiveDelta, output: 0, cacheRead: 0, cacheCreation: 0 },
-          extraId: `L${lineNo}:${model}:input-exclusive`,
+          extraId: `${claudeCallExtraId(messageId, lineNo)}:input-exclusive`,
         })
       );
     }

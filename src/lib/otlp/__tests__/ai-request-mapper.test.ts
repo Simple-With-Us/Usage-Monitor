@@ -5,7 +5,13 @@ import {
   normalizeBillingMode,
   projectFromPath,
 } from "../ai-request-mapper";
-import { claudeLogsPayload, codexApiRequestPayload, codexCompletionPayload } from "./ai-request-fixtures";
+import {
+  claudeLogsPayload,
+  codexApiRequestPayload,
+  codexApiRequestSameMillisecondPayload,
+  codexCompletionPayload,
+  codexCompletionSameMillisecondPayload,
+} from "./ai-request-fixtures";
 import { summarizeAiRequests, percentile } from "@/lib/ai-request-performance";
 import type { OtlpExportLogsServiceRequest } from "../types";
 
@@ -180,5 +186,39 @@ describe("ai-request-performance", () => {
       costUsd: 0.03,
       billingModes: { subscription: 3 },
     });
+  });
+});
+
+describe("Codex dedupe keys (UM-1600)", () => {
+  it("gives two different Codex calls reported in the same millisecond different keys", () => {
+    const { requests } = mapOtlpLogsToAiRequests(
+      codexApiRequestSameMillisecondPayload() as OtlpExportLogsServiceRequest
+    );
+    expect(requests).toHaveLength(2);
+    // Same conversation, attempt, duration, model, endpoint and millisecond
+    // timestamp: only the record's own time separates the two calls.
+    expect(requests[0].dedupeKey).not.toBe(requests[1].dedupeKey);
+  });
+
+  it("gives two identical Codex completions reported in the same millisecond different keys", () => {
+    const { requests } = mapOtlpLogsToAiRequests(
+      codexCompletionSameMillisecondPayload() as OtlpExportLogsServiceRequest
+    );
+    expect(requests).toHaveLength(2);
+    expect(requests[0].dedupeKey).not.toBe(requests[1].dedupeKey);
+  });
+
+  it("keeps the same key when the same record is exported again", () => {
+    const payload = codexApiRequestSameMillisecondPayload() as OtlpExportLogsServiceRequest;
+    const first = mapOtlpLogsToAiRequests(payload).requests;
+    const replayed = mapOtlpLogsToAiRequests(payload).requests;
+    expect(replayed.map((r) => r.dedupeKey)).toEqual(first.map((r) => r.dedupeKey));
+  });
+
+  it("keeps the conversation id on a Codex api_request so the completion can find it", () => {
+    const [api] = mapOtlpLogsToAiRequests(codexApiRequestPayload() as OtlpExportLogsServiceRequest).requests;
+    const [completion] = mapOtlpLogsToAiRequests(codexCompletionPayload() as OtlpExportLogsServiceRequest).requests;
+    expect(api.sessionId).toBe("conv-codex-1590");
+    expect(completion.sessionId).toBe(api.sessionId);
   });
 });

@@ -177,7 +177,12 @@ SQLite datasource — match provider names case-insensitively in JS (`.toLowerCa
   attributes are read; prompt and response bodies and `user.email` never are.  Idempotent on
   `dedupeKey` (Claude `request_id`, else `client_request_id`, else a hash of session, prompt,
   sequence and timestamp); Codex's two events are stitched per conversation in
-  `src/lib/ai-requests.ts`.  Every other log record (user_prompt, tool_result, api_error, ...)
+  `src/lib/ai-requests.ts`.  A Codex key carries the OTLP record's own `timeUnixNano` as well,
+  because Codex stamps every event with the same conversation fields and a millisecond
+  `event.timestamp`, so two different calls could otherwise share one key (UM-1600).  The
+  Codex stitch is two-way: the api_request and its `response.completed` travel in separate
+  batches, and whichever lands second joins the first row, so one model call is one
+  `AiRequest` row.  Every other log record (user_prompt, tool_result, api_error, ...)
   stays accept-and-drop; errors/health live in Sentry.  `/api/otlp/v1/traces` upserts
   `claude_code.llm_request` spans into the same row on the same key (adds `ttft_ms`), and no
   longer turns Claude Code tool/hook/llm_request spans into `AgentTurn` rows (only

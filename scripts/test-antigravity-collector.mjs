@@ -12,6 +12,12 @@
 
 import { UsageTelemetryV2BatchSchema } from "@jaywedgeworth22/congress-trading-shared";
 
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
 import {
   assertUniqueSeriesKeys,
   buildEvents,
@@ -391,6 +397,40 @@ check("antigravity-usage events validate against the shared v2 ingest schema", (
 check("parseAntigravityUsageCli ignores agy group envelopes", () => {
   const records = parseAntigravityUsageCli(REAL_ENVELOPE);
   assertEqual(records.length, 0, "agy command.data.groups is not this shape");
+});
+
+check("an unattended run never falls back to the interactive agy binary", () => {
+  // 2026-11-17 (UM-1690): `agy` opens the browser for an interactive OAuth
+  // flow when two invocations overlap or its login is rejected, and this job
+  // runs unattended, so the Mac's installed copy dropped the fallback.  The
+  // repository must carry the same rule, or the next install puts the Safari
+  // sign-in window back.
+  const directory = mkdtempSync(join(tmpdir(), "um-antigravity-no-fallback-"));
+  const marker = join(directory, "agy-was-called");
+  const usageStub = join(directory, "antigravity-usage");
+  const agyStub = join(directory, "agy");
+  try {
+    writeFileSync(usageStub, "#!/bin/sh\necho 'quota failed' >&2\nexit 3\n", { mode: 0o755 });
+    writeFileSync(agyStub, `#!/bin/sh\ntouch "${marker}"\necho '{}'\n`, { mode: 0o755 });
+    const collector = join(dirname(fileURLToPath(import.meta.url)), "antigravity-usage-collector.mjs");
+    const result = spawnSync(process.execPath, [collector], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        ANTIGRAVITY_USAGE_BIN: usageStub,
+        ANTIGRAVITY_CLI_BIN: agyStub,
+        USAGE_INGEST_TOKEN: "test-token",
+      },
+    });
+    assertEqual(existsSync(marker), false, "the agy fallback must not run from an unattended pass");
+    assert(result.status !== 0, "the collector must fail instead of falling back to agy");
+    assert(
+      /fallback is disabled/i.test(result.stderr || ""),
+      "the failure has to say that the interactive fallback is disabled"
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 if (failures.length > 0) {

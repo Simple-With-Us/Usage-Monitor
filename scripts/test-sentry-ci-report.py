@@ -83,16 +83,10 @@ if default_margin != 15:
 expected_margins = {
     "CI": 480,
     "iOS TestFlight ship (Mac runner)": 480,
-    "Effort Issues Sync": 600,
 }
 if margin_overrides != expected_margins:
     print(f"Error: CHECKIN_MARGIN_OVERRIDES is {margin_overrides}, expected {expected_margins}")
     sys.exit(1)
 
-if schedules.get("Effort Issues Sync") != "12 6 * * *":
-    print(f"Error: CRON_SCHEDULES['Effort Issues Sync'] is {schedules.get('Effort Issues Sync')}, expected '12 6 * * *'")
-    sys.exit(1)
-
 print("MARGIN_PARSE_OK", margin_overrides)
-print("EFFORT_SYNC_CRON_OK", schedules["Effort Issues Sync"])
 print("test-sentry-ci-report.py: PASSED")

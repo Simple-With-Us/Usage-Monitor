@@ -25,6 +25,7 @@ import {
   COPILOT_PRODUCER_ID,
   DEEPSEEK_PRODUCER_ID,
   GROK_PRODUCER_ID,
+  claudeTranscriptFileKey,
   filterEventsSince,
   parseAntigravityStatuslineJsonl,
   parseClaudeSessionJsonl,
@@ -45,6 +46,7 @@ import {
   readIfFresh,
   sessionKeyFor,
   walkFiles,
+  warnWhenBotFleetExclusionUnset,
 } from "./lib/run-session-token-collector.mjs";
 import { antigravityGroupDisplayName } from "./lib/quota-event.mjs";
 
@@ -155,7 +157,7 @@ async function collectAllSessionEvents(since) {
     for (const f of claudeFiles) {
       const text = await readIfFresh(f);
       if (!text) continue;
-      results.claude.push(...filterEventsSince(parseClaudeSessionJsonl(text, { sessionKey: sessionKeyFor(claudeHome, f) }), since));
+      results.claude.push(...filterEventsSince(parseClaudeSessionJsonl(text, { fileKey: claudeTranscriptFileKey(f) }), since));
     }
   }
 
@@ -308,6 +310,7 @@ export async function postFleetJobs(jobs, { ingestUrl, dryRun = false, log = () 
 }
 
 async function main() {
+  warnWhenBotFleetExclusionUnset(process.env, log);
   let args;
   try {
     args = parseCollectorArgs(process.argv);

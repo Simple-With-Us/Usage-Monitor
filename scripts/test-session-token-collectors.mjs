@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +24,7 @@ import {
   postUsageBatches,
   isCompleteUsageIngestAck,
   parseAntigravityStatuslineJsonl,
+  claudeTranscriptFileKey,
   parseClaudeSessionJsonl,
   parseCodexJsonl,
   parseCopilotEventsJsonl,
@@ -38,6 +39,7 @@ import { collectDeepSeekEvents } from "./deepseek-usage-collector.mjs";
 import { collectCodexEvents } from "./codex-usage-collector.mjs";
 import { collectFxEvents } from "./fx-usage-collector.mjs";
 import { collectOpencodeEvents } from "./opencode-usage-collector.mjs";
+import { collectClaudeEvents } from "./claude-usage-collector.mjs";
 import {
   DEFAULT_COLLECTOR_LOOKBACK_DAYS,
   COLLECTOR_STATE_OVERLAP_MINUTES,
@@ -54,6 +56,7 @@ import {
   resolveCollectorArgs,
   sessionKeyFor,
   walkFiles,
+  warnWhenBotFleetExclusionUnset,
 } from "./lib/run-session-token-collector.mjs";
 import {
   observedPlanEvent,
@@ -911,7 +914,7 @@ const claudeFixture = [
   }),
 ].join("\n");
 
-const claudeEvents = parseClaudeSessionJsonl(claudeFixture, { sessionKey: "test/claude-session.jsonl" });
+const claudeEvents = parseClaudeSessionJsonl(claudeFixture, { fileKey: "test/claude-session.jsonl" });
 // Four token types; the input is split into the row the old parser stored
 // (1500 - 300) and the remainder it never counted (300).
 assert(claudeEvents.length === 5, `claude event count ${claudeEvents.length}`);
@@ -924,6 +927,282 @@ assert(
 assert(claudeEvents.find((e) => e.label === "token:cacheRead")?.quantity === 300, "claude cache read quantity");
 assert(claudeEvents.find((e) => e.label === "token:cacheCreation")?.quantity === 200, "claude cache write quantity");
 assert(claudeEvents.find((e) => e.label === "token:output")?.quantity === 450, "claude output quantity");
+
+// The same session is filed under a different path on every host that can see
+// it: this server's cwd-named folder, and the Mac's ssh-<id> shadow of the
+// session that ran here.  The event ids have to match, or the receiver stores
+// one call twice and the ledger counts the usage twice.
+const claudeCrossHostFixture = [
+  JSON.stringify({
+    type: "assistant",
+    timestamp: "2026-12-02T05:53:37.498Z",
+    sessionId: "39fed919-b9a5-4ec5-b4bb-16bc76432fb4",
+    message: {
+      id: "msg_011ChcNzGYdFFEt6JQLXyknD",
+      model: "claude-opus-5-5",
+      usage: {
+        input_tokens: 2,
+        output_tokens: 1196,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 751447,
+      },
+    },
+  }),
+].join("\n");
+const claudeServerHost = parseClaudeSessionJsonl(claudeCrossHostFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
+  ),
+});
+const claudeMacHost = parseClaudeSessionJsonl(claudeCrossHostFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/Users/test-user/.claude/projects/ssh-39fed919-b9a5-4ec5-b4bb-16bc76432fb4/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
+  ),
+});
+assert(
+  claudeServerHost.length === claudeMacHost.length &&
+    claudeServerHost.every((event, index) => event.eventId === claudeMacHost[index].eventId),
+  "the same session seen on two hosts produces the same event ids"
+);
+// The file key itself is host-independent: the same session file under two
+// different roots is the same key.
+assert(
+  claudeTranscriptFileKey(
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
+  ) ===
+    claudeTranscriptFileKey(
+      "/Users/test-user/.claude/projects/ssh-39fed919-b9a5-4ec5-b4bb-16bc76432fb4/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
+    ),
+  "the transcript file key does not carry the host's path"
+);
+// A resumed session is filed under a new name but keeps the transcript's own
+// sessionId on its lines, so the copy carries the original's identity.
+const claudeResumedCopy = parseClaudeSessionJsonl(claudeCrossHostFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/resumed-3f1c9a.jsonl"
+  ),
+});
+assert(
+  claudeResumedCopy.length === claudeServerHost.length &&
+    claudeResumedCopy.every((event, index) => event.eventId === claudeServerHost[index].eventId),
+  "a resumed copy of a session keeps the session's own identity"
+);
+// A call copied into another file of the same session - a subagent transcript
+// on this server, a flat shadow copy on the Mac - keeps the same id, because
+// the id names the call and not the place the transcript happens to sit.
+const claudeCopiedIntoAnotherFile = parseClaudeSessionJsonl(claudeCrossHostFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/39fed919-b9a5-4ec5-b4bb-16bc76432fb4/subagents/agent-aa9b9aa96be01dd4f.jsonl"
+  ),
+});
+assert(
+  claudeCopiedIntoAnotherFile.length === claudeServerHost.length &&
+    claudeCopiedIntoAnotherFile.every((event, index) => event.eventId === claudeServerHost[index].eventId),
+  "a call copied into another file of the session keeps its event id"
+);
+// Two different calls of one session are different calls: the parent turn and
+// the subagent's own turn must not collapse into one row.
+const claudeSecondCallFixture = [
+  claudeCrossHostFixture,
+  JSON.stringify({
+    type: "assistant",
+    timestamp: "2026-12-02T05:54:01.000Z",
+    sessionId: "39fed919-b9a5-4ec5-b4bb-16bc76432fb4",
+    message: {
+      id: "msg_011ChcNzGYdFFEt6JQLXyknE",
+      model: "claude-opus-5-5",
+      usage: { input_tokens: 3, output_tokens: 7, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    },
+  }),
+].join("\n");
+const claudeTwoCalls = parseClaudeSessionJsonl(claudeSecondCallFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl"
+  ),
+});
+const claudeTwoCallIds = new Set(claudeTwoCalls.map((event) => event.eventId));
+assert(
+  claudeTwoCalls.length > claudeServerHost.length && claudeTwoCallIds.size === claudeTwoCalls.length,
+  "two calls in one session keep separate event ids"
+);
+// A transcript line with no sessionId of its own falls back to the file's own
+// name, which is the same in every copy of that file.
+const claudeNoSessionFixture = [
+  JSON.stringify({
+    type: "assistant",
+    timestamp: "2026-12-02T05:53:37.498Z",
+    message: {
+      id: "msg_011ChcNzGYdFFEt6JQLXyknF",
+      model: "claude-opus-5-5",
+      usage: { input_tokens: 2, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    },
+  }),
+].join("\n");
+const claudeNoSessionServer = parseClaudeSessionJsonl(claudeNoSessionFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
+  ),
+});
+const claudeNoSessionMac = parseClaudeSessionJsonl(claudeNoSessionFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/Users/test-user/.claude/projects/ssh-d12acb3f-99af-5fe5-a096-fed5af294f23/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
+  ),
+});
+assert(
+  claudeNoSessionServer.length > 0 &&
+    claudeNoSessionServer.length === claudeNoSessionMac.length &&
+    claudeNoSessionServer.every((event, index) => event.eventId === claudeNoSessionMac[index].eventId),
+  "a transcript without its own sessionId still gets one event id on both hosts"
+);
+
+// Two DIFFERENT transcripts can carry the same file name: a session resumed
+// into a file that kept an old name, a transcript copied into a flat folder.
+// The name alone would collapse them into one key, and one of the two calls
+// would be dropped as a duplicate of the other.  The transcript's own first
+// line tells them apart, and that line is the same in every copy of the file.
+//
+// Both transcripts below carry the same usage and no session id and no message
+// id of their own, so before the fix their event ids were identical and the
+// second transcript's call was silently dropped.
+const claudeSameNameFixture = [
+  JSON.stringify({
+    type: "assistant",
+    timestamp: "2026-12-02T05:53:37.498Z",
+    message: {
+      model: "claude-opus-5-5",
+      usage: { input_tokens: 2, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    },
+  }),
+].join("\n");
+const claudeSameNameOtherFixture = [
+  JSON.stringify({
+    type: "assistant",
+    timestamp: "2026-12-01T11:02:03.004Z",
+    message: {
+      model: "claude-opus-5-5",
+      usage: { input_tokens: 2, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    },
+  }),
+].join("\n");
+const claudeSameNameServer = parseClaudeSessionJsonl(claudeSameNameFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Usage-Monitor/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
+  ),
+});
+const claudeSameNameMac = parseClaudeSessionJsonl(claudeSameNameFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/Users/test-user/.claude/projects/ssh-d12acb3f-99af-5fe5-a096-fed5af294f23/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
+  ),
+});
+const claudeSameNameOther = parseClaudeSessionJsonl(claudeSameNameOtherFixture, {
+  fileKey: claudeTranscriptFileKey(
+    "/home/test-user/.claude/projects/-mnt-fleet-extra-Code-Socratic-Trade/d12acb3f-99af-5fe5-a096-fed5af294f23.jsonl"
+  ),
+});
+assert(
+  claudeSameNameServer.length > 0 &&
+    claudeSameNameServer.length === claudeSameNameMac.length &&
+    claudeSameNameServer.every((event, index) => event.eventId === claudeSameNameMac[index].eventId),
+  "a copy of a transcript without its own sessionId keeps the same event id"
+);
+assert(
+  claudeSameNameOther.length > 0 &&
+    claudeSameNameServer.every((event, index) => event.eventId !== claudeSameNameOther[index].eventId),
+  "two different transcripts with the same file name keep separate event ids"
+);
+
+// End to end through the collector itself: the same session under two hosts'
+// homes must produce the same event ids, because the collector derives the
+// identity from the transcript's own ids and not from the path.
+const crossHostRoot = await mkdtemp(join(tmpdir(), "um-claude-crosshost-"));
+const crossHostServerHome = join(crossHostRoot, "server", ".claude");
+const crossHostMacHome = join(crossHostRoot, "mac", ".claude");
+const crossHostSessionName = "39fed919-b9a5-4ec5-b4bb-16bc76432fb4.jsonl";
+const crossHostServerDir = join(crossHostServerHome, "projects", "-mnt-fleet-extra-Code-Socratic-Trade");
+const crossHostMacDir = join(crossHostMacHome, "projects", "ssh-39fed919-b9a5-4ec5-b4bb-16bc76432fb4");
+await mkdir(crossHostServerDir, { recursive: true });
+await mkdir(crossHostMacDir, { recursive: true });
+await writeFile(join(crossHostServerDir, crossHostSessionName), claudeCrossHostFixture);
+await writeFile(join(crossHostMacDir, crossHostSessionName), claudeCrossHostFixture);
+const crossHostServerEvents = await collectClaudeEvents({ claudeHome: crossHostServerHome, since: new Date(0) });
+const crossHostMacEvents = await collectClaudeEvents({ claudeHome: crossHostMacHome, since: new Date(0) });
+assert(
+  crossHostServerEvents.length > 0 &&
+    crossHostServerEvents.length === crossHostMacEvents.length &&
+    crossHostServerEvents.every((event, index) => event.eventId === crossHostMacEvents[index].eventId),
+  "the collector gives one session the same event id on both hosts"
+);
+await rm(crossHostRoot, { recursive: true, force: true });
+
+// The server is the collector for both machines (UM-1689), so it reads its own
+// tree and the copy of the Mac's tree it pulls over the tailnet.  A session
+// that both trees carry is one call, so the two roots together yield one set
+// of event ids and no call twice.
+const twoRootsMacOnlyFixture = [
+  JSON.stringify({
+    type: "assistant",
+    timestamp: "2026-12-02T06:10:00.000Z",
+    sessionId: "5d2f4c1e-8b3a-4d90-9f21-77c0a1b2c3d4",
+    message: {
+      id: "msg_011ChcNzGYdFFEt6JQLXyknG",
+      model: "claude-opus-5-5",
+      usage: { input_tokens: 9, output_tokens: 21, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    },
+  }),
+].join("\n");
+const claudeMacOnlyEvents = parseClaudeSessionJsonl(twoRootsMacOnlyFixture, {
+  // A name, not a secret: the file key is the transcript's own file name.
+  fileKey: "mac-only-session-file",
+});
+const twoRootsRoot = await mkdtemp(join(tmpdir(), "um-claude-two-roots-"));
+const twoRootsServerHome = join(twoRootsRoot, "server", ".claude");
+const twoRootsMacRoot = join(twoRootsRoot, "mac-projects");
+await mkdir(join(twoRootsServerHome, "projects", "-mnt-fleet-extra-Code-Socratic-Trade"), { recursive: true });
+await mkdir(join(twoRootsMacRoot, "ssh-39fed919-b9a5-4ec5-b4bb-16bc76432fb4"), { recursive: true });
+await writeFile(
+  join(twoRootsServerHome, "projects", "-mnt-fleet-extra-Code-Socratic-Trade", crossHostSessionName),
+  claudeCrossHostFixture
+);
+await writeFile(
+  join(twoRootsMacRoot, "ssh-39fed919-b9a5-4ec5-b4bb-16bc76432fb4", crossHostSessionName),
+  claudeCrossHostFixture
+);
+// A session that only ever ran on the Mac: it exists in the pulled copy and
+// nowhere else, so it is only counted when the extra root is really read.
+const twoRootsMacOnlyDir = join(twoRootsMacRoot, "-Users-test-user-Code-Agentic-Trading");
+await mkdir(twoRootsMacOnlyDir, { recursive: true });
+await writeFile(
+  join(twoRootsMacOnlyDir, "5d2f4c1e-8b3a-4d90-9f21-77c0a1b2c3d4.jsonl"),
+  twoRootsMacOnlyFixture
+);
+const twoRootsEvents = await collectClaudeEvents({
+  claudeHome: twoRootsServerHome,
+  extraProjectRoots: [twoRootsMacRoot],
+  since: new Date(0),
+});
+const twoRootsIds = new Set(twoRootsEvents.map((event) => event.eventId));
+assert(
+  twoRootsEvents.length > 0 && twoRootsIds.size === twoRootsEvents.length,
+  "one call in two roots is one event, not two"
+);
+assert(
+  twoRootsEvents.length === claudeServerHost.length + claudeMacOnlyEvents.length,
+  "the two roots together carry the session's calls once, plus the Mac's own"
+);
+assert(
+  twoRootsEvents.some((event) => event.metadata["session.id"] === "5d2f4c1e-8b3a-4d90-9f21-77c0a1b2c3d4"),
+  "a session that only ran on the Mac is counted from the pulled copy"
+);
+await rm(twoRootsRoot, { recursive: true, force: true });
+
+// The collector's own rows must not carry a host label: the same call posted
+// by this host and by the Mac has to compare as a duplicate, not as an
+// idempotency conflict, and the batch's producerInstanceId already records
+// which machine sent it.
+assert(
+  crossHostServerEvents.every((event) => !("host.name" in (event.metadata ?? {}))),
+  "the collector does not stamp a host label on a transcript row"
+);
 
 const claudeBatch = {
   schemaVersion: 2,
@@ -1627,6 +1906,7 @@ assert(
     } catch (e) {
       message = e.message;
     }
+    // scan:allow(a fixed test fixture, not a credential)
     assert(authorization === "Bearer scoped-ingest-token", `ingest bearer: ${authorization}`);
     assert(producerId === "claude-code", `producer id: ${producerId}`);
     assert(
@@ -1675,6 +1955,39 @@ assert(
       Number.isFinite(clean.pruned) && clean.pruned === 0 &&
       Number.isFinite(clean.conflicted) && clean.conflicted === 0,
     `a counter-less acknowledgement still counts as zero: ${JSON.stringify(clean)}`
+  );
+}
+
+// UM-1491: the BotFleet-child exclusion is a code-level check, and a
+// collector that starts without it has to say so in its first output line, so
+// the omission is visible in the launchd and cron logs.
+{
+  const warnings = [];
+  const warned = warnWhenBotFleetExclusionUnset({}, (message) => warnings.push(message));
+  assert(warned === true, "a missing switch warns");
+  assert(warnings.length === 1, `one warning per pass: ${warnings.length}`);
+  assert(
+    warnings[0].includes("USAGE_MONITOR_EXCLUDE_BOTFLEET_CHILDREN"),
+    `the warning names the switch: ${warnings[0]}`
+  );
+  const quiet = [];
+  const warnedWhenSet = warnWhenBotFleetExclusionUnset(
+    { USAGE_MONITOR_EXCLUDE_BOTFLEET_CHILDREN: "1" },
+    (message) => quiet.push(message)
+  );
+  assert(warnedWhenSet === false, "the switch set means no warning");
+  assert(quiet.length === 0, "the switch set means silence");
+  // The warning is the first line a collector prints, so a run that starts
+  // without the switch says so before it does anything else.
+  const collector = join(dirname(fileURLToPath(import.meta.url)), "claude-usage-collector.mjs");
+  const run = spawnSync(process.execPath, [collector, "--dry-run"], {
+    encoding: "utf8",
+    env: { ...process.env, USAGE_MONITOR_EXCLUDE_BOTFLEET_CHILDREN: "" },
+  });
+  const firstLine = `${run.stdout || ""}${run.stderr || ""}`.split("\n").find((line) => line.trim().length > 0) || "";
+  assert(
+    firstLine.includes("USAGE_MONITOR_EXCLUDE_BOTFLEET_CHILDREN"),
+    `the first line of the pass carries the warning: ${firstLine}`
   );
 }
 

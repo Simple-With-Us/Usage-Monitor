@@ -135,7 +135,7 @@ const codexCommon = (timestamp: string, withModel = true) => [
   ...(withModel ? [s("model", "gpt-6.1-sol"), s("slug", "gpt-6.1-sol")] : []),
 ];
 
-function codexPayload(records: Array<{ attributes: Attr[] }>) {
+function codexPayload(records: Array<{ attributes: Attr[]; timeUnixNano?: string }>) {
   return {
     resourceLogs: [
       {
@@ -189,5 +189,50 @@ export function codexCompletionPayload() {
         ...codexCommon("2026-10-17T15:10:06.000Z"),
       ],
     },
+  ]);
+}
+
+/**
+ * Two DIFFERENT Codex calls reported in the same millisecond: same
+ * conversation, same attempt, same headers duration, same model and endpoint,
+ * and the same millisecond `event.timestamp` Codex stamps on every event.
+ * Only the OTLP record's own `timeUnixNano` tells them apart (UM-1600).
+ */
+export function codexApiRequestSameMillisecondPayload() {
+  const attributes = [
+    s("event.name", "codex.api_request"),
+    i("duration_ms", 900),
+    i("http.response.status_code", 200),
+    i("attempt", 1),
+    s("endpoint", "/responses"),
+    ...codexCommon("2026-10-17T15:10:00.900Z"),
+  ];
+  return codexPayload([
+    { attributes, timeUnixNano: "1792249445900000000" },
+    { attributes, timeUnixNano: "1792249445901000000" },
+  ]);
+}
+
+/**
+ * Two DIFFERENT Codex completions reported in the same millisecond with the
+ * same token counts: the token counts and the millisecond timestamp alone
+ * cannot separate them (UM-1600).
+ */
+export function codexCompletionSameMillisecondPayload() {
+  const attributes = [
+    s("event.name", "codex.sse_event"),
+    s("event.kind", "response.completed"),
+    i("input_token_count", 50000),
+    i("output_token_count", 1200),
+    i("cached_token_count", 45000),
+    i("reasoning_token_count", 300),
+    i("tool_token_count", 51200),
+    i("ttft_ms", 1400),
+    s("model_reasoning_effort", "high"),
+    ...codexCommon("2026-10-17T15:10:06.000Z"),
+  ];
+  return codexPayload([
+    { attributes, timeUnixNano: "1792249446000000000" },
+    { attributes, timeUnixNano: "1792249446001000000" },
   ]);
 }
