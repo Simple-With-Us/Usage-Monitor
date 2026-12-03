@@ -8,10 +8,21 @@ const DIRECTORIES = new Set(["lib", "telemetry-hub"]);
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const INSTALL_PACKAGE = '{"name":"usage-monitor-collectors","private":true,"type":"module"}\n';
 
-function selected(name) {
+/**
+ * The managed collector files, and the files the installer copies.
+ *
+ * These two lists have to agree: a file the installer copies but this does not
+ * know is an unrecognized installed path, and the preflight refuses it, so the
+ * install freezes on a file it wrote itself.  The list below and the
+ * installer's include patterns are checked against each other by
+ * check-collector-install.node-test.mjs.
+ */
+export const MANAGED_FILES = ["run-subscription-quota-collector.sh", "antigravity-statusline-telemetry.mjs", "collector-injector.mjs", "sync-mac-claude-transcripts.sh", "prune-collector-sentry-outboxes.mjs"];
+
+export function selected(name) {
   const parts = name.split("/");
   return parts.length === 2 ? DIRECTORIES.has(parts[0]) && parts[1].endsWith(".mjs") : parts.length === 1 && (
-    name.endsWith("-collector.mjs") || ["run-subscription-quota-collector.sh", "antigravity-statusline-telemetry.mjs", "collector-injector.mjs"].includes(name)
+    name.endsWith("-collector.mjs") || MANAGED_FILES.includes(name)
   );
 }
 
@@ -44,11 +55,11 @@ function inspect(path, { text = false, maxBytes = text ? 4096 : MAX_FILE_BYTES, 
   } finally { closeSync(fd); }
 }
 
-function git(source, args) {
+function git(source, args, { maxBuffer = 1024 * 1024 } = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_") && !key.startsWith("LD_") && !key.startsWith("DYLD_")));
   Object.assign(env, { GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" });
   try {
-    return execFileSync("/usr/bin/git", ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", source, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15000, maxBuffer: 1024 * 1024 });
+    return execFileSync("/usr/bin/git", ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", source, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15000, maxBuffer });
   } catch { throw new Error("Cannot verify collector source history"); }
 }
 
@@ -139,18 +150,72 @@ export function checkCollectorInstall(source, destination) {
   if (!stat(scripts)) return { sourceSha: head, zodSpec, installDependencies: custody.installDependencies, checked: 0 };
   directory(destination); directory(scripts);
   let previous;
-  function baseline() {
-    if (previous) return previous;
+  let previousCommit;
+  function baselineCommit() {
+    if (previousCommit) return previousCommit;
     const version = custody.version;
     if (version === null) throw new Error("Installed collector baseline is not verifiable");
     const matches = [...version.matchAll(/^sha=([a-f0-9]{7,40})$/gm)];
     if (matches.length !== 1) throw new Error("Installed collector baseline is not verifiable");
     const commit = git(source, ["rev-parse", "--verify", "--end-of-options", `${matches[0][1]}^{commit}`]).trim();
     if (!/^[a-f0-9]{40}$/.test(commit)) throw new Error("Installed collector baseline is not verifiable");
-    previous = tracked(source, commit);
+    previousCommit = commit;
+    return commit;
+  }
+  function baseline() {
+    if (previous) return previous;
+    previous = tracked(source, baselineCommit());
     return previous;
   }
+  // The installed set is not always one commit's tree: an owner-directed additive patch can
+  // put a known upstream version of a collector file on top of the recorded baseline.  The
+  // property that makes such a set safe is that every installed file is a version upstream
+  // has actually produced, so the acceptable installed states of one path are the tracked
+  // versions of that path in the source HEAD's ancestry.  Bytes matching none of them are an
+  // independent modification, and that is still refused and preserved.
+  //
+  // Every path that needs that history is resolved in ONE Git pass.  A host with many
+  // drifted files would otherwise pay one process per commit per path, and the per-call
+  // timeout would turn a slow walk into the same permanent refusal this check exists to
+  // remove.  The path is passed as a literal pathspec, so a file whose name looks like a
+  // glob matches only itself.
+  //
+  // The pass reads the raw output with -z, which NUL-separates the fields and never
+  // quotes a path, so a path with a special character in it is read as itself rather
+  // than as its quoted form.  --full-history keeps a version that exists only on a
+  // merged side branch, and the buffer is larger than the output can grow: one record
+  // per commit per drifted path, for the commits that touched those paths.
+  const trackedBlobs = new Map();
+  function trackedHistory(names) {
+    const wanted = [...new Set(names)].map((name) => `:(literal)scripts/${name}`);
+    if (!wanted.length) return trackedBlobs;
+    const raw = git(source, ["log", "--raw", "-z", "--no-abbrev", "-m", "--full-history", "--format=%H", head, "--", ...wanted], { maxBuffer: 32 * 1024 * 1024 });
+    const fields = raw.split("\0");
+    for (let index = 0; index < fields.length; index += 1) {
+      const field = fields[index];
+      if (!field.startsWith("\n:")) continue;
+      // An added file reports the old mode as 000000 and a deleted one reports
+      // the new mode and the new blob as zeros, so the old mode is not matched
+      // and a zero blob is skipped: only a blob that exists counts.  The groups
+      // are the new mode, the old blob and the new blob.
+      const match = /^:\d{6} (\d{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([A-Z0-9]+)$/.exec(field.slice(1));
+      if (!match) continue;
+      const blob = match[3];
+      if (/^0+$/.test(blob)) continue;
+      // A rename carries the old path and then the new one.
+      const renamed = /^[RC]/.test(match[4]) && fields[index + 2] !== undefined;
+      const path = fields[index + (renamed ? 2 : 1)];
+      if (typeof path !== "string" || !path) continue;
+      const name = path.replace(/^scripts\//, "");
+      const found = trackedBlobs.get(name) ?? new Set();
+      found.add(`${blob}:${match[1]}`);
+      trackedBlobs.set(name, found);
+    }
+    return trackedBlobs;
+  }
   let checked = 0;
+  const drifted = [];
+  const unknown = [];
   function walk(dir = "") {
     for (const entry of readdirSync(join(scripts, dir), { withFileTypes: true })) {
       const name = dir ? `${dir}/${entry.name}` : entry.name;
@@ -159,15 +224,32 @@ export function checkCollectorInstall(source, destination) {
       }
       if (!entry.isFile() || entry.isSymbolicLink() || !selected(name)) throw new Error(`Preserving unrecognized installed collector path: ${name}`);
       const desired = incoming.get(name);
-      if (!desired && !baseline().has(name)) throw new Error(`Preserving unrecognized installed collector helper: ${name}`);
       const current = inspect(join(scripts, name));
       checked += 1;
       if (desired?.sha256 === current.sha256 && desired.mode === current.mode) continue;
+      // The recorded baseline is only consulted for a file the source does not
+      // already account for, so an install directory with no recorded baseline
+      // is still a fresh target rather than a failure.
       const old = baseline().get(name);
-      if (!old || old.blob !== current.blob || old.mode !== current.mode) throw new Error(`Preserving independently modified installed collector: ${name}`);
+      // A file that is neither in the source nor in the recorded baseline is
+      // unrecognized, unless it is a version upstream produced for that path:
+      // a collector upstream has since retired is still a known file, and the
+      // decision needs the history, so it is settled after the one Git pass.
+      if (!desired && !old) { unknown.push({ name, current }); continue; }
+      if (old && old.blob === current.blob && old.mode === current.mode) continue;
+      drifted.push({ name, current });
     }
   }
   walk();
+  const history = trackedHistory([...unknown, ...drifted].map((entry) => entry.name));
+  for (const { name, current } of unknown) {
+    const found = history.get(name);
+    if (!found?.has(`${current.blob}:${current.mode}`)) throw new Error(`Preserving unrecognized installed collector helper: ${name}`);
+  }
+  for (const { name, current } of drifted) {
+    const found = history.get(name);
+    if (!found?.has(`${current.blob}:${current.mode}`)) throw new Error(`Preserving independently modified installed collector: ${name}`);
+  }
   return { sourceSha: head, zodSpec, installDependencies: custody.installDependencies, checked };
 }
 

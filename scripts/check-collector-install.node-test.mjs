@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, linkSync, lstatSync, mkdtempSync, mkdirSync, openSync, opendirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, linkSync, lstatSync, mkdtempSync, mkdirSync, openSync, opendirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { checkCollectorInstall } from "./check-collector-install.mjs";
+import { checkCollectorInstall, selected, MANAGED_FILES } from "./check-collector-install.mjs";
 
 const scripts = dirname(fileURLToPath(import.meta.url));
 function git(source, args) {
@@ -94,6 +94,50 @@ function installerRefuses({ root, source, destination }, pattern, preflightOutpu
   assert.deepEqual(snapshot(destination), before, "refusal preserves scripts, dependency metadata and receipt state");
 }
 
+test("every file the installer copies is a managed collector file", () => {
+  // The installer's include patterns and the check's managed set are two lists,
+  // and when they drift apart the installer writes a file the next preflight
+  // refuses as an unrecognized installed path, which freezes the install on the
+  // host.  This checks them against each other, over the repository's own
+  // scripts tree.
+  const installer = readFileSync(join(scripts, "install-collectors.sh"), "utf8");
+  const patterns = [...installer.matchAll(/--include='([^']+)'/g)].map((match) => match[1]);
+  assert.ok(patterns.length > 0, "the installer has include patterns");
+  const matches = (pattern, name) => {
+    const body = pattern.replace(/^\//, "");
+    const expression = new RegExp("^" + body.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*") + "$");
+    return expression.test(name);
+  };
+  const copied = [];
+  const walk = (dir, prefix = "") => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const name = `${prefix}${entry.name}`;
+      if (entry.isDirectory()) { walk(join(dir, entry.name), `${name}/`); continue; }
+      if (patterns.some((pattern) => matches(pattern, name))) copied.push(name);
+    }
+  };
+  walk(scripts);
+  assert.ok(copied.length > 0, "the installer copies something");
+  for (const name of copied) {
+    assert.equal(selected(name), true, `${name} is copied by the installer but is not a managed collector file`);
+  }
+  for (const name of copied) {
+    if (name.endsWith("-collector.mjs")) continue;
+    assert.equal(selected(name), true, `${name} must be managed`);
+  }
+  // The other direction matters just as much: a file the check manages but the
+  // installer never copies never reaches the host, so the script that needs it
+  // is simply not there and the job that should run it fails for a reason
+  // nobody wrote down.
+  for (const name of MANAGED_FILES) {
+    assert.equal(
+      patterns.some((pattern) => matches(pattern, name)),
+      true,
+      `${name} is a managed collector file but the installer does not copy it`,
+    );
+  }
+});
+
 test("a pristine prior tracked graph may refresh without mutating during preflight", () => fixture(({ source, destination, update }) => {
   const before = readFileSync(join(destination, "scripts", "grok-usage-collector.mjs"));
   const sha = update();
@@ -146,6 +190,78 @@ test("a previously tracked obsolete collector is identifiable without adopting u
   writeFileSync(join(destination, "VERSION"), `sha=${sha}\n`);
   rmSync(join(source, "scripts", name)); commit();
   assert.equal(checkCollectorInstall(source, destination).checked, 4);
+}));
+
+test("a collector file added after the recorded baseline installs", () => fixture(({ source, destination, commit }) => {
+  const name = "lib/added-later.mjs";
+  writeFileSync(join(source, "scripts", name), "export const addedLater = 1;\n");
+  commit();
+  cpSync(join(source, "scripts", name), join(destination, "scripts", name));
+  writeFileSync(join(source, "scripts", name), "export const addedLater = 2;\n");
+  const sha = commit();
+  // The installed copy holds a tracked version of a path the recorded baseline does not
+  // have at all.  That is an installed state, so the preflight must let the install
+  // through instead of reading it as an independent modification.
+  assert.deepEqual(checkCollectorInstall(source, destination), { sourceSha: sha, zodSpec: "^4.6.6", installDependencies: true, checked: 4 });
+}));
+
+test("a collector file added after the recorded baseline is refused when its bytes are independent", () => fixture(({ source, destination, commit }) => {
+  const name = "lib/added-later.mjs";
+  writeFileSync(join(source, "scripts", name), "export const addedLater = 1;\n");
+  commit();
+  const path = join(destination, "scripts", name);
+  const independent = "export const addedLater = 'edited on the host';\n";
+  writeFileSync(path, independent);
+  writeFileSync(join(source, "scripts", name), "export const addedLater = 2;\n");
+  commit();
+  assert.throws(() => checkCollectorInstall(source, destination), /Preserving independently modified installed collector: lib\/added-later\.mjs/);
+  assert.equal(readFileSync(path, "utf8"), independent);
+}));
+
+test("a collector file added and retired after the recorded baseline stays identifiable", () => fixture(({ source, destination, commit }) => {
+  const name = "lib/added-then-retired.mjs";
+  writeFileSync(join(source, "scripts", name), "export const retired = true;\n");
+  commit();
+  cpSync(join(source, "scripts", name), join(destination, "scripts", name));
+  rmSync(join(source, "scripts", name)); commit();
+  assert.equal(checkCollectorInstall(source, destination).checked, 4);
+}));
+
+test("a collector path with a special character is read as itself", () => fixture(({ source, destination, commit }) => {
+  const name = "lib/\u00fcbersicht.mjs";
+  writeFileSync(join(source, "scripts", name), "export const special = true;\n");
+  commit();
+  cpSync(join(source, "scripts", name), join(destination, "scripts", name));
+  writeFileSync(join(source, "scripts", name), "export const special = 2;\n");
+  commit();
+  // Git quotes a path with a special character in it unless the output is read raw, so the
+  // history has to be read as NUL-separated records or the upstream version is missed and
+  // the file is refused.
+  assert.equal(checkCollectorInstall(source, destination).checked, 4);
+}));
+
+test("a version that exists only on a merged side branch is accepted", () => fixture(({ source, destination }) => {
+  const name = "lib/side-branch.mjs";
+  const git = (...args) => execFileSync("/usr/bin/git", ["-C", source, ...args], { encoding: "utf8" });
+  git("checkout", "-q", "-b", "side");
+  writeFileSync(join(source, "scripts", name), "export const side = 1;\n");
+  git("add", ".");
+  git("commit", "-q", "-m", "side");
+  git("checkout", "-q", "-");
+  git("merge", "-q", "--no-ff", "-m", "merge the side branch", "side");
+  cpSync(join(source, "scripts", name), join(destination, "scripts", name));
+  writeFileSync(join(source, "scripts", name), "export const side = 2;\n");
+  git("add", ".");
+  git("commit", "-q", "-m", "mainline");
+  assert.equal(checkCollectorInstall(source, destination).checked, 4);
+}));
+
+test("a collector file that was never tracked is still refused", () => fixture(({ source, destination }) => {
+  const name = "lib/never-tracked.mjs";
+  const path = join(destination, "scripts", name);
+  writeFileSync(path, "export const neverTracked = true;\n");
+  assert.throws(() => checkCollectorInstall(source, destination), /Preserving unrecognized installed collector helper: lib\/never-tracked\.mjs/);
+  assert.equal(readFileSync(path, "utf8"), "export const neverTracked = true;\n");
 }));
 
 test("an independently modified installed injector is preserved and refused", () => fixture(context => {
@@ -207,6 +323,46 @@ test("a fresh fixture installation copies verified source and records the full p
   assert.match(readFileSync(join(fresh, "VERSION"), "utf8"), new RegExp(`^sha=${sha}\\n`));
   assert.equal(readFileSync(join(fresh, "scripts", "grok-usage-collector.mjs"), "utf8"), "export const original = true;\n");
   assert.equal(existsSync(join(fresh, "scripts", "check-collector-install.node-test.mjs")), false);
+}));
+
+test("a failed dependency install leaves nothing the next preflight would refuse", () => fixture(({ root, source, destination, commit }) => {
+  // A dependency install fails the way a network outage fails it: it has already
+  // written partial output and then exits non-zero.  The partial node_modules and
+  // the partial lock file both read as an existing dependency tree, and the
+  // preflight preserves either one, so leaving them behind turns a transient
+  // failure into a host that can never install again.
+  writeFileSync(join(source, "scripts", "collector-injector.mjs"), "export {};\n");
+  writeFileSync(join(source, "scripts", "lib", "collector-sentry-bridge.mjs"), "export {};\n");
+  writeFileSync(join(source, "scripts", "run-subscription-quota-collector.sh"), "#!/bin/sh\nexit 0\n");
+  commit();
+  const bin = join(root, "fail-bin"); mkdirSync(bin);
+  const npm = join(bin, "npm");
+  writeFileSync(npm, "#!/bin/sh\nmkdir -p node_modules/zod\nprintf '{\"name\":\"zod\"}\\n' > node_modules/zod/package.json\nprintf '{}\\n' > package-lock.json\nexit 1\n");
+  chmodSync(npm, 0o700);
+  const before = snapshot(join(destination, "scripts"));
+  const result = spawnSync("bash", [join(source, "scripts", "install-collectors.sh")], { encoding: "utf8", timeout: 15000, env: { ...process.env, PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, UM_COLLECTORS_HOME: destination } });
+  assert.notEqual(result.status, 0, "a failed dependency install fails the install");
+  assert.equal(existsSync(join(destination, "node_modules")), false, "the partial dependency directory is removed");
+  assert.equal(existsSync(join(destination, "package-lock.json")), false, "the partial lock file is removed");
+  assert.deepEqual(snapshot(join(destination, "scripts")), before, "the scripts tree is untouched by a failed dependency install");
+  // The point of the cleanup: the next preflight must not refuse the retry.
+  assert.doesNotThrow(() => checkCollectorInstall(source, destination), "the next preflight accepts the directory and the install can be retried");
+}));
+
+test("a tree that does not parse never reaches the install directory", () => fixture(({ root, source, commit }) => {
+  writeFileSync(join(source, "scripts", "collector-injector.mjs"), "export {};\n");
+  writeFileSync(join(source, "scripts", "lib", "collector-sentry-bridge.mjs"), "export {};\n");
+  writeFileSync(join(source, "scripts", "run-subscription-quota-collector.sh"), "#!/bin/sh\nexit 0\n");
+  writeFileSync(join(source, "scripts", "grok-usage-collector.mjs"), "export const = ;\n");
+  commit();
+  const fresh = join(root, "broken-installed");
+  mkdirSync(join(fresh, "node_modules", "zod"), { recursive: true });
+  writeFileSync(join(fresh, "node_modules", "zod", "package.json"), '{"name":"zod"}\n');
+  const result = spawnSync("bash", [join(source, "scripts", "install-collectors.sh")], { encoding: "utf8", timeout: 15000, env: { ...process.env, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, UM_COLLECTORS_HOME: fresh } });
+  assert.notEqual(result.status, 0, "a tree that does not parse fails the install");
+  assert.equal(existsSync(join(fresh, "VERSION")), false, "a broken tree is never recorded as installed");
+  assert.equal(existsSync(join(fresh, "scripts")), false, "and it never reaches the install directory at all");
+  assert.deepEqual(readdirSync(fresh).filter((name) => name.startsWith(".VERSION.")), [], "no temporary version file is left behind");
 }));
 
 for (const state of ["unchanged", "fresh"]) for (const kind of ["symlink", "dangling-symlink", "directory", "fifo", "hardlink"]) test(`VERSION ${kind} is refused on the ${state} scripts fast path`, () => fixture(context => {

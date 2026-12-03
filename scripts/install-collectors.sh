@@ -51,7 +51,35 @@ if [[ ! "$SHA" =~ ^[a-f0-9]{40}$ || ! "$ZOD_VERSION" =~ ^[~^]?4\.(0|[1-9][0-9]*)
   echo "refusing to install: invalid collector preflight output" >&2
   exit 2
 fi
+# Syntax-check the SOURCE before anything is written to the install directory.  The
+# preflight has already proved the source matches its tracked commit, so this is the
+# last gate before the copy: a source that does not parse must never reach the
+# install directory, where the LaunchAgents and the cron wrappers would run it.
+for f in "$SRC"/scripts/*-collector.mjs; do
+  node --check "$f"
+done
+node --check "$SRC/scripts/collector-injector.mjs"
+bash -n "$SRC/scripts/run-subscription-quota-collector.sh"
+
 mkdir -p "$DEST/scripts"
+
+# Install the dependency before the copy.  A failed dependency install then leaves
+# the install directory without a scripts tree, which the next preflight reads as a
+# fresh target and retries, rather than leaving a copied tree with no VERSION.
+if [[ "$INSTALL_ZOD" == 1 ]]; then
+  printf '{"name":"usage-monitor-collectors","private":true,"type":"module"}\n' > "$DEST/package.json"
+  # A failed dependency install must leave nothing behind that the next preflight
+  # would refuse.  A partial node_modules and a partial lock file both read as an
+  # existing dependency tree, and the preflight preserves either one, so leaving
+  # them behind turns a transient network failure into a host that can never
+  # install again.
+  if ! (cd "$DEST" && npm install --omit=dev --no-audit --no-fund --silent "zod@${ZOD_VERSION}"); then
+    rm -rf "$DEST/node_modules" "$DEST/package-lock.json" "$DEST/npm-shrinkwrap.json"
+    echo "dependency install failed; the install directory was left clean for a retry" >&2
+    exit 1
+  fi
+fi
+
 # Entry points and shared libs only; no tests, iOS tooling, or deploy scripts.
 rsync -a --delete --delete-excluded \
   --include='/lib/' --include='/lib/*.mjs' \
@@ -61,23 +89,21 @@ rsync -a --delete --delete-excluded \
   --include='/run-subscription-quota-collector.sh' \
   --include='/sync-mac-claude-transcripts.sh' \
   --include='/antigravity-statusline-telemetry.mjs' \
+  --include='/prune-collector-sentry-outboxes.mjs' \
   --exclude='*' \
   "$SRC/scripts/" "$DEST/scripts/"
 
-if [[ "$INSTALL_ZOD" == 1 ]]; then
-  printf '{"name":"usage-monitor-collectors","private":true,"type":"module"}\n' > "$DEST/package.json"
-  (cd "$DEST" && npm install --omit=dev --no-audit --no-fund --silent "zod@${ZOD_VERSION}")
-fi
-
-printf 'sha=%s\ninstalled=%s\nsource=%s\n' "$SHA" "$(date -u +%FT%TZ)" "$SRC" > "$DEST/VERSION"
-
-# Syntax-check entry points, then resolve the common bridge dependency graph.
-for f in "$DEST"/scripts/*-collector.mjs; do
-  node --check "$f"
-done
-node --check "$DEST/scripts/collector-injector.mjs"
+# Resolve the common bridge dependency graph against the installed copy, where the
+# dependency is present.  A tree that does not load is not an installed state, so
+# the version is recorded only after this passes.
 node --input-type=module -e 'await import(process.argv[1]);' "$DEST/scripts/lib/collector-sentry-bridge.mjs"
-bash -n "$DEST/scripts/run-subscription-quota-collector.sh"
+
+# Record the installed version atomically.  An interrupted write that left a partial
+# VERSION would make the baseline unverifiable, and every later install would refuse.
+version_tmp="$(mktemp "$DEST/.VERSION.XXXXXX")"
+printf 'sha=%s\ninstalled=%s\nsource=%s\n' "$SHA" "$(date -u +%FT%TZ)" "$SRC" > "$version_tmp"
+chmod 644 "$version_tmp"
+mv -f "$version_tmp" "$DEST/VERSION"
 echo "installed $SHA -> $DEST"
 
 [[ "$APPLY_PLISTS" == 1 ]] || { echo "LaunchAgents untouched (pass --plists to repoint them)."; exit 0; }

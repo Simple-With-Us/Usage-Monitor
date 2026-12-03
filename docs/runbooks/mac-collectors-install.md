@@ -33,11 +33,15 @@ Before copying, the installer checks that incoming managed scripts and the root
 package manifest match their tracked Git commit.  The manifest must specify an
 explicit stable major-4 npm Zod version or caret/tilde range; that verified value
 is passed to dependency installation.  Existing scripts may be replaced or removed only when they
-already match the incoming version, or their bytes and executable flag match
-the prior `VERSION` commit in the source checkout's verified local history.
-Unknown helpers, changed entries, symlinks, unsupported paths, or unavailable
-baseline history stop the install before copying, dependency installation, or
-receipt changes.  Fresh installations require a verified Git source checkout;
+already match the incoming version, or their bytes and executable flag match a
+version of that same path that the source checkout's verified local history has
+produced.  That set is every tracked version of the path in the source HEAD's
+ancestry, not only the commit the prior `VERSION` names, so a known upstream
+version left in place by an owner-directed additive patch is an installed state
+and the install proceeds; bytes that match no tracked version of the path are an
+independent modification and are preserved.  Unknown helpers, changed entries,
+symlinks, unsupported paths, or unavailable baseline history stop the install
+before copying, dependency installation, or receipt changes.  Fresh installations require a verified Git source checkout;
 `VERSION` records its full checked source SHA.  A failed preflight does not
 authorize deleting files, fabricating a baseline, or copying unreviewed installed
 code into a canonical release.
