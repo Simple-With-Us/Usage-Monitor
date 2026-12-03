@@ -9,6 +9,11 @@
     <string>/opt/homebrew/bin/node</string>
     <string>/ABSOLUTE/PATH/TO/Usage-Monitor/scripts/antigravity-session-collector.mjs</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>ANTIGRAVITY_STATUSLINE_INGEST_TOKEN</key>
+    <string>REPLACE_WITH_SCOPED_STATUSLINE_TOKEN</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>StartInterval</key>
