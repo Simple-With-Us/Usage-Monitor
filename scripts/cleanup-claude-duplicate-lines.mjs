@@ -36,6 +36,14 @@ async function main() {
   }
   operation("create-client");
   const prisma = createPrismaClient();
+  // The cleanup writes to the same database the live application writes to, and
+  // the application's fifteen-minute maintenance cycle holds the write lock for
+  // longer than a busy timeout of a few seconds.  Waiting for the lock is the
+  // right answer: the cleanup is resumable, and every shard it has already
+  // applied has a receipt, so a failure over a lock that lasts a few seconds
+  // throws away an hour of work for no reason.
+  operation("configure-busy-timeout");
+  await prisma.$queryRaw`PRAGMA busy_timeout = 120000`;
   let primaryFailed = false;
   try {
     if (args.includes("--litestream-wal-owner-verified")) { operation("configure-wal"); await prisma.$queryRaw`PRAGMA wal_autocheckpoint = 0`; }
