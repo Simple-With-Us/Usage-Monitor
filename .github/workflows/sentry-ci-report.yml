@@ -117,7 +117,6 @@ on:
       - Auto-update eligible PRs
       - CI
       - CodeQL
-      - Effort Issues Sync
       - iOS App Store GM ship
       - iOS build (Mac runner)
       - iOS TestFlight ship (Mac runner)

@@ -67,6 +67,7 @@ import {
   recordCollectorSuccess,
   resolveCollectorArgs,
   resolveCollectorToken,
+  warnWhenBotFleetExclusionUnset,
 } from "./lib/opencode-run-session-token-collector.mjs";
 
 const DRY = process.argv.includes("--dry-run");
@@ -369,6 +370,7 @@ export function sampleEventPerKind(events) {
 }
 
 async function main() {
+  warnWhenBotFleetExclusionUnset(process.env, log);
   const passStartedAt = new Date();
   let args;
   let dbPaths;
