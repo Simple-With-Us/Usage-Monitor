@@ -201,6 +201,24 @@ try {
   const linkIndexIndex = startupSource.indexOf(
     'node "${REPO_ROOT}/scripts/ensure-subscription-link-unique-index.mjs"'
   );
+  // The WAL guard must be running before ANY startup script opens prod.db
+  // read-write, or that script is the last closer and Litestream writes a
+  // full-database snapshot on its next start.
+  const walGuardIndex = startupSource.indexOf("\nstart_sqlite_wal_guard\n");
+  if (
+    walGuardIndex < 0 ||
+    walGuardIndex >= backupIndex ||
+    walGuardIndex >= linkAuditIndex ||
+    walGuardIndex >= linkIndexIndex ||
+    walGuardIndex >= migrationIndex
+  ) {
+    throw new Error(
+      "startup wrapper must start the SQLite WAL guard before backup, link audit, link index and migrate-safe"
+    );
+  }
+  if (!/--require dd-trace\/init/.test(startupSource) || !/env -u NODE_OPTIONS node "\$\{REPO_ROOT\}\/scripts\/sqlite-wal-guard\.mjs"/.test(startupSource)) {
+    throw new Error("the SQLite WAL guard must run without the dd-trace NODE_OPTIONS preload");
+  }
   if (
     backupIndex < 0 ||
     linkAuditIndex < 0 ||

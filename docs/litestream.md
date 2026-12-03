@@ -275,11 +275,33 @@ inside `shutdown-sync-timeout: 45s` (kept at 45s: the Coolify stop grace is 60s,
 so it must stay under about 55s) and failed.  Request count is unchanged (one
 L0 PUT per txid either way); only upload timing moves.
 
-Separate, and **not** fixed by this key: every Litestream (re)start writes one
-~DB-sized full-snapshot L0 (about 4 GB here) as its first new txid, because the
-WAL continuity check cannot prove the WAL is unchanged across a restart.  Those
-files track deploy/restart count, not the sync interval.  Fewer restarts is the
-only lever.
+Separate, and **not** fixed by this key: restart snapshots.  When the last
+read-write connection to a WAL database closes, SQLite checkpoints it and then
+deletes or resets the `-wal` file.  Litestream keeps the WAL on its own
+shutdown (`PERSIST_WAL`), but the node startup scripts that run between
+Litestream's stop and its next start (pre-migration backup check, billing-link
+audit, unique-index check, `migrate-safe`) do not.  When one of them closes
+last, the next Litestream start finds the WAL shorter than its last LTX
+position or with a new salt, logs `reason="wal truncated by another process"`
+(debug level), and writes a full-database snapshot L0 (about 4 GB here) as its
+first txid on every deploy or restart.  The `-wal` can still be on disk when
+the container boots; the scripts are what reset it.  A plain Litestream
+stop/start with nothing read-write touching the DB in between does not
+snapshot.
+
+`scripts/start-with-litestream.sh` therefore starts
+`scripts/sqlite-wal-guard.mjs` right after the restore step and before any
+script that opens the database: one idle read-only connection, no open
+transaction (so Litestream's checkpoints are unaffected), never closed by the
+guard itself.  A read-only connection cannot checkpoint or delete the WAL, so
+even a clean exit of the guard leaves it intact.  It stays a child of
+Litestream after `exec` and is SIGKILLed with the container, so the startup
+scripts are never the last read-write closer and the next start continues
+incrementally.  If the guard does not become ready the wrapper logs a warning
+and behaves as before.  The first start after this change still snapshots once
+(the previous boot already reset the WAL); the one after it should not.  The R2
+sibling path keeps bash as the wrapper, so the guard also lives until the
+container ends there.
 
 ### Free-tier growth (what to expect)
 

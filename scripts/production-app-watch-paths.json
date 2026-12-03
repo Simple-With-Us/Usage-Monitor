@@ -23,5 +23,6 @@
   "scripts/ensure-subscription-link-unique-index.mjs",
   "scripts/audit-subscription-links.mjs",
   "scripts/replica-status-heartbeat.sh",
-  "scripts/run-app-with-replica-heartbeat.sh"
+  "scripts/run-app-with-replica-heartbeat.sh",
+  "scripts/sqlite-wal-guard.mjs"
 ]
