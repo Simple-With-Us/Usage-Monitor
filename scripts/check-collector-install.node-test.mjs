@@ -314,6 +314,30 @@ test("a fresh fixture installation copies verified source and records the full p
   assert.equal(existsSync(join(fresh, "scripts", "check-collector-install.node-test.mjs")), false);
 }));
 
+test("a failed dependency install leaves nothing the next preflight would refuse", () => fixture(({ root, source, destination, commit }) => {
+  // A dependency install fails the way a network outage fails it: it has already
+  // written partial output and then exits non-zero.  The partial node_modules and
+  // the partial lock file both read as an existing dependency tree, and the
+  // preflight preserves either one, so leaving them behind turns a transient
+  // failure into a host that can never install again.
+  writeFileSync(join(source, "scripts", "collector-injector.mjs"), "export {};\n");
+  writeFileSync(join(source, "scripts", "lib", "collector-sentry-bridge.mjs"), "export {};\n");
+  writeFileSync(join(source, "scripts", "run-subscription-quota-collector.sh"), "#!/bin/sh\nexit 0\n");
+  commit();
+  const bin = join(root, "fail-bin"); mkdirSync(bin);
+  const npm = join(bin, "npm");
+  writeFileSync(npm, "#!/bin/sh\nmkdir -p node_modules/zod\nprintf '{\"name\":\"zod\"}\\n' > node_modules/zod/package.json\nprintf '{}\\n' > package-lock.json\nexit 1\n");
+  chmodSync(npm, 0o700);
+  const before = snapshot(join(destination, "scripts"));
+  const result = spawnSync("bash", [join(source, "scripts", "install-collectors.sh")], { encoding: "utf8", timeout: 15000, env: { ...process.env, PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`, UM_COLLECTORS_HOME: destination } });
+  assert.notEqual(result.status, 0, "a failed dependency install fails the install");
+  assert.equal(existsSync(join(destination, "node_modules")), false, "the partial dependency directory is removed");
+  assert.equal(existsSync(join(destination, "package-lock.json")), false, "the partial lock file is removed");
+  assert.deepEqual(snapshot(join(destination, "scripts")), before, "the scripts tree is untouched by a failed dependency install");
+  // The point of the cleanup: the next preflight must not refuse the retry.
+  assert.doesNotThrow(() => checkCollectorInstall(source, destination), "the next preflight accepts the directory and the install can be retried");
+}));
+
 test("a tree that does not parse never reaches the install directory", () => fixture(({ root, source, commit }) => {
   writeFileSync(join(source, "scripts", "collector-injector.mjs"), "export {};\n");
   writeFileSync(join(source, "scripts", "lib", "collector-sentry-bridge.mjs"), "export {};\n");

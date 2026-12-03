@@ -68,7 +68,16 @@ mkdir -p "$DEST/scripts"
 # fresh target and retries, rather than leaving a copied tree with no VERSION.
 if [[ "$INSTALL_ZOD" == 1 ]]; then
   printf '{"name":"usage-monitor-collectors","private":true,"type":"module"}\n' > "$DEST/package.json"
-  (cd "$DEST" && npm install --omit=dev --no-audit --no-fund --silent "zod@${ZOD_VERSION}")
+  # A failed dependency install must leave nothing behind that the next preflight
+  # would refuse.  A partial node_modules and a partial lock file both read as an
+  # existing dependency tree, and the preflight preserves either one, so leaving
+  # them behind turns a transient network failure into a host that can never
+  # install again.
+  if ! (cd "$DEST" && npm install --omit=dev --no-audit --no-fund --silent "zod@${ZOD_VERSION}"); then
+    rm -rf "$DEST/node_modules" "$DEST/package-lock.json" "$DEST/npm-shrinkwrap.json"
+    echo "dependency install failed; the install directory was left clean for a retry" >&2
+    exit 1
+  fi
 fi
 
 # Entry points and shared libs only; no tests, iOS tooling, or deploy scripts.
