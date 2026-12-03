@@ -556,5 +556,44 @@ await test("an outbox whose checkpoint cannot be found is still skipped", async 
   }
 });
 
+await test("a collector that writes after the prune keeps its outbox from being reclaimed", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    // The window Jet named: the sweep has counted the outbox empty, and a
+    // collector writes into it at that moment.  The reclaim takes the outbox's
+    // write lock, which is the lock the collector's own writes take, so the
+    // collector's row cannot land in a directory that is being removed.
+    const root = writeOutbox(stateRoot, "producer-writing", { daysAgo: 400 });
+    await recordCollectorSentryIdentity(root, { producerId: "claude-code" });
+    writeCheckpoint(checkpointRoot, "claude-code");
+    ageOutbox(root, 30);
+    const writer = new DatabaseSync(join(root, "outbox.sqlite"));
+    let armed = false;
+    const summary = await pruneCollectorSentryOutboxes({
+      stateRoot,
+      checkpointRoot,
+      log: (line) => {
+        if (!armed && line.startsWith("pruned")) {
+          armed = true;
+          writer.exec("BEGIN IMMEDIATE");
+          writer.prepare("INSERT INTO events (id,payload,state,sent_at) VALUES (?,?,?,?)").run(
+            "arriving-row",
+            JSON.stringify({ ts: new Date().toISOString() }),
+            "sent",
+            Date.now(),
+          );
+        }
+      },
+    });
+    assert.equal(summary.reclaimed.length, 0, "an outbox a collector is writing into is not reclaimed");
+    assert.equal(existsSync(root), true, "and its directory is left in place");
+    try { writer.exec("COMMIT"); } catch { /* the directory is gone: the row went with it */ }
+    assert.equal(countEvents(root), 1, "with the row the collector added still in it");
+    writer.close();
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
 console.log(`${passes} passed, ${failures} failed`);
 if (failures) process.exit(1);

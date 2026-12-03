@@ -1,9 +1,10 @@
-# One collector's checkpoint was filed under a name its outbox never learned
+# Two ways the receipt sweep could get it wrong
 
 **Date:** 2026-12-03 **Seat:** ZC **Session:** `sess_6ab61beb-b36e-4e27-b44f-5bf2948f67d3`
 **Files:** `scripts/lib/collector-sentry-bridge.mjs`, `scripts/prune-collector-sentry-outboxes.mjs`,
 `scripts/minimax-runtime-usage-collector.mjs`, `scripts/test-collector-sentry-outboxes.mjs`
 **Rows:** UM-1684 (follow-up)
+**Found by:** Jet (peer review of #2124) and by running the sweep on the host
 
 ## What was wrong
 
@@ -41,3 +42,25 @@ deletion of these receipts, so the match stays exact.
 cover the outbox whose checkpoint is filed under the collector's state key, which is now
 pruned, and the same outbox without the recorded key, which is still skipped and keeps
 its receipts.  The first of the two fails against the code before this change.
+
+## The second way: a collector could write into the outbox as it was removed
+
+Jet raised this on the first review of #2124, and it is right: the sweep counted an
+outbox's receipts, and if the count was zero it removed the directory.  A collector
+writing into that outbox at that moment would lose the row it was writing, because the
+count and the removal were not one step.  The count closes the database handle before the
+removal, and the enqueue path shares no guard with the sweep.
+
+The fix is the lock the collector's own writes already take.  The reclaim opens the
+outbox, takes the write lock, counts under it, and removes the directory while it still
+holds it.  A collector that was already writing either holds the lock itself - so the
+removal waits for it and then sees the row - or waits for the lock, and its write fails
+loudly rather than disappearing into a directory that is being removed.  A collector
+that writes after the removal recreates the directory, which is the directory it wanted.
+
+A regression test reproduces the window Jet named: the sweep has counted the outbox
+empty, and a collector writes into it at that moment.  Without the lock the outbox is
+removed and the row goes with it; with it the outbox is left in place and the sweep
+reports why.
+
+The test file passes 26 assertions.

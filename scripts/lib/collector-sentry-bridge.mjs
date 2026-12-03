@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, chmod, readFile, stat } from "node:fs/promises";
+import { mkdir, chmod, readFile, rm, stat } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -308,6 +308,46 @@ export async function readCollectorSentryProducerFromReceipts(root) {
     return typeof named === "string" && named ? named : null;
   } catch {
     return null;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Remove an outbox that holds no receipts, while holding its write lock.
+ *
+ * The lock is the one the collector's own writes take, so a collector that is
+ * writing at that moment either already holds it - and the removal waits for
+ * it and then sees the row - or waits for it, and its write fails loudly
+ * instead of landing in a directory that is being removed.  Removing the
+ * directory while the lock is held is what closes the window between counting
+ * the receipts and removing them.
+ *
+ * The result says whether the outbox was removed, and how many receipts it
+ * held when the lock was taken.
+ */
+export async function reclaimEmptyCollectorSentryOutbox(root) {
+  const db = await openOutbox(root, { create: false });
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const row = db.prepare("SELECT COUNT(*) AS n FROM events").get();
+    const receipts = typeof row?.n === "number" ? row.n : 0;
+    if (receipts !== 0) {
+      db.exec("ROLLBACK");
+      return { reclaimed: false, receipts };
+    }
+    // The database file is unlinked while the lock is held.  The connection
+    // keeps working on the unlinked file, so the rollback below still ends the
+    // transaction cleanly, and a collector that writes afterwards recreates the
+    // directory rather than writing into a removed one.
+    await rm(root, { recursive: true, force: true });
+    db.exec("ROLLBACK");
+    return { reclaimed: true, receipts: 0 };
+  } catch (error) {
+    if (db.isTransaction) {
+      try { db.exec("ROLLBACK"); } catch { /* the file is gone; the lock is released with the handle */ }
+    }
+    throw error;
   } finally {
     db.close();
   }

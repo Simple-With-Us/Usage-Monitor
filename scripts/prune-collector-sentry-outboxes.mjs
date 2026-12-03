@@ -33,13 +33,14 @@
  *     [--dry-run]
  */
 
-import { readdir, readFile, rm, stat } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 import {
   countCollectorSentryReceipts,
   pruneCollectorSentryReceipts,
+  reclaimEmptyCollectorSentryOutbox,
   readCollectorSentryIdentity,
   readCollectorSentryLastDelivery,
   readCollectorSentryProducerFromReceipts,
@@ -326,7 +327,19 @@ async function reclaimIfIdle(root, name, producerId, fileIdleMs, summary, option
     summary.reclaimed.push({ outbox: name, producerId, idleDays });
     return;
   }
-  await rm(root, { recursive: true, force: true });
+  // The removal happens under the outbox's write lock, which is the lock the
+  // collector's own writes take, so a collector writing at that moment cannot
+  // lose the row it is writing into a directory that is being removed.
+  const result = await reclaimEmptyCollectorSentryOutbox(root);
+  if (!result.reclaimed) {
+    // A receipt arrived between the count above and the lock.  The outbox is
+    // left in place and reported.
+    summary.orphaned.push({ outbox: name, producerId, idleDays, receipts: result.receipts });
+    log(
+      `orphaned ${producerId} outbox ${name}: ${result.receipts} receipt(s) arrived before it could be reclaimed`,
+    );
+    return;
+  }
   summary.reclaimed.push({ outbox: name, producerId, idleDays });
   log(`reclaimed the empty ${producerId} outbox ${name} (idle ${idleDays} day(s))`);
 }
