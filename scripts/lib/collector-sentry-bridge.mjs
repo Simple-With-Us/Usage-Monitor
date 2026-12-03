@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, chmod, readFile, stat } from "node:fs/promises";
+import { mkdir, chmod, readFile, rm, stat } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -120,6 +120,26 @@ async function processBirth(pid) {
   }
 }
 
+/**
+ * Make sure the outbox holds the schema the collectors use.
+ *
+ * The statements need the write lock, and a collector writing at this moment
+ * holds it, so a job that only reads an outbox would fail whenever a
+ * collector happened to be writing.  The schema is therefore read first, and
+ * changed only when it really is missing something.
+ */
+function ensureOutboxSchema(db) {
+  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row) => row.name);
+  if (!tables.includes("events")) {
+    db.exec("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', owner TEXT, pid INTEGER, birth TEXT, sent_at INTEGER)");
+  }
+  const columns = db.prepare("PRAGMA table_info(events)").all().map((column) => column.name);
+  if (!columns.includes("birth")) db.exec("ALTER TABLE events ADD COLUMN birth TEXT");
+  if (!columns.includes("sent_at")) db.exec("ALTER TABLE events ADD COLUMN sent_at INTEGER");
+  if (!columns.includes("retry_batch_size")) db.exec("ALTER TABLE events ADD COLUMN retry_batch_size INTEGER NOT NULL DEFAULT 100");
+  if (!tables.includes("metadata")) db.exec("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+}
+
 async function openOutbox(root, { create = true } = {}) {
   const path = join(root, "outbox.sqlite");
   if (create) await mkdir(root, { recursive: true, mode: 0o700 });
@@ -128,21 +148,17 @@ async function openOutbox(root, { create = true } = {}) {
   try {
     await chmod(path, 0o600);
     db.exec("PRAGMA busy_timeout=1000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
-    db.exec("CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', owner TEXT, pid INTEGER, birth TEXT, sent_at INTEGER)");
-    if (!db.prepare("PRAGMA table_info(events)").all().some((column) => column.name === "birth")) db.exec("ALTER TABLE events ADD COLUMN birth TEXT");
-    if (!db.prepare("PRAGMA table_info(events)").all().some((column) => column.name === "sent_at")) db.exec("ALTER TABLE events ADD COLUMN sent_at INTEGER");
-    if (!db.prepare("PRAGMA table_info(events)").all().some((column) => column.name === "retry_batch_size")) db.exec("ALTER TABLE events ADD COLUMN retry_batch_size INTEGER NOT NULL DEFAULT 100");
-    db.exec("CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    ensureOutboxSchema(db);
   } catch (error) { db.close(); throw error; }
   return db;
 }
 
-export async function flushCollectorSentry({ producerId, producerInstanceId, dryRun, log = console.log }) {
+export async function flushCollectorSentry({ producerId, producerInstanceId, checkpointKey, dryRun, log = console.log }) {
   if (dryRun) return;
   try {
     const config = collectorSentryConfig(process.env, producerId);
     if (!config) return;
-    const root = await enqueueCollectorSentry([], { producerId, producerInstanceId: producerInstanceId || process.env.USAGE_MACHINE_ID?.trim() || hostname() }, config);
+    const root = await enqueueCollectorSentry([], { producerId, producerInstanceId: producerInstanceId || process.env.USAGE_MACHINE_ID?.trim() || hostname(), checkpointKey }, config);
     const result = await drainCollectorSentry(root, config);
     if (result.pending) log("WARNING: collector Sentry delivery pending in durable outbox");
     if (result.quarantined) log(`WARNING: ${result.quarantined} collector Sentry event(s) quarantined in durable outbox`);
@@ -165,14 +181,7 @@ export async function enqueueCollectorSentryTelemetry(events, identity, config) 
 
 async function persistCollectorSentry(events, identity, config) {
   const root = join(config.stateRoot, hash(JSON.stringify([identity.producerId, identity.producerInstanceId || hostname(), config.destination || "sentry", config.endpoint])));
-  const db = await openOutbox(root);
-  try {
-    db.exec("BEGIN IMMEDIATE");
-    const insert = db.prepare("INSERT OR IGNORE INTO events (id, payload) VALUES (?, ?)");
-    for (const event of events) insert.run(event.eventId, JSON.stringify(event));
-    db.exec("COMMIT");
-  } catch (error) { if (db.isTransaction) db.exec("ROLLBACK"); throw error; }
-  finally { db.close(); }
+  await writeCollectorSentryReceipts(root, events);
   // Record which producer this outbox belongs to.  The outbox directory is
   // named by a HASH of the identity, so without this row a maintenance job
   // cannot tell which producer's checkpoint applies to it and has to skip it.
@@ -182,6 +191,80 @@ async function persistCollectorSentry(events, identity, config) {
     await recordCollectorSentryIdentity(root, identity);
   } catch { /* the receipts still deliver without the identity row */ }
   return root;
+}
+
+/**
+ * Write the receipts into the outbox at the path.
+ *
+ * A reclaim removes an empty outbox while holding the lock the collector's
+ * writes take, so a collector that had already opened the outbox is waiting
+ * for that lock when the directory goes.  Two things can then happen, and both
+ * lose the receipt.  The write can fail with an I/O error, because the
+ * write-ahead log it needs went with the directory; or it can succeed, because
+ * a connection that already holds that log open writes into it happily, and
+ * the receipt lands in a file no path points at.
+ *
+ * So the path is checked after the write: the file the path points at has to
+ * be the file the receipt was written into, and the receipt is written again
+ * when it is not.  The write is also retried once, because the outbox is
+ * simply gone and a new one is the answer.
+ */
+export async function writeCollectorSentryReceipts(root, events, { onOpen } = {}) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const db = await openOutbox(root);
+    try {
+      // The file this connection holds, so the path can be compared with it
+      // after the write.
+      const opened = await outboxFileIdentity(root);
+      // The hook lets a test act between the open and the write, which is
+      // where the reclaim removes the outbox from under the collector.
+      if (onOpen) await onOpen(db);
+      db.exec("BEGIN IMMEDIATE");
+      const insert = db.prepare("INSERT OR IGNORE INTO events (id, payload) VALUES (?, ?)");
+      for (const event of events) insert.run(event.eventId, JSON.stringify(event));
+      db.exec("COMMIT");
+      const current = await outboxFileIdentity(root);
+      if (opened && current && opened.dev === current.dev && opened.ino === current.ino) return;
+      lastError = new Error("The collector outbox was reclaimed while the receipt was written");
+    } catch (error) {
+      if (db.isTransaction) {
+        try { db.exec("ROLLBACK"); } catch { /* the file is gone; the lock goes with the handle */ }
+      }
+      if (!isOutboxRemovedError(error)) throw error;
+      lastError = error;
+    } finally {
+      db.close();
+    }
+  }
+  throw lastError ?? new Error("The collector receipt could not be stored");
+}
+
+/**
+ * Which file the outbox path points at, or null when it points at none.
+ *
+ * The device and inode together say whether the path still holds the file
+ * that was written to, which is what a removal under the writer changes.
+ */
+async function outboxFileIdentity(root) {
+  try {
+    const info = await stat(join(root, "outbox.sqlite"));
+    return { dev: info.dev, ino: info.ino };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the error says the outbox's directory went away under the write.
+ *
+ * SQLite reports it as an I/O error, because the write-ahead log it needs was
+ * removed with the directory.  A disk that is genuinely failing reports the
+ * same thing, and that write fails again on the retry and is reported.
+ */
+function isOutboxRemovedError(error) {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return error?.errcode === 1802 || /disk I\/O error|unable to open database file/i.test(message);
 }
 
 /**
@@ -196,10 +279,26 @@ async function persistCollectorSentry(events, identity, config) {
 export async function recordCollectorSentryIdentity(root, identity) {
   const db = await openOutbox(root);
   try {
+    // A pass that sends events does not know the checkpoint key, while the
+    // pass that finds nothing to send does.  The key that was already
+    // recorded is therefore kept when this call does not carry one, so the
+    // event path cannot reset it and leave the outbox unprunable.
+    const recorded = db.prepare("SELECT value FROM metadata WHERE key='identity'").get();
+    let previous = null;
+    if (recorded) {
+      try { previous = JSON.parse(recorded.value); } catch { previous = null; }
+    }
+    const known = typeof previous?.checkpointKey === "string" && previous.checkpointKey ? previous.checkpointKey : null;
     db.prepare("INSERT INTO metadata (key,value) VALUES ('identity',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(
       JSON.stringify({
         producerId: identity.producerId,
         producerInstanceId: identity.producerInstanceId || hostname(),
+        // The collector's checkpoint is named after its STATE KEY, which is not
+        // always the producer id: the minimax collector checkpoints under
+        // "minimax-runtime" while its outbox belongs to "minimax-code".  A
+        // maintenance job needs to know which checkpoint governs this outbox,
+        // and the collector is the only side that knows both.
+        checkpointKey: identity.checkpointKey || known || null,
       }),
     );
   } finally {
@@ -237,6 +336,7 @@ const OutboxIdentity = z
   .object({
     producerId: z.string().min(1),
     producerInstanceId: z.string().min(1).nullish(),
+    checkpointKey: z.string().min(1).nullish(),
   })
   .passthrough();
 
@@ -263,6 +363,7 @@ export async function readCollectorSentryIdentity(root) {
     return {
       producerId: parsed.data.producerId,
       producerInstanceId: parsed.data.producerInstanceId ?? null,
+      checkpointKey: parsed.data.checkpointKey ?? null,
     };
   } catch {
     return null;
@@ -304,6 +405,90 @@ export async function readCollectorSentryProducerFromReceipts(root) {
     db.close();
   }
 }
+
+/**
+ * Remove an outbox that holds no receipts, while holding its write lock.
+ *
+ * The lock is the one the collector's own writes take, so a collector that is
+ * writing at that moment either already holds it - and the removal waits for
+ * it and then sees the row - or waits for it, and its write fails loudly
+ * instead of landing in a directory that is being removed.  Removing the
+ * directory while the lock is held is what closes the window between counting
+ * the receipts and removing them.
+ *
+ * The result says whether the outbox was removed, and how many receipts it
+ * held when the lock was taken.
+ */
+export async function reclaimEmptyCollectorSentryOutbox(root) {
+  const db = await openOutboxForReclaim(root);
+  try {
+    const row = db.prepare("SELECT COUNT(*) AS n FROM events").get();
+    const receipts = typeof row?.n === "number" ? row.n : 0;
+    if (receipts !== 0) {
+      db.exec("ROLLBACK");
+      return { reclaimed: false, receipts };
+    }
+    // The database file is unlinked while the lock is held.  The connection
+    // keeps working on the unlinked file, so the rollback below still ends the
+    // transaction cleanly, and a collector that writes afterwards recreates the
+    // directory rather than writing into a removed one.
+    await rm(root, { recursive: true, force: true });
+    db.exec("ROLLBACK");
+    return { reclaimed: true, receipts: 0 };
+  } catch (error) {
+    if (db.isTransaction) {
+      try { db.exec("ROLLBACK"); } catch { /* the file is gone; the lock is released with the handle */ }
+    }
+    throw error;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Open an outbox and take its write lock, waiting for a collector that holds
+ * it.
+ *
+ * The collector's own write takes this lock, so a busy database is worth
+ * another try: the reclaim is the step that removes an empty outbox, and a
+ * collector that happens to be writing at that moment should not leave the
+ * outbox behind for the next sweep.  The wait covers opening the outbox as
+ * well, because a schema that has to be changed needs the same lock.
+ */
+async function openOutboxForReclaim(root) {
+  for (let attempt = 0; ; attempt += 1) {
+    let db = null;
+    try {
+      db = await openOutbox(root, { create: false });
+      db.exec("BEGIN IMMEDIATE");
+      return db;
+    } catch (error) {
+      if (db) {
+        try { if (db.isTransaction) db.exec("ROLLBACK"); } catch { /* the lock was never taken */ }
+        db.close();
+      }
+      if (!isBusyDatabase(error) || attempt >= LOCK_ATTEMPTS - 1) throw error;
+      await new Promise((resolve) => setTimeout(resolve, LOCK_BACKOFF_MS * (attempt + 1)));
+    }
+  }
+}
+
+/**
+ * Whether an error is SQLite reporting that another process holds the lock.
+ *
+ * The collector and this maintenance job share the outbox, so a busy database
+ * is a normal state rather than a failure, and both sides need to recognise
+ * it the same way.
+ */
+export function isBusyDatabase(error) {
+  const code = error?.code ?? "";
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return code === "SQLITE_BUSY" || /database is locked|database table is locked/i.test(message);
+}
+
+/** How many times a busy lock is waited for, and how long between the tries. */
+const LOCK_ATTEMPTS = 3;
+const LOCK_BACKOFF_MS = 250;
 
 /**
  * How many receipts an outbox still holds, in any state, or null when that

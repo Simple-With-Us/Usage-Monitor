@@ -33,13 +33,16 @@
  *     [--dry-run]
  */
 
-import { readdir, readFile, rm, stat } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 
 import {
   countCollectorSentryReceipts,
+  isBusyDatabase,
   pruneCollectorSentryReceipts,
+  reclaimEmptyCollectorSentryOutbox,
   readCollectorSentryIdentity,
   readCollectorSentryLastDelivery,
   readCollectorSentryProducerFromReceipts,
@@ -59,6 +62,19 @@ const PRUNE_ATTEMPTS = 3;
 const PRUNE_BACKOFF_MS = 250;
 
 /**
+ * The shape of a collector checkpoint file.
+ *
+ * The file is written by the collector and read by this job, so it is untrusted
+ * input, and a watermark authorizes the deletion of receipts: its fields are
+ * read only after the file has been validated against this schema.
+ */
+const CheckpointSchema = z.object({
+  version: z.literal(1),
+  producerId: z.string().min(1),
+  successfulThrough: z.string().min(1),
+});
+
+/**
  * The producer's recorded watermark, or null when there is no usable one.
  *
  * The checkpoint file is named after the collector's STATE KEY, which is not
@@ -72,7 +88,16 @@ const PRUNE_BACKOFF_MS = 250;
  * producer id must match, and a watermark dated in the future is a skewed
  * clock rather than a watermark.
  */
-export async function readCollectorCheckpoint(producerId, checkpointRoot, now = Date.now()) {
+export async function readCollectorCheckpoint(producerId, checkpointRoot, now = Date.now(), checkpointKey = null) {
+  // The collector records the key of the checkpoint that governs its outbox
+  // when the two names differ, and the checkpoint file is the one named after
+  // that key.  The file has to agree with the key it is named after, because a
+  // watermark authorizes the deletion of receipts.
+  if (checkpointKey) {
+    const parsed = await readCheckpointFile(join(checkpointRoot, `${sanitizeCheckpointKey(checkpointKey)}.json`));
+    if (!parsed || parsed.version !== 1 || parsed.producerId !== checkpointKey) return null;
+    return usableWatermark(parsed, now);
+  }
   let names;
   try {
     names = await readdir(checkpointRoot);
@@ -81,20 +106,41 @@ export async function readCollectorCheckpoint(producerId, checkpointRoot, now = 
   }
   for (const name of names) {
     if (!name.endsWith(".json")) continue;
-    let parsed;
-    try {
-      parsed = JSON.parse(await readFile(join(checkpointRoot, name), "utf8"));
-    } catch {
-      continue;
-    }
-    if (parsed?.version !== 1 || parsed?.producerId !== producerId) continue;
-    const successfulThrough = parsed.successfulThrough;
-    if (typeof successfulThrough !== "string" || !successfulThrough) continue;
-    const when = new Date(successfulThrough).getTime();
-    if (!Number.isFinite(when) || when > now) continue;
-    return successfulThrough;
+    const parsed = await readCheckpointFile(join(checkpointRoot, name));
+    if (!parsed || parsed.version !== 1 || parsed.producerId !== producerId) continue;
+    const watermark = usableWatermark(parsed, now);
+    if (watermark) return watermark;
   }
   return null;
+}
+
+/** The checkpoint key as a file name, the way the collector names its state. */
+function sanitizeCheckpointKey(key) {
+  return String(key).replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+/** One checkpoint file, or null when it cannot be read or parsed. */
+async function readCheckpointFile(path) {
+  let raw;
+  try {
+    raw = JSON.parse(await readFile(path, "utf8"));
+  } catch {
+    return null;
+  }
+  // The file is untrusted input, and the watermark it holds decides which
+  // receipts may be removed, so its shape is checked before any field of it is
+  // read.
+  const parsed = CheckpointSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+/** The watermark of a checkpoint, when it is one this job may act on. */
+function usableWatermark(parsed, now) {
+  const successfulThrough = parsed?.successfulThrough;
+  if (typeof successfulThrough !== "string" || !successfulThrough) return null;
+  const when = new Date(successfulThrough).getTime();
+  if (!Number.isFinite(when) || when > now) return null;
+  return successfulThrough;
 }
 
 /**
@@ -221,7 +267,12 @@ async function sweepOutbox(name, summary, options) {
     summary.skipped.push({ outbox: name, reason: "producer-unknown" });
     return;
   }
-  const successfulThrough = await readCollectorCheckpoint(producerId, checkpointRoot, now);
+  const successfulThrough = await readCollectorCheckpoint(
+    producerId,
+    checkpointRoot,
+    now,
+    identity?.checkpointKey ?? null,
+  );
   if (!successfulThrough) {
     // A missing checkpoint means no receipt may be deleted.  It does not mean
     // the outbox can never be reclaimed: an empty outbox whose instance is gone
@@ -297,7 +348,19 @@ async function reclaimIfIdle(root, name, producerId, fileIdleMs, summary, option
     summary.reclaimed.push({ outbox: name, producerId, idleDays });
     return;
   }
-  await rm(root, { recursive: true, force: true });
+  // The removal happens under the outbox's write lock, which is the lock the
+  // collector's own writes take, so a collector writing at that moment cannot
+  // lose the row it is writing into a directory that is being removed.
+  const result = await reclaimEmptyCollectorSentryOutbox(root);
+  if (!result.reclaimed) {
+    // A receipt arrived between the count above and the lock.  The outbox is
+    // left in place and reported.
+    summary.orphaned.push({ outbox: name, producerId, idleDays, receipts: result.receipts });
+    log(
+      `orphaned ${producerId} outbox ${name}: ${result.receipts} receipt(s) arrived before it could be reclaimed`,
+    );
+    return;
+  }
   summary.reclaimed.push({ outbox: name, producerId, idleDays });
   log(`reclaimed the empty ${producerId} outbox ${name} (idle ${idleDays} day(s))`);
 }
@@ -325,12 +388,14 @@ async function pruneWithRetry(root, options) {
   throw lastError;
 }
 
-/** Whether an error is SQLite reporting that another process holds the lock. */
-export function isBusyDatabase(error) {
-  const code = error?.code ?? "";
-  const message = error instanceof Error ? error.message : String(error ?? "");
-  return code === "SQLITE_BUSY" || /database is locked|database table is locked/i.test(message);
-}
+/**
+ * Whether an error is SQLite reporting that another process holds the lock.
+ *
+ * The check lives in the bridge, because the collector and this job share the
+ * outbox and have to recognise a busy database the same way; it is re-exported
+ * here for the callers that have always read it from this script.
+ */
+export { isBusyDatabase };
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const args = process.argv.slice(2);

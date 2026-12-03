@@ -15,6 +15,8 @@ import { DatabaseSync } from "node:sqlite";
 import {
   recordCollectorSentryIdentity,
   readCollectorSentryIdentity,
+  reclaimEmptyCollectorSentryOutbox,
+  writeCollectorSentryReceipts,
 } from "./lib/collector-sentry-bridge.mjs";
 import {
   pruneCollectorSentryOutboxes,
@@ -512,6 +514,179 @@ await test("an orphan threshold that does not make sense stops the sweep", async
       );
     }
     assert.equal(existsSync(root), true, "and no outbox was deleted");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("a checkpoint named by the collector's state key governs its outbox", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    // The minimax collector checkpoints under "minimax-runtime" while its
+    // outbox belongs to the producer "minimax-code", so the outbox records the
+    // key it checkpoints under and the sweep finds the checkpoint by that key.
+    const root = writeOutbox(stateRoot, "producer-state-key", { sent: 6, daysAgo: 400 });
+    await recordCollectorSentryIdentity(root, {
+      producerId: "minimax-code",
+      checkpointKey: "minimax-runtime",
+    });
+    writeCheckpoint(checkpointRoot, "minimax-runtime");
+    const summary = await pruneCollectorSentryOutboxes({ stateRoot, checkpointRoot, log: () => {} });
+    assert.equal(summary.skipped.length, 0, "the outbox is not skipped for want of a checkpoint");
+    assert.equal(summary.outboxes, 1, "it is swept");
+    assert.equal(summary.pruned, 6, "and its receipts are pruned against that checkpoint");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("an outbox whose checkpoint cannot be found is still skipped", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    // Without the recorded key there is no way to tell which checkpoint
+    // governs the outbox, and a watermark from another collector must never
+    // authorize the deletion of these receipts.
+    const root = writeOutbox(stateRoot, "producer-unknown-key", { sent: 6, daysAgo: 400 });
+    await recordCollectorSentryIdentity(root, { producerId: "minimax-code" });
+    writeCheckpoint(checkpointRoot, "minimax-runtime");
+    const summary = await pruneCollectorSentryOutboxes({ stateRoot, checkpointRoot, log: () => {} });
+    assert.equal(summary.skipped.length, 1, "the outbox is skipped");
+    assert.equal(summary.skipped[0].reason, "no-checkpoint");
+    assert.equal(countEvents(root), 6, "and its receipts are left alone");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("a collector that writes after the prune keeps its outbox from being reclaimed", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    // The window Jet named: the sweep has counted the outbox empty, and a
+    // collector writes into it at that moment.  The reclaim takes the outbox's
+    // write lock, which is the lock the collector's own writes take, so the
+    // collector's row cannot land in a directory that is being removed.
+    const root = writeOutbox(stateRoot, "producer-writing", { daysAgo: 400 });
+    await recordCollectorSentryIdentity(root, { producerId: "claude-code" });
+    writeCheckpoint(checkpointRoot, "claude-code");
+    ageOutbox(root, 30);
+    const writer = new DatabaseSync(join(root, "outbox.sqlite"));
+    let armed = false;
+    const summary = await pruneCollectorSentryOutboxes({
+      stateRoot,
+      checkpointRoot,
+      log: (line) => {
+        if (!armed && line.startsWith("pruned")) {
+          armed = true;
+          writer.exec("BEGIN IMMEDIATE");
+          writer.prepare("INSERT INTO events (id,payload,state,sent_at) VALUES (?,?,?,?)").run(
+            "arriving-row",
+            JSON.stringify({ ts: new Date().toISOString() }),
+            "sent",
+            Date.now(),
+          );
+        }
+      },
+    });
+    assert.equal(summary.reclaimed.length, 0, "an outbox a collector is writing into is not reclaimed");
+    assert.equal(existsSync(root), true, "and its directory is left in place");
+    try { writer.exec("COMMIT"); } catch { /* the directory is gone: the row went with it */ }
+    assert.equal(countEvents(root), 1, "with the row the collector added still in it");
+    writer.close();
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("an identity recorded without a checkpoint key keeps the one already recorded", async () => {
+  // The pass that sends events does not know the checkpoint key, while the pass
+  // that finds nothing to send does.  The key that was already recorded is what
+  // tells a maintenance job which checkpoint governs the outbox, so the event
+  // path must not reset it.
+  const { base, stateRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-keyed", { daysAgo: 400 });
+    await recordCollectorSentryIdentity(root, { producerId: "minimax-code", checkpointKey: "minimax-runtime" });
+    await recordCollectorSentryIdentity(root, { producerId: "minimax-code" });
+    const identity = await readCollectorSentryIdentity(root);
+    assert.equal(identity.checkpointKey, "minimax-runtime", "the recorded key survives a pass that does not carry one");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("a checkpoint file is checked against its schema before its fields are read", async () => {
+  // The checkpoint file is untrusted input, and the watermark it holds decides
+  // which receipts may be removed, so a file that is not the shape of a
+  // checkpoint proves nothing.
+  const { base, checkpointRoot } = scratch();
+  try {
+    writeFileSync(
+      join(checkpointRoot, "claude-code.json"),
+      JSON.stringify({ version: 1, producerId: "claude-code", successfulThrough: 1767225600000 }),
+    );
+    assert.equal(await readCollectorCheckpoint("claude-code", checkpointRoot), null, "a watermark that is not a date proves nothing");
+    writeFileSync(
+      join(checkpointRoot, "claude-code.json"),
+      JSON.stringify({ version: 1, producerId: "claude-code", successfulThrough: new Date().toISOString() }),
+    );
+    assert.ok(await readCollectorCheckpoint("claude-code", checkpointRoot), "a checkpoint of the right shape is a watermark");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("the reclaim waits for a collector's write instead of failing", async () => {
+  // The reclaim takes the same write lock the collector's own writes take, so
+  // a collector that is writing at that moment holds the lock for longer than
+  // the reclaim's first attempt waits.  The reclaim waits for it rather than
+  // failing the outbox for a lock that lasts a moment.
+  const { base, stateRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-locked", { daysAgo: 400 });
+    const writer = new DatabaseSync(join(root, "outbox.sqlite"));
+    writer.exec("PRAGMA busy_timeout=1000;");
+    writer.exec("BEGIN IMMEDIATE");
+    writer.prepare("INSERT INTO events (id,payload,state,sent_at) VALUES (?,?,?,?)").run(
+      "held-row",
+      JSON.stringify({ ts: new Date().toISOString() }),
+      "sent",
+      Date.now(),
+    );
+    // The write holds the lock for longer than the reclaim's busy timeout, so
+    // the reclaim has to try again to get it.
+    const release = setTimeout(() => {
+      try { writer.exec("COMMIT"); } catch { /* the reclaim took the lock first */ }
+    }, 1400);
+    const result = await reclaimEmptyCollectorSentryOutbox(root);
+    clearTimeout(release);
+    assert.equal(result.reclaimed, false, "an outbox that holds a receipt is not reclaimed");
+    assert.equal(result.receipts, 1, "and the collector's row is counted once the lock is held");
+    try { writer.exec("ROLLBACK"); } catch { /* the write was committed */ }
+    writer.close();
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("a receipt written into an outbox that was reclaimed is written again", async () => {
+  // The window the review named: a collector has already opened the outbox
+  // when the reclaim removes it, so the collector's write fails, because the
+  // database's write-ahead log went with the directory.  The receipt is
+  // written again into a new outbox, so the collector keeps the receipt it
+  // was told it had stored.
+  const { base, stateRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-reclaimed", { sent: 0 });
+    let reclaimed = null;
+    await writeCollectorSentryReceipts(root, [{ eventId: "held-row" }], {
+      onOpen: async () => {
+        // The reclaim runs between the open and the write, once.
+        if (reclaimed) return;
+        reclaimed = await reclaimEmptyCollectorSentryOutbox(root);
+      },
+    });
+    assert.equal(reclaimed?.reclaimed, true, "the empty outbox was reclaimed under the waiting writer");
+    assert.equal(countEvents(root), 1, "the receipt is in the outbox at the path again");
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
