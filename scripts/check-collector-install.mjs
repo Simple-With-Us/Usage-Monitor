@@ -44,11 +44,11 @@ function inspect(path, { text = false, maxBytes = text ? 4096 : MAX_FILE_BYTES, 
   } finally { closeSync(fd); }
 }
 
-function git(source, args) {
+function git(source, args, { maxBuffer = 1024 * 1024 } = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_") && !key.startsWith("LD_") && !key.startsWith("DYLD_")));
   Object.assign(env, { GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" });
   try {
-    return execFileSync("/usr/bin/git", ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", source, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15000, maxBuffer: 1024 * 1024 });
+    return execFileSync("/usr/bin/git", ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-C", source, ...args], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15000, maxBuffer });
   } catch { throw new Error("Cannot verify collector source history"); }
 }
 
@@ -168,23 +168,34 @@ export function checkCollectorInstall(source, destination) {
   // timeout would turn a slow walk into the same permanent refusal this check exists to
   // remove.  The path is passed as a literal pathspec, so a file whose name looks like a
   // glob matches only itself.
+  //
+  // The pass reads the raw output with -z, which NUL-separates the fields and never
+  // quotes a path, so a path with a special character in it is read as itself rather
+  // than as its quoted form.  --full-history keeps a version that exists only on a
+  // merged side branch, and the buffer is larger than the output can grow: one record
+  // per commit per drifted path, for the commits that touched those paths.
   const trackedBlobs = new Map();
   function trackedHistory(names) {
     const wanted = [...new Set(names)].map((name) => `:(literal)scripts/${name}`);
     if (!wanted.length) return trackedBlobs;
-    const raw = git(source, ["log", "--raw", "--no-abbrev", "-m", "--format=%H", head, "--", ...wanted]);
-    for (const line of raw.split("\n")) {
-      if (!line.startsWith(":")) continue;
-      const [diff, path, renamed] = line.split("\t");
+    const raw = git(source, ["log", "--raw", "-z", "--no-abbrev", "-m", "--full-history", "--format=%H", head, "--", ...wanted], { maxBuffer: 32 * 1024 * 1024 });
+    const fields = raw.split("\0");
+    for (let index = 0; index < fields.length; index += 1) {
+      const field = fields[index];
+      if (!field.startsWith("\n:")) continue;
       // An added file reports the old mode as 000000 and a deleted one reports
       // the new mode and the new blob as zeros, so the old mode is not matched
       // and a zero blob is skipped: only a blob that exists counts.  The groups
       // are the new mode, the old blob and the new blob.
-      const match = /^:\d{6} (\d{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) [A-Z0-9]+$/.exec(diff);
+      const match = /^:\d{6} (\d{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([A-Z0-9]+)$/.exec(field.slice(1));
       if (!match) continue;
       const blob = match[3];
       if (/^0+$/.test(blob)) continue;
-      const name = (renamed ?? path).replace(/^scripts\//, "");
+      // A rename carries the old path and then the new one.
+      const renamed = /^[RC]/.test(match[4]) && fields[index + 2] !== undefined;
+      const path = fields[index + (renamed ? 2 : 1)];
+      if (typeof path !== "string" || !path) continue;
+      const name = path.replace(/^scripts\//, "");
       const found = trackedBlobs.get(name) ?? new Set();
       found.add(`${blob}:${match[1]}`);
       trackedBlobs.set(name, found);

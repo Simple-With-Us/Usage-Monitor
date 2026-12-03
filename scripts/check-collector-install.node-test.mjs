@@ -183,6 +183,35 @@ test("a collector file added and retired after the recorded baseline stays ident
   assert.equal(checkCollectorInstall(source, destination).checked, 4);
 }));
 
+test("a collector path with a special character is read as itself", () => fixture(({ source, destination, commit }) => {
+  const name = "lib/\u00fcbersicht.mjs";
+  writeFileSync(join(source, "scripts", name), "export const special = true;\n");
+  commit();
+  cpSync(join(source, "scripts", name), join(destination, "scripts", name));
+  writeFileSync(join(source, "scripts", name), "export const special = 2;\n");
+  commit();
+  // Git quotes a path with a special character in it unless the output is read raw, so the
+  // history has to be read as NUL-separated records or the upstream version is missed and
+  // the file is refused.
+  assert.equal(checkCollectorInstall(source, destination).checked, 4);
+}));
+
+test("a version that exists only on a merged side branch is accepted", () => fixture(({ source, destination }) => {
+  const name = "lib/side-branch.mjs";
+  const git = (...args) => execFileSync("/usr/bin/git", ["-C", source, ...args], { encoding: "utf8" });
+  git("checkout", "-q", "-b", "side");
+  writeFileSync(join(source, "scripts", name), "export const side = 1;\n");
+  git("add", ".");
+  git("commit", "-q", "-m", "side");
+  git("checkout", "-q", "-");
+  git("merge", "-q", "--no-ff", "-m", "merge the side branch", "side");
+  cpSync(join(source, "scripts", name), join(destination, "scripts", name));
+  writeFileSync(join(source, "scripts", name), "export const side = 2;\n");
+  git("add", ".");
+  git("commit", "-q", "-m", "mainline");
+  assert.equal(checkCollectorInstall(source, destination).checked, 4);
+}));
+
 test("a collector file that was never tracked is still refused", () => fixture(({ source, destination }) => {
   const name = "lib/never-tracked.mjs";
   const path = join(destination, "scripts", name);
