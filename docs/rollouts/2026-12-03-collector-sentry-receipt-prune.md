@@ -56,6 +56,14 @@ operator can see it without the sweep guessing.
 there with a per-file SHA-256 verification of every byte.  The root filesystem's copy is
 gone and the 278 MB of receipts now live on the volume that has the room.
 
+## The host wrapper
+
+`scripts/ops/um-collector-outbox-prune.sh` runs the sweep on the host.  It takes the
+state root and the checkpoint root as arguments and never reads the collector environment
+file, because that file holds credentials the sweep has no use for and must not hold.  It
+refuses to run without the paths it needs, so a misconfigured cron entry fails loudly
+instead of sweeping the wrong tree.
+
 ## Verification
 
 `scripts/test-collector-sentry-outboxes.mjs` passes 13 assertions, covering the
