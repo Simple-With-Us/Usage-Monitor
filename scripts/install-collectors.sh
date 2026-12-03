@@ -115,7 +115,13 @@ for template in "$SRC"/scripts/com.jays.*.plist.example; do
   [[ -f "$plist" ]] || continue
   rendered="$("$SRC/scripts/render-collector-plist.sh" "$template" "$plist" "$DEST")"
   echo "$label: $rendered"
-  if [[ "$rendered" == rendered* ]]; then
+  # Reload when the plist changed — and also when the job is not loaded at
+  # all.  A previous run can have rendered the plist and then had its
+  # bootstrap fail transiently (launchctl exit 75): the plist on disk is
+  # already current, so a retry that reloads only on change would print
+  # "already current", exit 0 and leave the collector unloaded forever
+  # (UM-1691).  A valid but unloaded job still needs its bootstrap.
+  if [[ "$rendered" == rendered* ]] || ! launchctl print "gui/$UID_N/$label" >/dev/null 2>&1; then
     launchctl bootout "gui/$UID_N/$label" 2>/dev/null || true
     launchctl bootstrap "gui/$UID_N" "$plist"
     echo "reloaded $label"

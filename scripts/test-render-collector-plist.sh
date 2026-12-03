@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Offline checks for scripts/render-collector-plist.sh and the render step in
 # scripts/install-collectors.sh (UM-1691).  Builds fixture LaunchAgents in a
-# temp dir: never touches ~/Library/LaunchAgents, launchctl or the network.
+# temp dir: never touches the real ~/Library/LaunchAgents, the network, or
+# the real launchctl/node/rsync (the installer check stubs all three).
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RENDER="$ROOT/scripts/render-collector-plist.sh"
@@ -36,6 +37,14 @@ install_fixture() { # <label> <custody> <mode> <collectors-path>: a hand-edited 
 
 mode_of() { # the injector mode slot: ProgramArguments index 3
   sed -n '/<key>ProgramArguments<\/key>/,/<\/array>/p' "$1" | perl -ne 'if (/<string>([^<]*)<\/string>/) { print "$1\n" if $n == 3; $n++ }'
+}
+
+xml_decode() { # decode the predefined XML entities, as a plist parser does
+  perl -pe 's/&lt;/</g; s/&gt;/>/g; s/&quot;/"/g; s/&apos;/\x27/g; s/&amp;/&/g'
+}
+
+endpoint_of() { # the hub endpoint value as a plist parser returns it
+  sed -n '/<key>COLLECTOR_TELEMETRY_HUB_ENDPOINT<\/key>/{n;s/.*<string>\([^<]*\)<\/string>.*/\1/p;}' "$1" | head -n 1 | xml_decode
 }
 
 render() { # <label>
@@ -85,5 +94,103 @@ grep -q 'refusing to render' <<<"$out" || fail "custody-less refusal is not loud
 # 5. Bad usage is a loud refusal too.
 bash "$RENDER" "$TMP/scripts/com.jays.zcode-usage-collector.plist.example" >/dev/null 2>&1; rc=$?
 [[ $rc -eq 2 ]] || fail "bad usage should exit 2, got $rc"
+
+# 6. An endpoint whose query string needs XML escaping round-trips exactly
+# (UM-1691): the installed plist stores it escaped, the render reads the
+# decoded value and escapes exactly once on output, so a plist parser sees
+# the configured URL and a second render changes nothing.
+install_fixture zcode-usage-collector /Users/x/.secrets/zcode-custody.json service-token "$DEST"
+P="$TMP/agents/com.jays.zcode-usage-collector.plist"
+perl -0pi -e 's{https://hub\.example\.com}{http://127.0.0.1:4318/custom?a=1&amp;b=2}' "$P"
+out="$(render zcode-usage-collector)"; rc=$?
+[[ $rc -eq 0 ]] || fail "endpoint render exit $rc: $out"
+grep -q '&amp;amp;' "$P" && fail "endpoint double-escaped in the rendered plist"
+grep -q '<string>http://127.0.0.1:4318/custom?a=1&amp;b=2</string>' "$P" || fail "endpoint not escaped exactly once in the rendered plist"
+[[ "$(endpoint_of "$P")" == 'http://127.0.0.1:4318/custom?a=1&b=2' ]] || fail "parsed endpoint differs from the configured one: $(endpoint_of "$P")"
+before="$(cksum "$P")"
+out="$(render zcode-usage-collector)"; rc=$?
+[[ $rc -eq 0 && "$out" == 'already current' ]] || fail "endpoint render not idempotent: $out"
+[[ "$(cksum "$P")" == "$before" ]] || fail "second endpoint render changed the plist"
+
+# 7. Installer retry after a transient bootstrap failure (UM-1691): the
+# first --plists run renders the drifted plist, bootout succeeds and the
+# bootstrap exits 75, leaving the job unloaded with a current plist on disk.
+# The retry must not stop at "already current" — it bootstraps the unloaded
+# job — and a third run, current and loaded, leaves launchctl alone.
+# launchctl, node and rsync are stubbed; loaded state lives on disk so the
+# separate installer runs observe it.
+STUBS="$TMP/stubs"
+STATE7="$TMP/launchctl-state"
+mkdir -p "$STUBS" "$STATE7"
+cat > "$STUBS/launchctl" <<'STUB'
+#!/usr/bin/env bash
+state="${LAUNCHCTL_STUB_DIR:?}"
+mkdir -p "$state"
+echo "$*" >> "$state/calls.log"
+case "$1" in
+  bootout) rm -f "$state/loaded-${2##*/}"; exit 0 ;;
+  bootstrap)
+    label="$(basename "$3" .plist)"
+    if [[ -f "$state/fail-once-$label" ]]; then rm -f "$state/fail-once-$label"; exit 75; fi
+    touch "$state/loaded-$label"; exit 0 ;;
+  print) [[ -f "$state/loaded-${2##*/}" ]] && exit 0; exit 113 ;;
+  *) echo "stub launchctl: unexpected args: $*" >&2; exit 2 ;;
+esac
+STUB
+cat > "$STUBS/node" <<'STUB'
+#!/usr/bin/env bash
+for a in "$@"; do
+  case "$a" in
+    *check-collector-install.mjs) echo "0123456789abcdef0123456789abcdef01234567 4.0.0 0"; exit 0 ;;
+  esac
+done
+exit 0
+STUB
+cat > "$STUBS/rsync" <<'STUB'
+#!/usr/bin/env bash
+args=("$@")
+dest="${args[$((${#args[@]}-1))]}"
+src="${args[$((${#args[@]}-2))]}"
+mkdir -p "$dest"
+cp -a "$src"/. "$dest"/
+exit 0
+STUB
+printf '#!/usr/bin/env bash\nexit 0\n' > "$STUBS/plutil"
+chmod +x "$STUBS/launchctl" "$STUBS/node" "$STUBS/rsync" "$STUBS/plutil"
+
+FIXHOME="$TMP/home"
+DEST7="$TMP/dest"
+mkdir -p "$FIXHOME/Library/LaunchAgents"
+sed -e 's#/ABSOLUTE/PATH/TO/node#/opt/homebrew/bin/node#' \
+    -e "s#/ABSOLUTE/PATH/TO/COLLECTORS#$DEST7#" \
+    -e "s#/ABSOLUTE/PATH/TO/CUSTODY.json#$FIXHOME/.secrets/zcode-custody.json#" \
+    -e "s#/ABSOLUTE/PATH/TO/HOME#$FIXHOME#" \
+    -e 's#TELEMETRY-HUB-HOST#hub.example.com#' \
+    -e 's#<string>service-token</string>#<string>machine-identity</string>#' \
+    "$SCRIPTS/com.jays.zcode-usage-collector.plist.example" > "$FIXHOME/Library/LaunchAgents/com.jays.zcode-usage-collector.plist"
+touch "$STATE7/fail-once-com.jays.zcode-usage-collector"
+
+run_installer() {
+  HOME="$FIXHOME" UM_COLLECTORS_HOME="$DEST7" LAUNCHCTL_STUB_DIR="$STATE7" \
+  PATH="$STUBS:$PATH" bash "$INSTALL" --plists 2>&1
+}
+bootstraps() { grep -c '^bootstrap ' "$STATE7/calls.log" 2>/dev/null || true; }
+
+out="$(run_installer)"; rc=$?
+[[ $rc -eq 75 ]] || fail "first installer run should exit 75 on the transient bootstrap failure, got $rc: $out"
+[[ "$(mode_of "$FIXHOME/Library/LaunchAgents/com.jays.zcode-usage-collector.plist")" == 'service-token' ]] || fail "first run did not render the drifted plist"
+[[ ! -f "$STATE7/loaded-com.jays.zcode-usage-collector" ]] || fail "job loaded despite the failed bootstrap"
+[[ "$(bootstraps)" == 1 ]] || fail "expected 1 bootstrap attempt after run 1, got $(bootstraps)"
+
+out="$(run_installer)"; rc=$?
+[[ $rc -eq 0 ]] || fail "installer retry exit $rc: $out"
+grep -q 'com.jays.zcode-usage-collector: already current' <<<"$out" || fail "retry render not 'already current': $out"
+grep -q 'reloaded com.jays.zcode-usage-collector' <<<"$out" || fail "retry did not reload the unloaded job: $out"
+[[ -f "$STATE7/loaded-com.jays.zcode-usage-collector" ]] || fail "job still unloaded after the retry"
+[[ "$(bootstraps)" == 2 ]] || fail "expected 2 bootstrap attempts after the retry, got $(bootstraps)"
+
+out="$(run_installer)"; rc=$?
+[[ $rc -eq 0 ]] || fail "third installer run exit $rc: $out"
+[[ "$(bootstraps)" == 2 ]] || fail "current + loaded job was bootstrapped again"
 
 printf 'ok  collector plist render offline checks\n'

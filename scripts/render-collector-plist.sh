@@ -42,8 +42,19 @@ MODE="$(sed -n 's/.*mode !== "\([^"]*\)".*/\1/p' "$INJECTOR" | head -n 1)"
 # same scripts and paths, and a whole-file match would read the wrong values.
 program_arguments() { sed -n '/<key>ProgramArguments<\/key>/,/<\/array>/p' "$1"; }
 
-arg_at() { # <plist> <index>: the <string> at that index of ProgramArguments
-  program_arguments "$1" | ARG_INDEX="$2" perl -ne 'if (/<string>([^<]*)<\/string>/) { print "$1\n" if $n == $ENV{ARG_INDEX}; $n++ }' | head -n 1
+# Plist <string> values are XML text: the predefined entities stand for the
+# real characters.  Values read out of a plist are decoded here and escaped
+# exactly once when the render writes them back; reading the raw XML text
+# instead escapes the escapes — an endpoint's "&amp;" came back as
+# "&amp;amp;" in the file, so the parsed value kept a literal "&amp;" and
+# every further render compounded it (UM-1691).  "&amp;" decodes last: in
+# "&amp;lt;" the "&lt;" is data, not markup.
+xml_unescape() {
+  perl -pe 's/&lt;/</g; s/&gt;/>/g; s/&quot;/"/g; s/&apos;/\x27/g; s/&amp;/&/g'
+}
+
+arg_at() { # <plist> <index>: the decoded <string> at that index of ProgramArguments
+  program_arguments "$1" | ARG_INDEX="$2" perl -ne 'if (/<string>([^<]*)<\/string>/) { print "$1\n" if $n == $ENV{ARG_INDEX}; $n++ }' | head -n 1 | xml_unescape
 }
 
 # ProgramArguments shape for an injector-driven agent:
@@ -69,7 +80,7 @@ if grep -q 'TELEMETRY-HUB-HOST' "$TEMPLATE"; then
   # Preserve the endpoint verbatim — scheme and path included.  The bridge
   # permits plain HTTP for loopback and Tailscale endpoints, so rebuilding
   # the URL from a bare host would silently break those installs.
-  HUB_URL="$(sed -n '/<key>COLLECTOR_TELEMETRY_HUB_ENDPOINT<\/key>/{n;s/.*<string>\([^<]*\)<\/string>.*/\1/p;}' "$PLIST" | head -n 1)"
+  HUB_URL="$(sed -n '/<key>COLLECTOR_TELEMETRY_HUB_ENDPOINT<\/key>/{n;s/.*<string>\([^<]*\)<\/string>.*/\1/p;}' "$PLIST" | head -n 1 | xml_unescape)"
   if [[ -z "$HUB_URL" ]]; then
     echo "error: $PLIST carries no COLLECTOR_TELEMETRY_HUB_ENDPOINT to preserve; refusing to render" >&2
     exit 2
