@@ -424,6 +424,19 @@ jobs:
         run: npm run test:session-token-collectors
       - name: Test collector telemetry and durable delivery
         run: node --test scripts/collector-sentry-bridge.node-test.mjs scripts/telemetry-hub-auth.node-test.mjs scripts/telemetry-hub-bootstrap.node-test.mjs scripts/telemetry-native-followup.node-test.mjs
+      # The Sentry receipt cache is pruned by a maintenance sweep, and the
+      # sweep's own test was in neither `npm run verify` nor CI, so the rules
+      # that decide which receipts may be deleted were ungated.  It is fully
+      # offline: a temporary SQLite outbox, a temporary checkpoint, and no
+      # network, no Sentry and no collector.
+      - name: Test collector Sentry outbox prune
+        run: npm run test:collector-outbox-prune
+      # The host wrapper that runs the sweep takes the state root and the
+      # checkpoint root as arguments and never reads the collector environment
+      # file, which holds credentials the sweep has no use for.  Its own checks
+      # are offline: a fake node records the arguments.
+      - name: Test collector outbox prune host wrapper
+        run: npm run test:collector-outbox-prune-host
       - name: Test detached collector runtime updates
         run: npm run test:collector-runtime
 
@@ -446,7 +459,7 @@ jobs:
       - name: Test Claude Duplicate Cleanup
         env:
           VITEST: "true"
-        run: node --test scripts/__tests__/claude-duplicate-cleanup.test.mjs scripts/__tests__/claude-duplicate-stored-plan.test.mjs scripts/__tests__/claude-duplicate-sqlite.test.mjs
+        run: node --test scripts/__tests__/claude-duplicate-cleanup.test.mjs scripts/__tests__/claude-duplicate-stored-plan.test.mjs scripts/__tests__/claude-duplicate-sqlite.test.mjs scripts/__tests__/claude-cross-host-duplicate-cleanup.test.mjs
 
       - name: Test CF token map
         run: npm run test:cf-token-map

@@ -83,7 +83,7 @@ Local pre-migration snapshots on `/data` still exist.
 - `litestream.yml` — the replica config: `/data/prod.db`, single S3-type replica
   populated entirely from `LITESTREAM_S3_*` env vars. **Disaster recovery only**
   for this app: `snapshot.interval: 24h`, `snapshot.retention: 72h` (3 days, Jay 2026-10-29),
-  `sync-interval: 1h`, `part-size: 10MB`, `concurrency: 2` (see `litestream.yml`).
+  `sync-interval: 30s`, `part-size: 10MB`, `concurrency: 2` (see `litestream.yml`).
   Product compaction is **L1-only**: a single top-level `levels:` entry
   (`interval: 30s`) so `Config.Levels` `MaxLevel() == 1` and L2/L3 monitors
   never start (same form as Socratic.Trade `litestream.coolify.yml`).  Omitting
@@ -262,10 +262,24 @@ live overlay currently holds them off.
 
 There is also **no compaction-backoff yaml key**.  Removing L2/L3 is the
 backoff: remaining L1 retries every 30s against a small L0 window.  Snapshot
-stays `24h` interval / `72h` retention.  Replica `sync-interval: 1h`, `part-size: 10MB`, and
-`concurrency: 2` are unchanged.  Backup health-check wiring is unchanged
+stays `24h` interval / `72h` retention.  Replica `part-size: 10MB` and
+`concurrency: 2` are unchanged (`sync-interval` is now `30s`, see below).  Backup health-check wiring is unchanged
 (probes still list 0–3 + 9; leftover L2/L3 objects do not mean those
 monitors are running).  Do **not** add `verify-compaction: true`.
+
+### Replica sync interval and restart snapshots
+
+`sync-interval` is `30s` (was `1h`).  With `1h`, local L0 files queued for up to
+an hour, so the SIGTERM flush on a deploy had a backlog it could not upload
+inside `shutdown-sync-timeout: 45s` (kept at 45s: the Coolify stop grace is 60s,
+so it must stay under about 55s) and failed.  Request count is unchanged (one
+L0 PUT per txid either way); only upload timing moves.
+
+Separate, and **not** fixed by this key: every Litestream (re)start writes one
+~DB-sized full-snapshot L0 (about 4 GB here) as its first new txid, because the
+WAL continuity check cannot prove the WAL is unchanged across a restart.  Those
+files track deploy/restart count, not the sync interval.  Fewer restarts is the
+only lever.
 
 ### Free-tier growth (what to expect)
 
