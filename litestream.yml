@@ -95,5 +95,14 @@ dbs:
       part-size: 10MB
       concurrency: 2
       # Disaster recovery only (host/disk death), not continuous PITR.
-      # B2 is Class A cost-tolerant vs R2 free tier; 1h is a good DR cadence.
-      sync-interval: 1h
+      # 30s, not 1h: with 1h every local L0 waited up to an hour for upload, so
+      # a deploy's SIGTERM found a ~1h backlog that cannot upload inside
+      # shutdown-sync-timeout (45s; the Coolify stop grace is 60s) and the
+      # shutdown flush failed (2026-12-03 05:59: replica 59af0 -> 59b5b of
+      # db 59f50 before the cancel).  This does not change how many L0 files
+      # are PUT (one per txid either way), only when.  It does NOT stop the
+      # ~4 GB full-snapshot L0 that each Litestream (re)start writes; that is
+      # per restart, not per sync.  Avoid 1s (Litestream's default): needless
+      # ListObjects/PUT churn against the shared B2 caps; keep it well under
+      # the 5m L0 retention.
+      sync-interval: 30s
