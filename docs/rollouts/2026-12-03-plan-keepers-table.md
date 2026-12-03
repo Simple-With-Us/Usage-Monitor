@@ -15,7 +15,7 @@ every row.  On the production ledger - about 900k eligible rows over 551k group
 plan read 142 GB and never finished.  The same query with the keepers materialized into
 a table with an index on the group read 3.5 GB and finished in minutes.
 
-The plan was correct throughout.  It was the shape of the query that was wrong, and it
+The plan was correct throughout.  It was the shape of the query that was wrong, and it
 was wrong in a way that only shows up at production scale: a ledger of a few thousand rows
 answers the same question in the same time.
 
