@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { planClaudeDuplicateLines, finalizeClaudeDuplicateCandidates } from "../lib/claude-duplicate-cleanup.mjs";
 import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -11,6 +11,26 @@ import { createHash } from "node:crypto";
 const row = (id, output = 20, timestamp = "2026-10-29T12:00:00Z") => ({ timestamp,
   message: { id, model: "claude-test", usage: { input_tokens: 10, output_tokens: output, cache_read_input_tokens: 100 } } });
 const text = (...rows) => rows.map(JSON.stringify).join("\n");
+
+test("the cleanup waits for the application's write lock instead of failing on it", async () => {
+  // The cleanup writes to the same database the live application writes to, and
+  // the application's fifteen-minute maintenance cycle holds the write lock for
+  // longer than a busy timeout of a few seconds.  A cleanup that fails on that
+  // lock throws away an hour of resumable work for no reason, so the wait is
+  // set explicitly, and the transaction that holds it is given longer than the
+  // wait.
+  const cli = await readFile(join(dirname(fileURLToPath(import.meta.url)), "..", "cleanup-claude-duplicate-lines.mjs"), "utf8");
+  assert.match(cli, /PRAGMA busy_timeout = \d+/, "the cleanup sets a busy timeout");
+  const library = await readFile(join(dirname(fileURLToPath(import.meta.url)), "..", "lib", "claude-duplicate-stored-plan.mjs"), "utf8");
+  const timeout = /timeout: (\d+)_000/.exec(library);
+  assert.ok(timeout, "the cleanup transaction has a timeout");
+  const busy = /PRAGMA busy_timeout = (\d+)/.exec(cli);
+  assert.ok(busy, "the cleanup sets a busy timeout");
+  assert.ok(
+    Number(timeout[1]) > Math.floor(Number(busy[1]) / 1000),
+    "the transaction timeout is longer than the lock wait it allows for",
+  );
+});
 
 test("identical message repeated by content block identifies exact old event IDs", () => {
   const result = planClaudeDuplicateLines(text(row("call-a"), row("call-a")), { sessionKey: "projects/test/session.jsonl" });

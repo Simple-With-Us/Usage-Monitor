@@ -218,9 +218,15 @@ export async function applyStoredClaudeDuplicatePlan(client, plan, { reviewedDig
       const result = await tx.externalUsageEvent.deleteMany({ where: { id: { in: batch.map(({ row }) => row.id) } } });
       if (result.count !== batch.length) throw new Error("Exact deletion count mismatch");
       onOperation("commit-shard");
-    }, { timeout: 10_000 });
+    }, { timeout: 300_000 });
     deleted += batch.length;
-    await new Promise((resolve) => setImmediate(resolve));
+    // SQLite has one writer, and the live application is writing too.  The
+    // cleanup takes the write lock a thousand times over, so it pauses between
+    // shards and lets the application have it.  Without the pause the
+    // application's own writes wait behind the cleanup and time out, which
+    // fails the application's scheduler tick - a cleanup that breaks the
+    // service it is cleaning up is not worth the bytes it reclaims.
+    await new Promise((resolve) => setTimeout(resolve, 50));
   }
   return { deleted, tombstonesWritten: deleted, keepersPreserved: plan.approved.length };
 }
