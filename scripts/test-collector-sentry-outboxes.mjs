@@ -423,5 +423,99 @@ await test("a malformed receipt payload does not name the producer", async () =>
   }
 });
 
+await test("a checkpoint is found by the producer it records, not by its file name", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-state-key", { sent: 6, daysAgo: 400 });
+    await recordCollectorSentryIdentity(root, { producerId: "minimax-code" });
+    // The checkpoint file is named after the collector's state key, which is not
+    // the producer id, so a lookup by file name misses it and the outbox is
+    // never pruned.
+    writeFileSync(
+      join(checkpointRoot, "minimax-runtime.json"),
+      JSON.stringify({ version: 1, producerId: "minimax-code", successfulThrough: new Date().toISOString() }),
+    );
+    const summary = await pruneCollectorSentryOutboxes({ stateRoot, checkpointRoot, log: () => {} });
+    assert.equal(summary.outboxes, 1, "the outbox is swept");
+    assert.equal(summary.pruned, 6, "and its receipts are pruned against its own checkpoint");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("a checkpoint for another producer does not authorize a prune", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-foreign", { sent: 8, daysAgo: 400 });
+    await recordCollectorSentryIdentity(root, { producerId: "minimax-code" });
+    // The file is named after the producer, but it records a different one: a
+    // watermark authorizes the deletion of receipts, so it has to belong to the
+    // producer it is used against.
+    writeFileSync(
+      join(checkpointRoot, "minimax-code.json"),
+      JSON.stringify({ version: 1, producerId: "somebody-else", successfulThrough: new Date().toISOString() }),
+    );
+    assert.equal(await readCollectorCheckpoint("minimax-code", checkpointRoot), null);
+    const summary = await pruneCollectorSentryOutboxes({ stateRoot, checkpointRoot, log: () => {} });
+    assert.equal(summary.outboxes, 0, "the outbox is not swept against another producer's watermark");
+    assert.equal(countEvents(root), 8, "and its receipts are left alone");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("a checkpoint dated in the future is not a watermark", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-skewed", { sent: 8, daysAgo: 400 });
+    await recordCollectorSentryIdentity(root, { producerId: "claude-code" });
+    writeFileSync(
+      join(checkpointRoot, "claude-code.json"),
+      JSON.stringify({ version: 1, producerId: "claude-code", successfulThrough: new Date(Date.now() + DAY).toISOString() }),
+    );
+    assert.equal(await readCollectorCheckpoint("claude-code", checkpointRoot), null);
+    const summary = await pruneCollectorSentryOutboxes({ stateRoot, checkpointRoot, log: () => {} });
+    assert.equal(summary.outboxes, 0, "a skewed clock does not authorize a prune");
+    assert.equal(countEvents(root), 8, "and its receipts are left alone");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("an empty outbox of a producer with no checkpoint is still reclaimed", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-no-checkpoint-empty");
+    await recordCollectorSentryIdentity(root, { producerId: "never-ran" });
+    ageOutbox(root, 30);
+    const summary = await pruneCollectorSentryOutboxes({ stateRoot, checkpointRoot, log: () => {} });
+    assert.equal(summary.skipped.length, 1, "no receipt may be pruned without a checkpoint");
+    assert.equal(summary.skipped[0].reason, "no-checkpoint");
+    assert.equal(summary.reclaimed.length, 1, "but an empty outbox of a dead instance is still reclaimed");
+    assert.equal(existsSync(root), false, "and its directory is gone");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("an orphan threshold that does not make sense stops the sweep", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-live", { sent: 2, daysAgo: 400 });
+    await recordCollectorSentryIdentity(root, { producerId: "claude-code" });
+    writeCheckpoint(checkpointRoot, "claude-code");
+    for (const threshold of [Number.NaN, 0, -1, Number.POSITIVE_INFINITY]) {
+      await assert.rejects(
+        () => pruneCollectorSentryOutboxes({ stateRoot, checkpointRoot, orphanAfterDays: threshold, log: () => {} }),
+        /orphan threshold/i,
+        `a threshold of ${threshold} must not disable the deletion gate`,
+      );
+    }
+    assert.equal(existsSync(root), true, "and no outbox was deleted");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
 console.log(`${passes} passed, ${failures} failed`);
 if (failures) process.exit(1);

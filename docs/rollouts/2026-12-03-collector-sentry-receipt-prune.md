@@ -119,3 +119,41 @@ read returned zero, and zero is the sweep's signal that an outbox holds nothing 
 can be reclaimed, so a database that could not be opened was deleted with receipts
 nobody had inspected.  The count is now null when it cannot be read, and the sweep
 reports such an outbox and leaves it alone.
+
+A second round of findings came back on the same review, and they were about the
+sweep's judgement rather than its plumbing.
+
+**A watermark was used without proving whose it was.**  The checkpoint file's own
+version and producer id were ignored, so a checkpoint that belonged to another producer
+could authorize the deletion of receipts the collector might still replay.  The file
+now has to record version 1 and this producer, or it is not a watermark.
+
+**The checkpoint was looked up by the wrong name.**  The checkpoint file is named after
+the collector's STATE KEY, which is not always the producer id: the minimax collector
+writes `minimax-runtime.json` for the producer `minimax-code`, so the lookup missed and
+that outbox was never pruned.  The checkpoint root is scanned now, and the file that
+records the producer is the one that answers.  This also removed the collision between
+two producer ids that sanitize to the same file name.
+
+**A watermark dated in the future was accepted.**  A host with a skewed clock, or one
+whose clock moved backwards, produced a watermark that made the prune throw and took the
+rest of the sweep with it.  A future watermark is not a watermark, and the outbox is
+skipped instead.
+
+**A threshold that did not make sense disabled the deletion gate.**  `--orphan-after-days`
+was parsed and never checked, and a non-numeric or non-positive value compares false, so
+every empty outbox would have been deleted however recently it was written.  The
+threshold is now checked before the sweep runs, because it decides whether a directory
+is deleted, and `--retention-days` is checked at the command line, because it only decides
+how much history is kept.
+
+**An outbox with no checkpoint could never be reclaimed.**  The skip for a missing
+checkpoint came before the reclaim decision, so an empty outbox whose instance was gone
+stayed forever.  A missing checkpoint means no receipt may be deleted, and the reclaim of
+an empty, long-idle outbox needs no watermark, so that decision is made either way.
+
+**The prune could block the collector's own write.**  The sweep and the collector share
+the outbox, and the collector's lock timeout is short, so a prune that overlapped a
+collector pass could make the collector's write fail.  The batch is smaller now, so each
+transaction holds the lock for less time, and a busy database is retried instead of
+failing the collector's pass.
