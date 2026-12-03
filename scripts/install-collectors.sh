@@ -120,8 +120,26 @@ for template in "$SRC"/scripts/com.jays.*.plist.example; do
   # bootstrap fail transiently (launchctl exit 75): the plist on disk is
   # already current, so a retry that reloads only on change would print
   # "already current", exit 0 and leave the collector unloaded forever
-  # (UM-1691).  A valid but unloaded job still needs its bootstrap.
-  if [[ "$rendered" == rendered* ]] || ! launchctl print "gui/$UID_N/$label" >/dev/null 2>&1; then
+  # (UM-1691).  A valid but unloaded job still needs its bootstrap.  The
+  # probe only proves "not loaded" when launchd says the service is not
+  # found (exit 113); any other probe failure — no GUI domain in an
+  # SSH-only session, a transient launchd error — proves nothing, so warn
+  # and skip instead of unloading a healthy collector on a guess.
+  needs_reload=0
+  if [[ "$rendered" == rendered* ]]; then
+    needs_reload=1
+  else
+    probe_rc=0
+    probe_out="$(launchctl print "gui/$UID_N/$label" 2>&1)" || probe_rc=$?
+    if [[ $probe_rc -ne 0 ]]; then
+      if [[ $probe_rc -eq 113 ]] || grep -qi 'could not find service' <<<"$probe_out"; then
+        needs_reload=1
+      else
+        echo "warning: could not probe $label with launchctl print (exit $probe_rc); leaving it as-is" >&2
+      fi
+    fi
+  fi
+  if [[ "$needs_reload" == 1 ]]; then
     launchctl bootout "gui/$UID_N/$label" 2>/dev/null || true
     launchctl bootstrap "gui/$UID_N" "$plist"
     echo "reloaded $label"

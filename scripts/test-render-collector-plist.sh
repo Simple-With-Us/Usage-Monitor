@@ -133,7 +133,10 @@ case "$1" in
     label="$(basename "$3" .plist)"
     if [[ -f "$state/fail-once-$label" ]]; then rm -f "$state/fail-once-$label"; exit 75; fi
     touch "$state/loaded-$label"; exit 0 ;;
-  print) [[ -f "$state/loaded-${2##*/}" ]] && exit 0; exit 113 ;;
+  print)
+    label="${2##*/}"
+    if [[ -f "$state/probe-error-$label" ]]; then echo "stub launchctl: domain unavailable" >&2; exit 37; fi
+    [[ -f "$state/loaded-$label" ]] && exit 0; exit 113 ;;
   *) echo "stub launchctl: unexpected args: $*" >&2; exit 2 ;;
 esac
 STUB
@@ -163,7 +166,7 @@ DEST7="$TMP/dest"
 mkdir -p "$FIXHOME/Library/LaunchAgents"
 sed -e 's#/ABSOLUTE/PATH/TO/node#/opt/homebrew/bin/node#' \
     -e "s#/ABSOLUTE/PATH/TO/COLLECTORS#$DEST7#" \
-    -e "s#/ABSOLUTE/PATH/TO/CUSTODY.json#$FIXHOME/.secrets/zcode-custody.json#" \
+    -e "s#/ABSOLUTE/PATH/TO/CUSTODY.json#$FIXHOME/custody/zcode-custody.json#" \
     -e "s#/ABSOLUTE/PATH/TO/HOME#$FIXHOME#" \
     -e 's#TELEMETRY-HUB-HOST#hub.example.com#' \
     -e 's#<string>service-token</string>#<string>machine-identity</string>#' \
@@ -192,5 +195,15 @@ grep -q 'reloaded com.jays.zcode-usage-collector' <<<"$out" || fail "retry did n
 out="$(run_installer)"; rc=$?
 [[ $rc -eq 0 ]] || fail "third installer run exit $rc: $out"
 [[ "$(bootstraps)" == 2 ]] || fail "current + loaded job was bootstrapped again"
+
+# A probe failure that is not "service not found" (no GUI domain, a
+# transient launchd error) proves nothing about the job: the installer warns
+# and skips the reload instead of bootstrapping on a guess.
+touch "$STATE7/probe-error-com.jays.zcode-usage-collector"
+out="$(run_installer)"; rc=$?
+[[ $rc -eq 0 ]] || fail "probe-error run exit $rc: $out"
+grep -q 'warning: could not probe com.jays.zcode-usage-collector' <<<"$out" || fail "probe error not warned about: $out"
+[[ "$(bootstraps)" == 2 ]] || fail "probe error triggered a bootstrap"
+rm -f "$STATE7/probe-error-com.jays.zcode-usage-collector"
 
 printf 'ok  collector plist render offline checks\n'
