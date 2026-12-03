@@ -5,7 +5,7 @@ import { chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, linkSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { checkCollectorInstall } from "./check-collector-install.mjs";
+import { checkCollectorInstall, selected } from "./check-collector-install.mjs";
 
 const scripts = dirname(fileURLToPath(import.meta.url));
 function git(source, args) {
@@ -93,6 +93,39 @@ function installerRefuses({ root, source, destination }, pattern, preflightOutpu
   assert.equal(existsSync(marker), false);
   assert.deepEqual(snapshot(destination), before, "refusal preserves scripts, dependency metadata and receipt state");
 }
+
+test("every file the installer copies is a managed collector file", () => {
+  // The installer's include patterns and the check's managed set are two lists,
+  // and when they drift apart the installer writes a file the next preflight
+  // refuses as an unrecognized installed path, which freezes the install on the
+  // host.  This checks them against each other, over the repository's own
+  // scripts tree.
+  const installer = readFileSync(join(scripts, "install-collectors.sh"), "utf8");
+  const patterns = [...installer.matchAll(/--include='([^']+)'/g)].map((match) => match[1]);
+  assert.ok(patterns.length > 0, "the installer has include patterns");
+  const matches = (pattern, name) => {
+    const body = pattern.replace(/^\//, "");
+    const expression = new RegExp("^" + body.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*") + "$");
+    return expression.test(name);
+  };
+  const copied = [];
+  const walk = (dir, prefix = "") => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const name = `${prefix}${entry.name}`;
+      if (entry.isDirectory()) { walk(join(dir, entry.name), `${name}/`); continue; }
+      if (patterns.some((pattern) => matches(pattern, name))) copied.push(name);
+    }
+  };
+  walk(scripts);
+  assert.ok(copied.length > 0, "the installer copies something");
+  for (const name of copied) {
+    assert.equal(selected(name), true, `${name} is copied by the installer but is not a managed collector file`);
+  }
+  for (const name of copied) {
+    if (name.endsWith("-collector.mjs")) continue;
+    assert.equal(selected(name), true, `${name} must be managed`);
+  }
+});
 
 test("a pristine prior tracked graph may refresh without mutating during preflight", () => fixture(({ source, destination, update }) => {
   const before = readFileSync(join(destination, "scripts", "grok-usage-collector.mjs"));

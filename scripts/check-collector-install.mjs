@@ -8,10 +8,21 @@ const DIRECTORIES = new Set(["lib", "telemetry-hub"]);
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const INSTALL_PACKAGE = '{"name":"usage-monitor-collectors","private":true,"type":"module"}\n';
 
-function selected(name) {
+/**
+ * The managed collector files, and the files the installer copies.
+ *
+ * These two lists have to agree: a file the installer copies but this does not
+ * know is an unrecognized installed path, and the preflight refuses it, so the
+ * install freezes on a file it wrote itself.  The list below and the
+ * installer's include patterns are checked against each other by
+ * check-collector-install.node-test.mjs.
+ */
+export const MANAGED_FILES = ["run-subscription-quota-collector.sh", "antigravity-statusline-telemetry.mjs", "collector-injector.mjs", "sync-mac-claude-transcripts.sh", "prune-collector-sentry-outboxes.mjs"];
+
+export function selected(name) {
   const parts = name.split("/");
   return parts.length === 2 ? DIRECTORIES.has(parts[0]) && parts[1].endsWith(".mjs") : parts.length === 1 && (
-    name.endsWith("-collector.mjs") || ["run-subscription-quota-collector.sh", "antigravity-statusline-telemetry.mjs", "collector-injector.mjs"].includes(name)
+    name.endsWith("-collector.mjs") || MANAGED_FILES.includes(name)
   );
 }
 
