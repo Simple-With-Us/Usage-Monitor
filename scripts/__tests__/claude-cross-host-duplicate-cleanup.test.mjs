@@ -7,6 +7,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import {
+  GROUP_QUERY,
+  KEEPERS_TABLE,
   groupRows,
   isCopyOfKeeper,
   planGroups,
@@ -464,6 +466,25 @@ test("the plan refuses to run without a bounded window", () => {
       }),
       /--since and --until are required/,
     );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("the plan's query looks the keeper up rather than scanning for it", () => {
+  // A join against a query that computes ROW_NUMBER() has nothing to look the
+  // group up by, so SQLite scans it once for every row of the ledger: on the
+  // production ledger that read 142 GB and never finished.  The keepers live in
+  // an indexed table for that reason, and the plan says so.
+  const base = mkdtempSync(join(tmpdir(), "cross-host-plan-"));
+  try {
+    const db = ledger(join(base, "ledger.sqlite"));
+    db.exec(KEEPERS_TABLE);
+    const steps = db.prepare("EXPLAIN QUERY PLAN " + GROUP_QUERY).all("2026-01-01T00:00:00.000Z", "2026-12-03T00:00:00.000Z");
+    const detail = steps.map((row) => row.detail).join(" | ");
+    assert.match(detail, /SEARCH k USING/, "the keeper is looked up through an index");
+    assert.doesNotMatch(detail, /SCAN k\b/, "and not scanned once for every row of the ledger");
+    db.close();
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

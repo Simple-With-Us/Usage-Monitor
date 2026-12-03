@@ -91,27 +91,59 @@ const ROW_COLUMNS = `
 /**
  * The rows the plan considers, each with the keeper of its group.
  *
- * `eligible` is every row of the shape the cleanup library approves, and
- * `ranked` numbers the rows of each group from the newest, so the keeper is
- * the group's newest row whichever side of the window it was written on.  The
- * window is applied last, to the candidate side only.
+ * `eligible` is every row of the shape the cleanup library approves, and the
+ * keeper of a group is the group's newest row whichever side of the window it
+ * was written on.  The window is applied last, to the candidate side only.
  */
-const GROUP_QUERY = `
-WITH eligible AS (
+const ELIGIBLE_QUERY = `
   SELECT${ROW_COLUMNS}
   FROM "ExternalUsageEvent"
   WHERE ${storedRowPredicateSql()}
     AND json_extract("metadata", '$."session.id"') IS NOT NULL
     AND json_extract("metadata", '$."call.id"') IS NOT NULL
-),
-ranked AS (
-  SELECT eligible.*,
-    ROW_NUMBER() OVER (
-      PARTITION BY "sessionId", "callId", "label"
-      ORDER BY "createdAt" DESC, "idempotencyKey" DESC
-    ) AS "keeperRank"
-  FROM eligible
-)
+`;
+
+/**
+ * The keeper of every group, as a table the plan can join against.
+ *
+ * The keepers live in a temporary table with an index on the group, because a
+ * join against a query with a window function in it has nothing to look the
+ * group up by: SQLite scans the whole set once per row, which on a ledger of
+ * this size does not finish.  The temporary table is SQLite's own temp store,
+ * so it never touches the ledger's file.
+ */
+export const KEEPERS_TABLE = `
+  CREATE TEMP TABLE "planKeepers" (
+    "sessionId" TEXT, "callId" TEXT, "label" TEXT, "idempotencyKey" TEXT,
+    "occurredAt" TEXT, "createdAt" TEXT, "keyRef" TEXT, "quantity" REAL,
+    "model" TEXT, "hostName" TEXT, "instanceId" TEXT, "project" TEXT,
+    "projectName" TEXT, "projectNameAlias" TEXT, "projectId" TEXT,
+    "environment" TEXT, "collector" TEXT
+  )
+`;
+
+const KEEPERS_INSERT = `
+  INSERT INTO "planKeepers"
+  SELECT "sessionId", "callId", "label", "idempotencyKey", "occurredAt", "createdAt",
+    "keyRef", "quantity", "model", "hostName", "instanceId", "project", "projectName",
+    "projectNameAlias", "projectId", "environment", "collector"
+  FROM (
+    SELECT eligible.*,
+      ROW_NUMBER() OVER (
+        PARTITION BY "sessionId", "callId", "label"
+        ORDER BY "createdAt" DESC, "idempotencyKey" DESC
+      ) AS "keeperRank"
+    FROM (${ELIGIBLE_QUERY}) eligible
+  ) ranked
+  WHERE "keeperRank" = 1
+`;
+
+const KEEPERS_INDEX = `
+  CREATE INDEX "planKeepersGroup" ON "planKeepers" ("sessionId", "callId", "label")
+`;
+
+export const GROUP_QUERY = `
+WITH eligible AS (${ELIGIBLE_QUERY})
 SELECT
   e."id" AS id,
   e."idempotencyKey" AS idempotencyKey,
@@ -144,24 +176,17 @@ SELECT
   k."projectId" AS "keeperProjectId",
   k."environment" AS "keeperEnvironment"
 FROM eligible e
-JOIN ranked k
-  ON k."sessionId" IS e."sessionId"
- AND k."callId" IS e."callId"
+JOIN "planKeepers" k
+  ON k."sessionId" = e."sessionId"
+ AND k."callId" = e."callId"
  AND k."label" IS e."label"
- AND k."keeperRank" = 1
 WHERE e."createdAt" >= ? AND e."createdAt" < ?
 ORDER BY e."createdAt", e."idempotencyKey"
 `;
 
-/** The labels the window holds, so the manifests can be opened before the rows. */
+/** The labels the eligible rows carry, so the manifests can be opened first. */
 const LABEL_QUERY = `
-SELECT DISTINCT "label" AS label
-FROM "ExternalUsageEvent"
-WHERE ${storedRowPredicateSql()}
-  AND "label" IS NOT NULL
-  AND json_extract("metadata", '$."session.id"') IS NOT NULL
-  AND json_extract("metadata", '$."call.id"') IS NOT NULL
-  AND "createdAt" >= ? AND "createdAt" < ?
+SELECT DISTINCT "label" AS label FROM "planKeepers" WHERE "label" IS NOT NULL
 `;
 
 /** The host and project metadata of one row, as the plan compares them. */
@@ -259,33 +284,22 @@ export function groupRows(rows) {
 }
 
 /**
- * The rows the window holds, each with the keeper of its group.
+ * Open the ledger read-only and prepare the keepers.
  *
- * The rows are streamed: the statement is iterated rather than collected, so
- * the plan never holds the window in memory at once.  The caller closes the
- * database when it has read them all.
+ * The keepers are materialized into SQLite's temporary store, which is a
+ * database of its own, so a connection that may not write the ledger can still
+ * hold them.
  */
-function readRows(databasePath, { since, until }) {
+function openLedger(databasePath) {
   const db = new DatabaseSync(databasePath, { readOnly: true, timeout: 60_000 });
   try {
-    const rows = db.prepare(GROUP_QUERY).iterate(new Date(since).toISOString(), new Date(until).toISOString());
-    return { rows, close: () => db.close() };
+    db.exec(KEEPERS_TABLE);
+    db.exec(KEEPERS_INSERT);
+    db.exec(KEEPERS_INDEX);
+    return db;
   } catch (error) {
     db.close();
     throw error;
-  }
-}
-
-/** The labels the window holds. */
-function readLabels(databasePath, { since, until }) {
-  const db = new DatabaseSync(databasePath, { readOnly: true, timeout: 60_000 });
-  try {
-    return db
-      .prepare(LABEL_QUERY)
-      .all(new Date(since).toISOString(), new Date(until).toISOString())
-      .map((row) => row.label);
-  } finally {
-    db.close();
   }
 }
 
@@ -320,7 +334,11 @@ async function main() {
   if (!databaseUrl) throw new Error("DATABASE_URL is required");
   const databasePath = parseSqliteDatabasePath(databaseUrl);
 
-  const labels = readLabels(databasePath, { since, until });
+  const db = openLedger(databasePath);
+  const labels = db
+    .prepare(LABEL_QUERY)
+    .all()
+    .map((row) => row.label);
   if (labels.length > MAX_MANIFESTS) {
     throw new Error(`The cleanup CLI reads at most ${MAX_MANIFESTS} manifests and this plan needs ${labels.length}`);
   }
@@ -349,7 +367,9 @@ async function main() {
   let candidates = 0;
   let groups = 0;
   const seenGroups = new Set();
-  const { rows, close } = readRows(databasePath, { since, until });
+  const rows = db
+    .prepare(GROUP_QUERY)
+    .iterate(new Date(since).toISOString(), new Date(until).toISOString());
   try {
     for (const row of rows) {
       const groupKey = `${row.sessionId}\x00${row.callId}\x00${row.label}`;
@@ -398,7 +418,7 @@ async function main() {
     }
   } finally {
     rows.return?.();
-    close();
+    db.close();
   }
 
   const summary = [];
