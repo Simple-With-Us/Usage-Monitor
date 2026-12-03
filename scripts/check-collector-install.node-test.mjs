@@ -148,6 +148,14 @@ test("a previously tracked obsolete collector is identifiable without adopting u
   assert.equal(checkCollectorInstall(source, destination).checked, 4);
 }));
 
+test("an installed sync-mac-claude-transcripts.sh matching source passes preflight", () => fixture(({ source, destination, commit }) => {
+  cpSync(join(scripts, "sync-mac-claude-transcripts.sh"), join(source, "scripts", "sync-mac-claude-transcripts.sh"));
+  const sha = commit();
+  cpSync(join(source, "scripts", "sync-mac-claude-transcripts.sh"), join(destination, "scripts", "sync-mac-claude-transcripts.sh"));
+  writeFileSync(join(destination, "VERSION"), `sha=${sha}\n`);
+  assert.equal(checkCollectorInstall(source, destination).checked, 4);
+}));
+
 test("an independently modified installed injector is preserved and refused", () => fixture(context => {
   const injector = join(context.source, "scripts", "collector-injector.mjs");
   writeFileSync(injector, "export {};\n");
