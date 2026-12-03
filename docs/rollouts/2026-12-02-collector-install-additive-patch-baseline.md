@@ -94,6 +94,28 @@ patch, the independently modified copy of the same patch, a file added and retir
 baseline, a file upstream never tracked, and a source that does not parse reaching the install
 directory.
 
+## The second freeze, and the two lists that drifted apart
+
+The first freeze was fixed above.  A second one arrived on its own, from a change
+elsewhere: a commit that added the Mac transcript sync to the collectors also added
+`scripts/sync-mac-claude-transcripts.sh` to the files the installer copies, and the drift
+check's managed set had never heard of that name.  So the install wrote the file, and the
+next preflight refused the directory it had just written:
+
+```
+[collector-install-preflight] Preserving unrecognized installed collector path: sync-mac-claude-transcripts.sh
+```
+
+It has blocked every fifteen minutes since 2026-12-02T19:33:05Z with the same silence as
+the first one.  The check was right to refuse a file it did not know: the two lists that say
+what is managed, the installer's include patterns and the check's managed set, had drifted
+apart, and nothing checked that they agree.
+
+The managed set now names every file the installer copies, and a new test checks the two
+lists against each other over this repository's own scripts tree, so the next file added to
+one of them fails the build instead of freezing a host.  The test has teeth: with the managed
+set as it was, the sync-mac file is the one that fails it.
+
 ## The gate that was missing
 
 `scripts/check-collector-install.node-test.mjs` was in neither `npm run verify` nor CI, so the
