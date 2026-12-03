@@ -450,7 +450,7 @@ jobs:
       - name: Test Claude Duplicate Cleanup
         env:
           VITEST: "true"
-        run: node --test scripts/__tests__/claude-duplicate-cleanup.test.mjs scripts/__tests__/claude-duplicate-stored-plan.test.mjs scripts/__tests__/claude-duplicate-sqlite.test.mjs
+        run: node --test scripts/__tests__/claude-duplicate-cleanup.test.mjs scripts/__tests__/claude-duplicate-stored-plan.test.mjs scripts/__tests__/claude-duplicate-sqlite.test.mjs scripts/__tests__/claude-cross-host-duplicate-cleanup.test.mjs
 
       - name: Test CF token map
         run: npm run test:cf-token-map
