@@ -64,13 +64,13 @@ if grep -q '/ABSOLUTE/PATH/TO/node' "$TEMPLATE" && [[ "$NODE_BIN" != /* ]]; then
   exit 2
 fi
 
-HUB_HOST=""
+HUB_URL=""
 if grep -q 'TELEMETRY-HUB-HOST' "$TEMPLATE"; then
+  # Preserve the endpoint verbatim — scheme and path included.  The bridge
+  # permits plain HTTP for loopback and Tailscale endpoints, so rebuilding
+  # the URL from a bare host would silently break those installs.
   HUB_URL="$(sed -n '/<key>COLLECTOR_TELEMETRY_HUB_ENDPOINT<\/key>/{n;s/.*<string>\([^<]*\)<\/string>.*/\1/p;}' "$PLIST" | head -n 1)"
-  HUB_HOST="${HUB_URL#https://}"
-  HUB_HOST="${HUB_HOST#http://}"
-  HUB_HOST="${HUB_HOST%%/*}"
-  if [[ -z "$HUB_URL" || -z "$HUB_HOST" ]]; then
+  if [[ -z "$HUB_URL" ]]; then
     echo "error: $PLIST carries no COLLECTOR_TELEMETRY_HUB_ENDPOINT to preserve; refusing to render" >&2
     exit 2
   fi
@@ -85,7 +85,7 @@ cp -p "$PLIST" "$TMP_PLIST"
 cat "$TEMPLATE" > "$TMP_PLIST"
 
 RENDER_NODE="$NODE_BIN" RENDER_DEST="$DEST" RENDER_CUSTODY="$CUSTODY" \
-RENDER_HOME="$HOME" RENDER_HUB="$HUB_HOST" RENDER_MODE="$MODE" perl -0pi -e '
+RENDER_HOME="$HOME" RENDER_HUB="$HUB_URL" RENDER_MODE="$MODE" perl -0pi -e '
   sub esc { my $v = shift; $v =~ s/&/&amp;/g; $v =~ s/</&lt;/g; return $v; }
   my $node = esc($ENV{RENDER_NODE});
   my $dest = esc($ENV{RENDER_DEST});
@@ -97,7 +97,7 @@ RENDER_HOME="$HOME" RENDER_HUB="$HUB_HOST" RENDER_MODE="$MODE" perl -0pi -e '
   s{/ABSOLUTE/PATH/TO/COLLECTORS}{$dest}g;
   s{/ABSOLUTE/PATH/TO/CUSTODY\.json}{$custody}g;
   s{/ABSOLUTE/PATH/TO/HOME}{$home}g;
-  s{TELEMETRY-HUB-HOST}{$hub}g;
+  s{https://TELEMETRY-HUB-HOST}{$hub}g;
   # Force the injector mode slot — the <string> after the profile, which
   # follows the injector path in ProgramArguments — to the mode the injector
   # accepts, whatever the template or a hand edit said.

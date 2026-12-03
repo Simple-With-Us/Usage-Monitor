@@ -62,12 +62,16 @@ out="$(render zcode-usage-collector)"; rc=$?
 [[ $rc -eq 0 && "$out" == 'already current' ]] || fail "render not idempotent: $out"
 
 # 3. Kimi with the right mode but a stale checkout path is re-rendered onto
-# the detached collectors home.
+# the detached collectors home.  Its hub endpoint is plain HTTP (a loopback
+# bridge endpoint): the render must preserve the endpoint verbatim, scheme
+# included, not rebuild it as https from a bare host.
 install_fixture kimi-usage-collector /Users/x/.secrets/kimi-custody.json service-token /Users/x/Code/Usage-Monitor
+perl -0pi -e 's{https://hub\.example\.com}{http://127.0.0.1:8787}' "$TMP/agents/com.jays.kimi-usage-collector.plist"
 out="$(render kimi-usage-collector)"; rc=$?
 [[ $rc -eq 0 && "$out" == 'rendered' ]] || fail "kimi render: $out"
 grep -q "<string>$DEST/scripts/collector-injector.mjs</string>" "$TMP/agents/com.jays.kimi-usage-collector.plist" || fail "kimi injector path not re-rendered at the collectors home"
 [[ "$(mode_of "$TMP/agents/com.jays.kimi-usage-collector.plist")" == 'service-token' ]] || fail "kimi rendered mode wrong"
+grep -q '<string>http://127.0.0.1:8787</string>' "$TMP/agents/com.jays.kimi-usage-collector.plist" || fail "plain-HTTP hub endpoint not preserved verbatim"
 
 # 4. An installed plist with no custody path to preserve is refused loudly
 # and left byte-identical: a render must never invent operator values.
