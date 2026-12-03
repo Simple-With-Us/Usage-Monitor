@@ -16,6 +16,7 @@ import {
   recordCollectorSentryIdentity,
   readCollectorSentryIdentity,
   reclaimEmptyCollectorSentryOutbox,
+  writeCollectorSentryReceipts,
 } from "./lib/collector-sentry-bridge.mjs";
 import {
   pruneCollectorSentryOutboxes,
@@ -662,6 +663,30 @@ await test("the reclaim waits for a collector's write instead of failing", async
     assert.equal(result.receipts, 1, "and the collector's row is counted once the lock is held");
     try { writer.exec("ROLLBACK"); } catch { /* the write was committed */ }
     writer.close();
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("a receipt written into an outbox that was reclaimed is written again", async () => {
+  // The window the review named: a collector has already opened the outbox
+  // when the reclaim removes it, so the collector's write fails, because the
+  // database's write-ahead log went with the directory.  The receipt is
+  // written again into a new outbox, so the collector keeps the receipt it
+  // was told it had stored.
+  const { base, stateRoot } = scratch();
+  try {
+    const root = writeOutbox(stateRoot, "producer-reclaimed", { sent: 0 });
+    let reclaimed = null;
+    await writeCollectorSentryReceipts(root, [{ eventId: "held-row" }], {
+      onOpen: async () => {
+        // The reclaim runs between the open and the write, once.
+        if (reclaimed) return;
+        reclaimed = await reclaimEmptyCollectorSentryOutbox(root);
+      },
+    });
+    assert.equal(reclaimed?.reclaimed, true, "the empty outbox was reclaimed under the waiting writer");
+    assert.equal(countEvents(root), 1, "the receipt is in the outbox at the path again");
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

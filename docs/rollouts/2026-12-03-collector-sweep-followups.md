@@ -90,6 +90,24 @@ database, and the outbox's schema is checked with reads before it is changed, so
 maintenance job no longer needs the write lock merely to open an outbox.  The busy check
 lives in the bridge, where the collector and the maintenance job can both reach it.
 
-The test file passes 29 assertions.  The three new ones cover an identity that keeps
-its recorded key, a checkpoint file of the wrong shape, and the reclaim waiting for a
-collector's write instead of failing the outbox.
+## What the review found on the reclaim as well
+
+The review of the merged pull request found a third way the reclaim could get it wrong,
+and it is the same window Jet named, one step further on.
+
+A collector that had already opened the outbox when the reclaim removed it is waiting for
+the lock, and two things can then happen to its write.  It can fail with an I/O error,
+because the write-ahead log it needs went with the directory, or it can succeed, because
+a connection that already holds that log open writes into it happily.  In the second case
+the receipt lands in a file no path points at, and the collector is told it stored a
+receipt that is gone.
+
+The write now compares the file the path points at before and after the write, by device
+and inode, and writes the receipt again when the path no longer holds what was written
+into it.  A write that failed with the I/O error is retried once, because the outbox is
+simply gone and a new one is the answer.
+
+The test file passes 30 assertions.  The four new ones cover an identity that keeps
+its recorded key, a checkpoint file of the wrong shape, the reclaim waiting for a
+collector's write instead of failing the outbox, and a receipt written into an outbox
+that was reclaimed being written again.

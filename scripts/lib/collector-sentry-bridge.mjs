@@ -181,14 +181,7 @@ export async function enqueueCollectorSentryTelemetry(events, identity, config) 
 
 async function persistCollectorSentry(events, identity, config) {
   const root = join(config.stateRoot, hash(JSON.stringify([identity.producerId, identity.producerInstanceId || hostname(), config.destination || "sentry", config.endpoint])));
-  const db = await openOutbox(root);
-  try {
-    db.exec("BEGIN IMMEDIATE");
-    const insert = db.prepare("INSERT OR IGNORE INTO events (id, payload) VALUES (?, ?)");
-    for (const event of events) insert.run(event.eventId, JSON.stringify(event));
-    db.exec("COMMIT");
-  } catch (error) { if (db.isTransaction) db.exec("ROLLBACK"); throw error; }
-  finally { db.close(); }
+  await writeCollectorSentryReceipts(root, events);
   // Record which producer this outbox belongs to.  The outbox directory is
   // named by a HASH of the identity, so without this row a maintenance job
   // cannot tell which producer's checkpoint applies to it and has to skip it.
@@ -198,6 +191,80 @@ async function persistCollectorSentry(events, identity, config) {
     await recordCollectorSentryIdentity(root, identity);
   } catch { /* the receipts still deliver without the identity row */ }
   return root;
+}
+
+/**
+ * Write the receipts into the outbox at the path.
+ *
+ * A reclaim removes an empty outbox while holding the lock the collector's
+ * writes take, so a collector that had already opened the outbox is waiting
+ * for that lock when the directory goes.  Two things can then happen, and both
+ * lose the receipt.  The write can fail with an I/O error, because the
+ * write-ahead log it needs went with the directory; or it can succeed, because
+ * a connection that already holds that log open writes into it happily, and
+ * the receipt lands in a file no path points at.
+ *
+ * So the path is checked after the write: the file the path points at has to
+ * be the file the receipt was written into, and the receipt is written again
+ * when it is not.  The write is also retried once, because the outbox is
+ * simply gone and a new one is the answer.
+ */
+export async function writeCollectorSentryReceipts(root, events, { onOpen } = {}) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const db = await openOutbox(root);
+    try {
+      // The file this connection holds, so the path can be compared with it
+      // after the write.
+      const opened = await outboxFileIdentity(root);
+      // The hook lets a test act between the open and the write, which is
+      // where the reclaim removes the outbox from under the collector.
+      if (onOpen) await onOpen(db);
+      db.exec("BEGIN IMMEDIATE");
+      const insert = db.prepare("INSERT OR IGNORE INTO events (id, payload) VALUES (?, ?)");
+      for (const event of events) insert.run(event.eventId, JSON.stringify(event));
+      db.exec("COMMIT");
+      const current = await outboxFileIdentity(root);
+      if (opened && current && opened.dev === current.dev && opened.ino === current.ino) return;
+      lastError = new Error("The collector outbox was reclaimed while the receipt was written");
+    } catch (error) {
+      if (db.isTransaction) {
+        try { db.exec("ROLLBACK"); } catch { /* the file is gone; the lock goes with the handle */ }
+      }
+      if (!isOutboxRemovedError(error)) throw error;
+      lastError = error;
+    } finally {
+      db.close();
+    }
+  }
+  throw lastError ?? new Error("The collector receipt could not be stored");
+}
+
+/**
+ * Which file the outbox path points at, or null when it points at none.
+ *
+ * The device and inode together say whether the path still holds the file
+ * that was written to, which is what a removal under the writer changes.
+ */
+async function outboxFileIdentity(root) {
+  try {
+    const info = await stat(join(root, "outbox.sqlite"));
+    return { dev: info.dev, ino: info.ino };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the error says the outbox's directory went away under the write.
+ *
+ * SQLite reports it as an I/O error, because the write-ahead log it needs was
+ * removed with the directory.  A disk that is genuinely failing reports the
+ * same thing, and that write fails again on the retry and is reported.
+ */
+function isOutboxRemovedError(error) {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return error?.errcode === 1802 || /disk I\/O error|unable to open database file/i.test(message);
 }
 
 /**
