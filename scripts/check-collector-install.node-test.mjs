@@ -5,7 +5,7 @@ import { chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, linkSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { checkCollectorInstall, selected } from "./check-collector-install.mjs";
+import { checkCollectorInstall, selected, MANAGED_FILES } from "./check-collector-install.mjs";
 
 const scripts = dirname(fileURLToPath(import.meta.url));
 function git(source, args) {
@@ -124,6 +124,17 @@ test("every file the installer copies is a managed collector file", () => {
   for (const name of copied) {
     if (name.endsWith("-collector.mjs")) continue;
     assert.equal(selected(name), true, `${name} must be managed`);
+  }
+  // The other direction matters just as much: a file the check manages but the
+  // installer never copies never reaches the host, so the script that needs it
+  // is simply not there and the job that should run it fails for a reason
+  // nobody wrote down.
+  for (const name of MANAGED_FILES) {
+    assert.equal(
+      patterns.some((pattern) => matches(pattern, name)),
+      true,
+      `${name} is a managed collector file but the installer does not copy it`,
+    );
   }
 });
 

@@ -89,6 +89,7 @@ rsync -a --delete --delete-excluded \
   --include='/run-subscription-quota-collector.sh' \
   --include='/sync-mac-claude-transcripts.sh' \
   --include='/antigravity-statusline-telemetry.mjs' \
+  --include='/prune-collector-sentry-outboxes.mjs' \
   --exclude='*' \
   "$SRC/scripts/" "$DEST/scripts/"
 
