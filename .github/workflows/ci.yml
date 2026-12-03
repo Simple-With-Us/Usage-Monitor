@@ -424,6 +424,13 @@ jobs:
         run: npm run test:session-token-collectors
       - name: Test collector telemetry and durable delivery
         run: node --test scripts/collector-sentry-bridge.node-test.mjs scripts/telemetry-hub-auth.node-test.mjs scripts/telemetry-hub-bootstrap.node-test.mjs scripts/telemetry-native-followup.node-test.mjs
+      # The Sentry receipt cache is pruned by a maintenance sweep, and the
+      # sweep's own test was in neither `npm run verify` nor CI, so the rules
+      # that decide which receipts may be deleted were ungated.  It is fully
+      # offline: a temporary SQLite outbox, a temporary checkpoint, and no
+      # network, no Sentry and no collector.
+      - name: Test collector Sentry outbox prune
+        run: npm run test:collector-outbox-prune
       - name: Test detached collector runtime updates
         run: npm run test:collector-runtime
 

@@ -173,7 +173,142 @@ async function persistCollectorSentry(events, identity, config) {
     db.exec("COMMIT");
   } catch (error) { if (db.isTransaction) db.exec("ROLLBACK"); throw error; }
   finally { db.close(); }
+  // Record which producer this outbox belongs to.  The outbox directory is
+  // named by a HASH of the identity, so without this row a maintenance job
+  // cannot tell which producer's checkpoint applies to it and has to skip it.
+  // Best effort: a metadata write must never break delivery, and the receipts
+  // still deliver without it.
+  try {
+    await recordCollectorSentryIdentity(root, identity);
+  } catch { /* the receipts still deliver without the identity row */ }
   return root;
+}
+
+/**
+ * Record which producer an outbox belongs to.
+ *
+ * The outbox directory is named by a hash of the producer identity, so this
+ * row is the only way to map a directory back to the producer whose
+ * checkpoint governs its receipts.  The endpoint is deliberately NOT recorded:
+ * the producer id is all a maintenance job needs, and a hostname has no
+ * business in a file that gets copied around.
+ */
+export async function recordCollectorSentryIdentity(root, identity) {
+  const db = await openOutbox(root);
+  try {
+    db.prepare("INSERT INTO metadata (key,value) VALUES ('identity',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(
+      JSON.stringify({
+        producerId: identity.producerId,
+        producerInstanceId: identity.producerInstanceId || hostname(),
+      }),
+    );
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Which producer an outbox belongs to, as recorded when it was last written.
+ *
+ * The outbox directory is named by a hash of the producer identity, so this row
+ * is the only way to map a directory back to the producer whose checkpoint
+ * governs its receipts.  It is absent for an outbox that has not been written
+ * since this was introduced, and for one that cannot be read.
+ */
+export async function readCollectorSentryIdentity(root) {
+  let db;
+  try {
+    db = await openOutbox(root, { create: false });
+  } catch {
+    return null;
+  }
+  try {
+    const row = db.prepare("SELECT value FROM metadata WHERE key='identity'").get();
+    if (!row) return null;
+    const parsed = JSON.parse(row.value);
+    if (!parsed || typeof parsed.producerId !== "string" || !parsed.producerId) return null;
+    return {
+      producerId: parsed.producerId,
+      producerInstanceId:
+        typeof parsed.producerInstanceId === "string" ? parsed.producerInstanceId : null,
+    };
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * The producer a receipt names, for an outbox written before the identity row
+ * existed.
+ *
+ * A receipt's payload carries the platform it came from, which is the
+ * producer id.  It is the only way to learn which producer's checkpoint
+ * governs an outbox that has no identity row, and the checkpoint is what
+ * proves a receipt may be removed.  The platform is a field in the collector
+ * shape and an OTLP attribute in the telemetry shape, and both are read.
+ */
+export async function readCollectorSentryProducerFromReceipts(root) {
+  let db;
+  try {
+    db = await openOutbox(root, { create: false });
+  } catch {
+    return null;
+  }
+  try {
+    const row = db.prepare("SELECT payload FROM events ORDER BY rowid LIMIT 1").get();
+    if (!row) return null;
+    const payload = JSON.parse(row.payload);
+    const platform = payload?.platform;
+    if (typeof platform === "string" && platform) return platform;
+    const attribute = (payload?.attributes ?? []).find((entry) => entry?.key === "agent.platform");
+    const named = attribute?.value?.stringValue;
+    return typeof named === "string" && named ? named : null;
+  } catch {
+    return null;
+  } finally {
+    db.close();
+  }
+}
+
+/** How many receipts an outbox still holds, in any state. */
+export async function countCollectorSentryReceipts(root) {
+  let db;
+  try {
+    db = await openOutbox(root, { create: false });
+  } catch {
+    return 0;
+  }
+  try {
+    const row = db.prepare("SELECT COUNT(*) AS n FROM events").get();
+    return row?.n ?? 0;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * When an outbox last delivered an event, or null when it never has.
+ *
+ * This is the liveness evidence a sweep can trust: a prune removes receipts
+ * but never rewrites `sent_at`, so the last delivery stays the last time the
+ * owning instance did anything, while the database file's own timestamp moves
+ * every time the sweep opens it.
+ */
+export async function readCollectorSentryLastDelivery(root) {
+  let db;
+  try {
+    db = await openOutbox(root, { create: false });
+  } catch {
+    return null;
+  }
+  try {
+    const row = db.prepare("SELECT MAX(sent_at) AS t FROM events").get();
+    return typeof row?.t === "number" ? row.t : null;
+  } finally {
+    db.close();
+  }
 }
 
 /** At-least-once delivery; receipts survive collector checkpoints and restarts. */
