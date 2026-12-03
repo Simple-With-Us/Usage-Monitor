@@ -436,6 +436,13 @@ jobs:
       - name: Test collector install drift guard
         run: npm run test:collector-install
 
+      # The collector LaunchAgent render check was added to `npm run verify`
+      # without a CI step, so the gate it names was never run by CI.  It is
+      # offline: it builds fixture LaunchAgents in a temp directory and never
+      # touches ~/Library/LaunchAgents, launchctl or the network.
+      - name: Test collector LaunchAgent render
+        run: npm run test:render-collector-plist
+
       - name: Test Claude Duplicate Cleanup
         env:
           VITEST: "true"

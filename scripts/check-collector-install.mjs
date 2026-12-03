@@ -162,20 +162,38 @@ export function checkCollectorInstall(source, destination) {
   // has actually produced, so the acceptable installed states of one path are the tracked
   // versions of that path in the source HEAD's ancestry.  Bytes matching none of them are an
   // independent modification, and that is still refused and preserved.
-  const versions = new Map();
-  function trackedVersions(name) {
-    if (versions.has(name)) return versions.get(name);
-    const found = new Set();
-    const commits = git(source, ["rev-list", "--full-history", head, "--", `scripts/${name}`]).split("\n").filter(Boolean);
-    for (const commit of commits) {
-      const row = git(source, ["ls-tree", "-z", commit, "--", `scripts/${name}`]);
-      const parsed = /^(100644|100755) blob ([a-f0-9]{40})\t/.exec(row);
-      if (parsed) found.add(`${parsed[2]}:${parsed[1]}`);
+  //
+  // Every path that needs that history is resolved in ONE Git pass.  A host with many
+  // drifted files would otherwise pay one process per commit per path, and the per-call
+  // timeout would turn a slow walk into the same permanent refusal this check exists to
+  // remove.  The path is passed as a literal pathspec, so a file whose name looks like a
+  // glob matches only itself.
+  const trackedBlobs = new Map();
+  function trackedHistory(names) {
+    const wanted = [...new Set(names)].map((name) => `:(literal)scripts/${name}`);
+    if (!wanted.length) return trackedBlobs;
+    const raw = git(source, ["log", "--raw", "--no-abbrev", "-m", "--format=%H", head, "--", ...wanted]);
+    for (const line of raw.split("\n")) {
+      if (!line.startsWith(":")) continue;
+      const [diff, path, renamed] = line.split("\t");
+      // An added file reports the old mode as 000000 and a deleted one reports
+      // the new mode and the new blob as zeros, so the old mode is not matched
+      // and a zero blob is skipped: only a blob that exists counts.  The groups
+      // are the new mode, the old blob and the new blob.
+      const match = /^:\d{6} (\d{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) [A-Z0-9]+$/.exec(diff);
+      if (!match) continue;
+      const blob = match[3];
+      if (/^0+$/.test(blob)) continue;
+      const name = (renamed ?? path).replace(/^scripts\//, "");
+      const found = trackedBlobs.get(name) ?? new Set();
+      found.add(`${blob}:${match[1]}`);
+      trackedBlobs.set(name, found);
     }
-    versions.set(name, found);
-    return found;
+    return trackedBlobs;
   }
   let checked = 0;
+  const drifted = [];
+  const unknown = [];
   function walk(dir = "") {
     for (const entry of readdirSync(join(scripts, dir), { withFileTypes: true })) {
       const name = dir ? `${dir}/${entry.name}` : entry.name;
@@ -184,16 +202,32 @@ export function checkCollectorInstall(source, destination) {
       }
       if (!entry.isFile() || entry.isSymbolicLink() || !selected(name)) throw new Error(`Preserving unrecognized installed collector path: ${name}`);
       const desired = incoming.get(name);
-      if (!desired && !baseline().has(name) && !trackedVersions(name).size) throw new Error(`Preserving unrecognized installed collector helper: ${name}`);
       const current = inspect(join(scripts, name));
       checked += 1;
       if (desired?.sha256 === current.sha256 && desired.mode === current.mode) continue;
+      // The recorded baseline is only consulted for a file the source does not
+      // already account for, so an install directory with no recorded baseline
+      // is still a fresh target rather than a failure.
       const old = baseline().get(name);
+      // A file that is neither in the source nor in the recorded baseline is
+      // unrecognized, unless it is a version upstream produced for that path:
+      // a collector upstream has since retired is still a known file, and the
+      // decision needs the history, so it is settled after the one Git pass.
+      if (!desired && !old) { unknown.push({ name, current }); continue; }
       if (old && old.blob === current.blob && old.mode === current.mode) continue;
-      if (!trackedVersions(name).has(`${current.blob}:${current.mode}`)) throw new Error(`Preserving independently modified installed collector: ${name}`);
+      drifted.push({ name, current });
     }
   }
   walk();
+  const history = trackedHistory([...unknown, ...drifted].map((entry) => entry.name));
+  for (const { name, current } of unknown) {
+    const found = history.get(name);
+    if (!found?.has(`${current.blob}:${current.mode}`)) throw new Error(`Preserving unrecognized installed collector helper: ${name}`);
+  }
+  for (const { name, current } of drifted) {
+    const found = history.get(name);
+    if (!found?.has(`${current.blob}:${current.mode}`)) throw new Error(`Preserving independently modified installed collector: ${name}`);
+  }
   return { sourceSha: head, zodSpec, installDependencies: custody.installDependencies, checked };
 }
 

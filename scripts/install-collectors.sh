@@ -51,7 +51,26 @@ if [[ ! "$SHA" =~ ^[a-f0-9]{40}$ || ! "$ZOD_VERSION" =~ ^[~^]?4\.(0|[1-9][0-9]*)
   echo "refusing to install: invalid collector preflight output" >&2
   exit 2
 fi
+# Syntax-check the SOURCE before anything is written to the install directory.  The
+# preflight has already proved the source matches its tracked commit, so this is the
+# last gate before the copy: a source that does not parse must never reach the
+# install directory, where the LaunchAgents and the cron wrappers would run it.
+for f in "$SRC"/scripts/*-collector.mjs; do
+  node --check "$f"
+done
+node --check "$SRC/scripts/collector-injector.mjs"
+bash -n "$SRC/scripts/run-subscription-quota-collector.sh"
+
 mkdir -p "$DEST/scripts"
+
+# Install the dependency before the copy.  A failed dependency install then leaves
+# the install directory without a scripts tree, which the next preflight reads as a
+# fresh target and retries, rather than leaving a copied tree with no VERSION.
+if [[ "$INSTALL_ZOD" == 1 ]]; then
+  printf '{"name":"usage-monitor-collectors","private":true,"type":"module"}\n' > "$DEST/package.json"
+  (cd "$DEST" && npm install --omit=dev --no-audit --no-fund --silent "zod@${ZOD_VERSION}")
+fi
+
 # Entry points and shared libs only; no tests, iOS tooling, or deploy scripts.
 rsync -a --delete --delete-excluded \
   --include='/lib/' --include='/lib/*.mjs' \
@@ -64,21 +83,10 @@ rsync -a --delete --delete-excluded \
   --exclude='*' \
   "$SRC/scripts/" "$DEST/scripts/"
 
-if [[ "$INSTALL_ZOD" == 1 ]]; then
-  printf '{"name":"usage-monitor-collectors","private":true,"type":"module"}\n' > "$DEST/package.json"
-  (cd "$DEST" && npm install --omit=dev --no-audit --no-fund --silent "zod@${ZOD_VERSION}")
-fi
-
-# Syntax-check entry points, then resolve the common bridge dependency graph.  A tree
-# that does not parse is not an installed state, so the version is recorded only after
-# these pass: a broken source fails the install loudly instead of being recorded as
-# installed and left running.
-for f in "$DEST"/scripts/*-collector.mjs; do
-  node --check "$f"
-done
-node --check "$DEST/scripts/collector-injector.mjs"
+# Resolve the common bridge dependency graph against the installed copy, where the
+# dependency is present.  A tree that does not load is not an installed state, so
+# the version is recorded only after this passes.
 node --input-type=module -e 'await import(process.argv[1]);' "$DEST/scripts/lib/collector-sentry-bridge.mjs"
-bash -n "$DEST/scripts/run-subscription-quota-collector.sh"
 
 # Record the installed version atomically.  An interrupted write that left a partial
 # VERSION would make the baseline unverifiable, and every later install would refuse.

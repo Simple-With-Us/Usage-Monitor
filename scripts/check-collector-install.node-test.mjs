@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, linkSync, lstatSync, mkdtempSync, mkdirSync, openSync, opendirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, cpSync, existsSync, fstatSync, linkSync, lstatSync, mkdtempSync, mkdirSync, openSync, opendirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -252,7 +252,7 @@ test("a fresh fixture installation copies verified source and records the full p
   assert.equal(existsSync(join(fresh, "scripts", "check-collector-install.node-test.mjs")), false);
 }));
 
-test("a tree that does not parse is not recorded as installed", () => fixture(({ root, source, commit }) => {
+test("a tree that does not parse never reaches the install directory", () => fixture(({ root, source, commit }) => {
   writeFileSync(join(source, "scripts", "collector-injector.mjs"), "export {};\n");
   writeFileSync(join(source, "scripts", "lib", "collector-sentry-bridge.mjs"), "export {};\n");
   writeFileSync(join(source, "scripts", "run-subscription-quota-collector.sh"), "#!/bin/sh\nexit 0\n");
@@ -264,7 +264,8 @@ test("a tree that does not parse is not recorded as installed", () => fixture(({
   const result = spawnSync("bash", [join(source, "scripts", "install-collectors.sh")], { encoding: "utf8", timeout: 15000, env: { ...process.env, PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, UM_COLLECTORS_HOME: fresh } });
   assert.notEqual(result.status, 0, "a tree that does not parse fails the install");
   assert.equal(existsSync(join(fresh, "VERSION")), false, "a broken tree is never recorded as installed");
-  assert.equal(existsSync(join(fresh, ".VERSION.tmp")), false);
+  assert.equal(existsSync(join(fresh, "scripts")), false, "and it never reaches the install directory at all");
+  assert.deepEqual(readdirSync(fresh).filter((name) => name.startsWith(".VERSION.")), [], "no temporary version file is left behind");
 }));
 
 for (const state of ["unchanged", "fresh"]) for (const kind of ["symlink", "dangling-symlink", "directory", "fifo", "hardlink"]) test(`VERSION ${kind} is refused on the ${state} scripts fast path`, () => fixture(context => {
