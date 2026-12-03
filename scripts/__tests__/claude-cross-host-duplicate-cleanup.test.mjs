@@ -1,14 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import {
   GROUP_QUERY,
+  KEEPERS_INDEX,
   KEEPERS_TABLE,
+  WINDOW_INDEX,
+  WINDOW_TABLE,
   groupRows,
   isCopyOfKeeper,
   planGroups,
@@ -480,11 +483,54 @@ test("the plan's query looks the keeper up rather than scanning for it", () => {
   try {
     const db = ledger(join(base, "ledger.sqlite"));
     db.exec(KEEPERS_TABLE);
-    const steps = db.prepare("EXPLAIN QUERY PLAN " + GROUP_QUERY).all("2026-01-01T00:00:00.000Z", "2026-12-03T00:00:00.000Z");
+    db.exec(KEEPERS_INDEX);
+    db.exec(WINDOW_TABLE);
+    db.exec(WINDOW_INDEX);
+    const steps = db.prepare("EXPLAIN QUERY PLAN " + GROUP_QUERY).all();
     const detail = steps.map((row) => row.detail).join(" | ");
     assert.match(detail, /SEARCH k USING/, "the keeper is looked up through an index");
     assert.doesNotMatch(detail, /SCAN k\b/, "and not scanned once for every row of the ledger");
     db.close();
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("a label the window does not hold is not a label the plan reports", () => {
+  // The labels the manifests are opened for decide two things: how many
+  // manifest files a run writes, and whether the run fits the cleanup CLI's
+  // bound of eight.  Both belong to the window the plan was asked about, so a
+  // ledger that holds more labels than the window does must not stop a narrow
+  // run from being planned, and must not leave a manifest behind for a label
+  // the run never touched.
+  const base = mkdtempSync(join(tmpdir(), "cross-host-plan-"));
+  try {
+    const database = join(base, "ledger.sqlite");
+    const manifestDir = join(base, "manifests");
+    mkdirSync(manifestDir);
+    const db = ledger(database);
+    // Nine labels outside the window, so the whole ledger holds more labels
+    // than the cleanup CLI reads.
+    for (let index = 0; index < 9; index += 1) {
+      insertRow(db, `outside-${index}`, {
+        label: `token:outside-${index}`,
+        sessionId: `session-outside-${index}`,
+        callId: `call-outside-${index}`,
+        createdAt: "2026-12-02T18:15:03.410+00:00",
+      });
+    }
+    // One cross-host pair inside the window.
+    insertRow(db, "mac-copy", { host: "Mac.Jays.Services", createdAt: "2026-12-01T18:15:03.410+00:00" });
+    insertRow(db, "server-copy", { host: "fleet-hetzner-nbg1", createdAt: "2026-12-01T19:35:44.000+00:00" });
+    db.close();
+    const summary = planLedger(database, {
+      since: "2026-12-01T00:00:00.000Z",
+      until: "2026-12-02T00:00:00.000Z",
+      manifestDir,
+    });
+    assert.equal(summary.candidates, 1, "the pair in the window is planned");
+    assert.deepEqual(summary.manifests.map((entry) => entry.label), ["token:input"], "only the label the window holds is reported");
+    assert.deepEqual(readdirSync(manifestDir), ["cross-host-token_input.json"], "and no manifest is left for a label the window does not hold");
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

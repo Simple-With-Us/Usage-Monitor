@@ -138,12 +138,48 @@ const KEEPERS_INSERT = `
   WHERE "keeperRank" = 1
 `;
 
-const KEEPERS_INDEX = `
+export const KEEPERS_INDEX = `
   CREATE INDEX "planKeepersGroup" ON "planKeepers" ("sessionId", "callId", "label")
 `;
 
+/**
+ * The rows the window holds, as a table the plan reads the labels from and
+ * joins the keepers against.
+ *
+ * The window's rows live in a temporary table for the same reason the keepers
+ * do: the plan joins two sets by the call they belong to, and a set that only
+ * exists as a query has nothing to look a group up by.  The window's rows are
+ * also the only rows the plan may touch, so the labels the manifests are
+ * opened for are read from here.  A label no row of the window carries is not
+ * a label this plan has anything to say about: a manifest for it would be an
+ * empty file, and a plan bounded to a window must not fail because the ledger
+ * holds labels the window does not.
+ */
+export const WINDOW_TABLE = `
+  CREATE TEMP TABLE "planWindow" (
+    "id" TEXT, "idempotencyKey" TEXT, "label" TEXT, "keyRef" TEXT, "quantity" REAL,
+    "occurredAt" TEXT, "createdAt" TEXT, "projectId" TEXT, "environment" TEXT,
+    "sessionId" TEXT, "callId" TEXT, "hostName" TEXT, "instanceId" TEXT,
+    "collector" TEXT, "model" TEXT, "project" TEXT, "projectName" TEXT,
+    "projectNameAlias" TEXT
+  )
+`;
+
+const WINDOW_INSERT = `
+  INSERT INTO "planWindow"
+  SELECT${ROW_COLUMNS}
+  FROM "ExternalUsageEvent"
+  WHERE ${storedRowPredicateSql()}
+    AND json_extract("metadata", '$."session.id"') IS NOT NULL
+    AND json_extract("metadata", '$."call.id"') IS NOT NULL
+    AND "createdAt" >= ? AND "createdAt" < ?
+`;
+
+export const WINDOW_INDEX = `
+  CREATE INDEX "planWindowGroup" ON "planWindow" ("sessionId", "callId", "label")
+`;
+
 export const GROUP_QUERY = `
-WITH eligible AS (${ELIGIBLE_QUERY})
 SELECT
   e."id" AS id,
   e."idempotencyKey" AS idempotencyKey,
@@ -175,18 +211,17 @@ SELECT
   k."projectNameAlias" AS "keeperProjectNameAlias",
   k."projectId" AS "keeperProjectId",
   k."environment" AS "keeperEnvironment"
-FROM eligible e
-JOIN "planKeepers" k
+FROM "planWindow" e
+CROSS JOIN "planKeepers" k
   ON k."sessionId" = e."sessionId"
  AND k."callId" = e."callId"
  AND k."label" IS e."label"
-WHERE e."createdAt" >= ? AND e."createdAt" < ?
 ORDER BY e."createdAt", e."idempotencyKey"
 `;
 
-/** The labels the eligible rows carry, so the manifests can be opened first. */
-const LABEL_QUERY = `
-SELECT DISTINCT "label" AS label FROM "planKeepers" WHERE "label" IS NOT NULL
+/** The labels the window holds, so the manifests can be opened before the rows. */
+export const LABEL_QUERY = `
+SELECT DISTINCT "label" AS label FROM "planWindow" WHERE "label" IS NOT NULL
 `;
 
 /** The host and project metadata of one row, as the plan compares them. */
@@ -284,18 +319,22 @@ export function groupRows(rows) {
 }
 
 /**
- * Open the ledger read-only and prepare the keepers.
+ * Open the ledger read-only and prepare the keepers and the window's rows.
  *
- * The keepers are materialized into SQLite's temporary store, which is a
- * database of its own, so a connection that may not write the ledger can still
- * hold them.
+ * Both sets live in SQLite's temporary store, which is a database of its own,
+ * so a connection that may not write the ledger can still hold them.  The
+ * keepers are every group's newest row, whichever side of the window it was
+ * written on; the window's rows are the only rows the plan may touch.
  */
-function openLedger(databasePath) {
+function openLedger(databasePath, { since, until }) {
   const db = new DatabaseSync(databasePath, { readOnly: true, timeout: 60_000 });
   try {
     db.exec(KEEPERS_TABLE);
     db.exec(KEEPERS_INSERT);
     db.exec(KEEPERS_INDEX);
+    db.exec(WINDOW_TABLE);
+    db.prepare(WINDOW_INSERT).run(new Date(since).toISOString(), new Date(until).toISOString());
+    db.exec(WINDOW_INDEX);
     return db;
   } catch (error) {
     db.close();
@@ -334,7 +373,7 @@ async function main() {
   if (!databaseUrl) throw new Error("DATABASE_URL is required");
   const databasePath = parseSqliteDatabasePath(databaseUrl);
 
-  const db = openLedger(databasePath);
+  const db = openLedger(databasePath, { since, until });
   const labels = db
     .prepare(LABEL_QUERY)
     .all()
@@ -369,7 +408,7 @@ async function main() {
   const seenGroups = new Set();
   const rows = db
     .prepare(GROUP_QUERY)
-    .iterate(new Date(since).toISOString(), new Date(until).toISOString());
+    .iterate();
   try {
     for (const row of rows) {
       const groupKey = `${row.sessionId}\x00${row.callId}\x00${row.label}`;
