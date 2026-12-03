@@ -43,6 +43,12 @@ cover the outbox whose checkpoint is filed under the collector's state key, whic
 pruned, and the same outbox without the recorded key, which is still skipped and keeps
 its receipts.  The first of the two fails against the code before this change.
 
+The key is recorded on both paths the collector takes.  The pass that finds nothing to
+send knows the key because it writes the checkpoint, and the pass that finds events to
+send now carries it as well, because that pass is the one that writes the outbox's
+identity row.  An identity recorded without a key keeps the key that was already
+recorded, so neither pass can reset the other.
+
 ## The second way: a collector could write into the outbox as it was removed
 
 Jet raised this on the first review of #2124, and it is right: the sweep counted an
@@ -63,4 +69,27 @@ empty, and a collector writes into it at that moment.  Without the lock the out
 removed and the row goes with it; with it the outbox is left in place and the sweep
 reports why.
 
-The test file passes 26 assertions.
+## What the review found on top of that
+
+The review of this pull request left four findings open, and all four were real.
+
+The checkpoint key was carried only by the pass that finds nothing to send, so a
+collector whose passes always find events never recorded it at all, and the sweep kept
+reporting its outbox as `no-checkpoint`.  The key now travels with the identity on the
+path that writes the outbox, and an identity recorded without a key keeps the one that
+was already recorded.
+
+The checkpoint file was read without being validated, even though a watermark
+authorizes the deletion of receipts and the file is untrusted input.  It is now checked
+against a schema before any of its fields are read.
+
+The reclaim took the write lock with a bare `BEGIN IMMEDIATE`, whose wait is capped by
+the connection's short busy timeout, so a collector write that ran longer than that
+failed the outbox rather than being waited for.  The reclaim now retries a busy
+database, and the outbox's schema is checked with reads before it is changed, so a
+maintenance job no longer needs the write lock merely to open an outbox.  The busy check
+lives in the bridge, where the collector and the maintenance job can both reach it.
+
+The test file passes 29 assertions.  The three new ones cover an identity that keeps
+its recorded key, a checkpoint file of the wrong shape, and the reclaim waiting for a
+collector's write instead of failing the outbox.
