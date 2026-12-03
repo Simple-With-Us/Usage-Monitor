@@ -42,8 +42,14 @@ async function main() {
   // right answer: the cleanup is resumable, and every shard it has already
   // applied has a receipt, so a failure over a lock that lasts a few seconds
   // throws away an hour of work for no reason.
-  operation("configure-busy-timeout");
-  await prisma.$queryRaw`PRAGMA busy_timeout = 120000`;
+  try {
+    await prisma.$queryRaw`PRAGMA busy_timeout = 120000`;
+  } catch {
+    // A client that cannot set the timeout still runs.  The lock wait then
+    // falls back to the driver's default and a busy database is reported as
+    // the busy database it is, rather than the cleanup failing for a reason of
+    // its own.
+  }
   let primaryFailed = false;
   try {
     if (args.includes("--litestream-wal-owner-verified")) { operation("configure-wal"); await prisma.$queryRaw`PRAGMA wal_autocheckpoint = 0`; }
