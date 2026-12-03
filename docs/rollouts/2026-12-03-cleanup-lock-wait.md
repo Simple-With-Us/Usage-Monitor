@@ -49,3 +49,19 @@ cannot quietly become shorter than the lock wait it allows for.
 Nothing about what is deleted.  The plan is the reviewed plan, every shard's digest is
 checked, every row is re-read and compared with its fingerprint before it is removed, and
 the backup is verified before the first shard.  Only the patience changed.
+
+## What the run did
+
+With the wait and the pause in place the cleanup finished and verified itself: 448,977
+rows deleted across 4,490 shards, every shard with a receipt, zero candidates left,
+zero keeper checks failed, and a tombstone for every removed row.
+
+The ledger says the same thing from the other side.  Grouping the Claude Code rows on the
+transcript's session id, the message id inside it and the label, and counting the groups
+that span two collector instances: **zero**, where there were 447,209.  The row counts
+per day are the distinct counts exactly: November 29 holds 11,165 rows and November 30
+holds 18,288, where the ledger held 22,316 and 36,564.
+
+The application kept working throughout: its scheduler tick stopped failing once the
+cleanup waited and yielded, and the cleanup ran to the end without a single busy
+database.
