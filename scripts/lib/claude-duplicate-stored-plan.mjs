@@ -34,6 +34,36 @@ function mergeHostProofs(proofs) {
   return { normalized, skipped };
 }
 
+/**
+ * The metadata keys that name which collector instance stored a row.
+ *
+ * The host dimension is what separates two copies of one call stored by two
+ * different collector instances, so a pair of rows that differ here is a
+ * cross-host pair and a pair that agrees here is not.
+ */
+export const HOST_KEYS = ["host.name", "_producerInstanceId"];
+
+/** The metadata keys that name which project a row belongs to. */
+export const PROJECT_KEYS = ["project", "project.name", "projectName"];
+
+/**
+ * Whether a candidate and its keeper are the same call stored by two
+ * collector instances.
+ *
+ * A within-transcript pair is two copies of one call stored by one instance, so
+ * every key must agree.  A cross-host pair is the same call stored by two
+ * instances, so the host keys must differ and the project keys must agree: a
+ * pair that disagreed on the project would be two different calls that happen
+ * to share a session and a message id.
+ */
+export function sameGroupKeys(row, keeper, proof = {}) {
+  if (!row || !keeper) return false;
+  const agree = (keys) => keys.every((key) => row.metadata?.[key] === keeper.metadata?.[key]);
+  const differ = (keys) => keys.some((key) => row.metadata?.[key] !== keeper.metadata?.[key]);
+  if (proof.crossHost) return differ(HOST_KEYS) && agree(PROJECT_KEYS);
+  return agree([...HOST_KEYS, ...PROJECT_KEYS]);
+}
+
 function matches(row, proof, keeper = false) {
   return row && row.sourceApp === "claude-code" && row.provider === "anthropic" &&
     row.service === "claude-code" && row.metricType === "usage" && row.unit === "token" &&
@@ -80,8 +110,7 @@ export async function buildStoredClaudeDuplicatePlan(client, proofs, { onProgres
       if (!keeper) { skipped.keeperAbsent++; continue; }
       if (!matches(row, proof) || !matches(keeper, proof, true) ||
         row.projectId !== keeper.projectId || row.environment !== keeper.environment ||
-        ["host.name", "project", "project.name", "projectName", "_producerInstanceId"].some((key) =>
-          row.metadata?.[key] !== keeper.metadata?.[key])) { skipped.mismatch++; continue; }
+        !sameGroupKeys(row, keeper, proof)) { skipped.mismatch++; continue; }
       approved.push({ proof, row, keeper, rowFingerprint: fingerprint(row), keeperFingerprint: fingerprint(keeper) });
     }
     if ((offset + 200) % 1000 === 0 || offset + 200 >= proofs.length) {
