@@ -137,12 +137,12 @@ async function openOutbox(root, { create = true } = {}) {
   return db;
 }
 
-export async function flushCollectorSentry({ producerId, producerInstanceId, dryRun, log = console.log }) {
+export async function flushCollectorSentry({ producerId, producerInstanceId, checkpointKey, dryRun, log = console.log }) {
   if (dryRun) return;
   try {
     const config = collectorSentryConfig(process.env, producerId);
     if (!config) return;
-    const root = await enqueueCollectorSentry([], { producerId, producerInstanceId: producerInstanceId || process.env.USAGE_MACHINE_ID?.trim() || hostname() }, config);
+    const root = await enqueueCollectorSentry([], { producerId, producerInstanceId: producerInstanceId || process.env.USAGE_MACHINE_ID?.trim() || hostname(), checkpointKey }, config);
     const result = await drainCollectorSentry(root, config);
     if (result.pending) log("WARNING: collector Sentry delivery pending in durable outbox");
     if (result.quarantined) log(`WARNING: ${result.quarantined} collector Sentry event(s) quarantined in durable outbox`);
@@ -200,6 +200,12 @@ export async function recordCollectorSentryIdentity(root, identity) {
       JSON.stringify({
         producerId: identity.producerId,
         producerInstanceId: identity.producerInstanceId || hostname(),
+        // The collector's checkpoint is named after its STATE KEY, which is not
+        // always the producer id: the minimax collector checkpoints under
+        // "minimax-runtime" while its outbox belongs to "minimax-code".  A
+        // maintenance job needs to know which checkpoint governs this outbox,
+        // and the collector is the only side that knows both.
+        checkpointKey: identity.checkpointKey || null,
       }),
     );
   } finally {
@@ -237,6 +243,7 @@ const OutboxIdentity = z
   .object({
     producerId: z.string().min(1),
     producerInstanceId: z.string().min(1).nullish(),
+    checkpointKey: z.string().min(1).nullish(),
   })
   .passthrough();
 
@@ -263,6 +270,7 @@ export async function readCollectorSentryIdentity(root) {
     return {
       producerId: parsed.data.producerId,
       producerInstanceId: parsed.data.producerInstanceId ?? null,
+      checkpointKey: parsed.data.checkpointKey ?? null,
     };
   } catch {
     return null;

@@ -517,5 +517,44 @@ await test("an orphan threshold that does not make sense stops the sweep", async
   }
 });
 
+await test("a checkpoint named by the collector's state key governs its outbox", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    // The minimax collector checkpoints under "minimax-runtime" while its
+    // outbox belongs to the producer "minimax-code", so the outbox records the
+    // key it checkpoints under and the sweep finds the checkpoint by that key.
+    const root = writeOutbox(stateRoot, "producer-state-key", { sent: 6, daysAgo: 400 });
+    await recordCollectorSentryIdentity(root, {
+      producerId: "minimax-code",
+      checkpointKey: "minimax-runtime",
+    });
+    writeCheckpoint(checkpointRoot, "minimax-runtime");
+    const summary = await pruneCollectorSentryOutboxes({ stateRoot, checkpointRoot, log: () => {} });
+    assert.equal(summary.skipped.length, 0, "the outbox is not skipped for want of a checkpoint");
+    assert.equal(summary.outboxes, 1, "it is swept");
+    assert.equal(summary.pruned, 6, "and its receipts are pruned against that checkpoint");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+await test("an outbox whose checkpoint cannot be found is still skipped", async () => {
+  const { base, stateRoot, checkpointRoot } = scratch();
+  try {
+    // Without the recorded key there is no way to tell which checkpoint
+    // governs the outbox, and a watermark from another collector must never
+    // authorize the deletion of these receipts.
+    const root = writeOutbox(stateRoot, "producer-unknown-key", { sent: 6, daysAgo: 400 });
+    await recordCollectorSentryIdentity(root, { producerId: "minimax-code" });
+    writeCheckpoint(checkpointRoot, "minimax-runtime");
+    const summary = await pruneCollectorSentryOutboxes({ stateRoot, checkpointRoot, log: () => {} });
+    assert.equal(summary.skipped.length, 1, "the outbox is skipped");
+    assert.equal(summary.skipped[0].reason, "no-checkpoint");
+    assert.equal(countEvents(root), 6, "and its receipts are left alone");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
 console.log(`${passes} passed, ${failures} failed`);
 if (failures) process.exit(1);

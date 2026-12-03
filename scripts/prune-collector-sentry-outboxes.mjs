@@ -72,7 +72,16 @@ const PRUNE_BACKOFF_MS = 250;
  * producer id must match, and a watermark dated in the future is a skewed
  * clock rather than a watermark.
  */
-export async function readCollectorCheckpoint(producerId, checkpointRoot, now = Date.now()) {
+export async function readCollectorCheckpoint(producerId, checkpointRoot, now = Date.now(), checkpointKey = null) {
+  // The collector records the key of the checkpoint that governs its outbox
+  // when the two names differ, and the checkpoint file is the one named after
+  // that key.  The file has to agree with the key it is named after, because a
+  // watermark authorizes the deletion of receipts.
+  if (checkpointKey) {
+    const parsed = await readCheckpointFile(join(checkpointRoot, `${sanitizeCheckpointKey(checkpointKey)}.json`));
+    if (!parsed || parsed.version !== 1 || parsed.producerId !== checkpointKey) return null;
+    return usableWatermark(parsed, now);
+  }
   let names;
   try {
     names = await readdir(checkpointRoot);
@@ -81,20 +90,35 @@ export async function readCollectorCheckpoint(producerId, checkpointRoot, now = 
   }
   for (const name of names) {
     if (!name.endsWith(".json")) continue;
-    let parsed;
-    try {
-      parsed = JSON.parse(await readFile(join(checkpointRoot, name), "utf8"));
-    } catch {
-      continue;
-    }
-    if (parsed?.version !== 1 || parsed?.producerId !== producerId) continue;
-    const successfulThrough = parsed.successfulThrough;
-    if (typeof successfulThrough !== "string" || !successfulThrough) continue;
-    const when = new Date(successfulThrough).getTime();
-    if (!Number.isFinite(when) || when > now) continue;
-    return successfulThrough;
+    const parsed = await readCheckpointFile(join(checkpointRoot, name));
+    if (!parsed || parsed.version !== 1 || parsed.producerId !== producerId) continue;
+    const watermark = usableWatermark(parsed, now);
+    if (watermark) return watermark;
   }
   return null;
+}
+
+/** The checkpoint key as a file name, the way the collector names its state. */
+function sanitizeCheckpointKey(key) {
+  return String(key).replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+/** One checkpoint file, or null when it cannot be read or parsed. */
+async function readCheckpointFile(path) {
+  try {
+    return JSON.parse(await readFile(path, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/** The watermark of a checkpoint, when it is one this job may act on. */
+function usableWatermark(parsed, now) {
+  const successfulThrough = parsed?.successfulThrough;
+  if (typeof successfulThrough !== "string" || !successfulThrough) return null;
+  const when = new Date(successfulThrough).getTime();
+  if (!Number.isFinite(when) || when > now) return null;
+  return successfulThrough;
 }
 
 /**
@@ -221,7 +245,12 @@ async function sweepOutbox(name, summary, options) {
     summary.skipped.push({ outbox: name, reason: "producer-unknown" });
     return;
   }
-  const successfulThrough = await readCollectorCheckpoint(producerId, checkpointRoot, now);
+  const successfulThrough = await readCollectorCheckpoint(
+    producerId,
+    checkpointRoot,
+    now,
+    identity?.checkpointKey ?? null,
+  );
   if (!successfulThrough) {
     // A missing checkpoint means no receipt may be deleted.  It does not mean
     // the outbox can never be reclaimed: an empty outbox whose instance is gone
