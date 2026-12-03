@@ -22,6 +22,12 @@
 # it also repoints the Antigravity CLI statusLine hook.  Re-run this script
 # after merging collector changes to refresh the copy.
 #
+# --plists also renders the injector-driven collector LaunchAgents (the ones
+# whose templates run collector-injector.mjs, today ZCode and Kimi) from
+# their repo templates via render-collector-plist.sh, with the injector mode
+# read out of the injector source (UM-1691): an installed plist is a build
+# artifact of the installer, not a hand edit, so its mode cannot drift.
+#
 # --plists also runs the subscription-quota LaunchAgent through
 # run-subscription-quota-collector.sh, which reads the Claude Code OAuth
 # credential from the login Keychain and passes it to the collector (UM-1616).
@@ -90,6 +96,30 @@ for plist in "$AGENTS_DIR"/com.jays.*collector.plist; do
   launchctl bootout "gui/$UID_N/$label" 2>/dev/null || true
   launchctl bootstrap "gui/$UID_N" "$plist"
   echo "repointed + reloaded $label"
+done
+
+# Render the injector-driven collector LaunchAgents from their templates
+# (UM-1691).  Hand-edited installed plists drifted once already: their
+# injector mode said "machine-identity" while collector-injector.mjs accepts
+# only the mode render-collector-plist.sh reads out of its source, so the
+# ZCode and Kimi collectors failed every run.  Rendering from the template
+# makes the installed plist a build artifact, not a hand edit.  Only agents
+# that are already installed are rendered; the render preserves the operator
+# values (node path, custody file, hub endpoint) from the installed plist
+# and refuses loudly when it cannot, which aborts this installer.
+for template in "$SRC"/scripts/com.jays.*.plist.example; do
+  [[ -f "$template" ]] || continue
+  grep -q 'collector-injector\.mjs' "$template" || continue
+  label="$(basename "$template" .plist.example)"
+  plist="$AGENTS_DIR/$label.plist"
+  [[ -f "$plist" ]] || continue
+  rendered="$("$SRC/scripts/render-collector-plist.sh" "$template" "$plist" "$DEST")"
+  echo "$label: $rendered"
+  if [[ "$rendered" == rendered* ]]; then
+    launchctl bootout "gui/$UID_N/$label" 2>/dev/null || true
+    launchctl bootstrap "gui/$UID_N" "$plist"
+    echo "reloaded $label"
+  fi
 done
 
 # The collectors that refuse to guess an ingest endpoint (UM-1636/UM-1637)
