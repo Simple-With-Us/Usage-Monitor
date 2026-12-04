@@ -12,7 +12,7 @@
   <key>EnvironmentVariables</key>
   <dict>
     <key>ANTIGRAVITY_STATUSLINE_INGEST_TOKEN</key>
-    <string>REPLACE_WITH_SCOPED_STATUSLINE_TOKEN</string>
+    <string></string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
