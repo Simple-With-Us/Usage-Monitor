@@ -87,6 +87,9 @@
       "matchDepNames": [
         "effect"
       ],
+      "matchUpdateTypes": [
+        "major"
+      ],
       "enabled": false
     }
   ],
