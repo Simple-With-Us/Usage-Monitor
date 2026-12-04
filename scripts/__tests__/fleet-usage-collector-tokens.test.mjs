@@ -47,6 +47,8 @@ describe("fleet collector scoped tokens", () => {
     const plist = readFileSync(new URL("../com.jays.antigravity-session-collector.plist.example", import.meta.url), "utf8");
     expect(plist).toContain("<key>ANTIGRAVITY_STATUSLINE_INGEST_TOKEN</key>");
     expect(plist).not.toContain("<key>ANTIGRAVITY_INGEST_TOKEN</key>");
+    expect(plist).not.toContain("REPLACE_WITH_SCOPED_STATUSLINE_TOKEN");
+    expect(plist).toContain("<string></string>");
   });
 
   it("never offers the antigravity-cli token to the status-line collector", () => {
