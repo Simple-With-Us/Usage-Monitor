@@ -233,6 +233,39 @@ stop_replica_heartbeat() {
   REPLICA_HEARTBEAT_PID=""
 }
 
+# Keep one idle read-only connection open from here until the container dies
+# so the node startup scripts below are never the last READ-WRITE connection to
+# close prod.db.  The last read-write closer checkpoints and deletes/resets the
+# WAL, and Litestream then writes a full-database snapshot L0 (~4 GB) on its
+# next start ("wal truncated by another process").  See
+# scripts/sqlite-wal-guard.mjs and docs/litestream.md.  The guard is never
+# stopped: after `exec litestream` it stays a child of Litestream and is
+# SIGKILLed with the container.  It runs without NODE_OPTIONS (no dd-trace
+# preload) and with stdio on /dev/null so it cannot hold a log pipe open.
+start_sqlite_wal_guard() {
+  if [[ "${litestream_enabled}" != "true" || ! -f "${DB_PATH}" ]]; then
+    return 0
+  fi
+  local ready_file
+  ready_file="$(mktemp /tmp/um-sqlite-wal-guard-ready.XXXXXX)"
+  rm -f "${ready_file}"
+  env -u NODE_OPTIONS node "${REPO_ROOT}/scripts/sqlite-wal-guard.mjs" "${DB_PATH}" "${ready_file}" \
+    </dev/null >/dev/null 2>&1 &
+  SQLITE_WAL_GUARD_PID=$!
+  local waited=0
+  while [[ ! -f "${ready_file}" ]] && kill -0 "${SQLITE_WAL_GUARD_PID}" 2>/dev/null && (( waited < 100 )); do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  if [[ -f "${ready_file}" ]]; then
+    log "sqlite WAL guard started pid=${SQLITE_WAL_GUARD_PID}."
+  else
+    log "WARNING: sqlite WAL guard did not become ready; the next Litestream start may write a full snapshot."
+  fi
+  rm -f "${ready_file}"
+}
+start_sqlite_wal_guard
+
 log "Disk space on /data before backup:"
 df -h /data || true
 du -sh /data/.* 2>/dev/null || true
