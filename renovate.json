@@ -78,6 +78,19 @@
         "tool-constraint"
       ],
       "enabled": false
+    },
+    {
+      "description": "Effect is not a direct dependency of this app; it is only an npm override, and the nested @prisma/config override must stay on Effect v3.  Forcing Effect v4 (Renovate PR #2108) breaks Prisma 7.10.1 config loading: CI verify, build and smoke all failed at `prisma generate` with 'Failed to load config file ... TypeError: Cannot read properties of undefined (reading right)', an Effect v3 internal that @prisma/config still uses.  No file in src/ or scripts/ imports effect.  Re-enable only when a Prisma release ships @prisma/config built on Effect v4; the migration is tracked by this rule and the #2108 close-out comment.",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchDepNames": [
+        "effect"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
     }
   ],
   "vulnerabilityAlerts": {
