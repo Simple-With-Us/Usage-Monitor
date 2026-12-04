@@ -6,6 +6,7 @@ const config = {
       "scripts/__tests__/muse-code-usage-collector.test.mjs",
       "scripts/__tests__/resolve-collector-token.test.mjs",
       "scripts/__tests__/transfer-muse-code-access-token-to-infisical.test.mjs",
+      "scripts/__tests__/fleet-usage-collector-tokens.test.mjs",
     ],
   },
 };

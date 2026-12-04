@@ -40,7 +40,7 @@ Live producers are the `sourceApp` values the production database received in th
 | `minimax-code` | Quota collector's MiniMax batch (and on-demand `minimax-usage-collector.mjs`) | `MINIMAX_INGEST_TOKEN` in `~/.secrets/global-api-keys` | Shared |
 | `deepseek-dsh` | On-demand `deepseek-usage-collector.mjs` | `DEEPSEEK_INGEST_TOKEN` in `~/.secrets/global-api-keys` | Shared |
 | `antigravity-cli` | `com.jays.antigravity-usage-collector` | `ANTIGRAVITY_INGEST_TOKEN` in `~/.secrets/global-api-keys` | Already scoped |
-| `antigravity-statusline` | `com.jays.antigravity-session-collector` | `ANTIGRAVITY_STATUSLINE_INGEST_TOKEN` in `~/.secrets/global-api-keys` (the plist also pins it under the older `ANTIGRAVITY_INGEST_TOKEN` name, which pre-change code reads) | Scoped by board row `078333b0` |
+| `antigravity-statusline` | `com.jays.antigravity-session-collector` | `ANTIGRAVITY_STATUSLINE_INGEST_TOKEN` in `~/.secrets/global-api-keys` (the live plist still pins the same value under the older `ANTIGRAVITY_INGEST_TOKEN` name, which current code never reads — the plist entry must be renamed to `ANTIGRAVITY_STATUSLINE_INGEST_TOKEN` before `USAGE_INGEST_REQUIRE_SCOPED_TOKENS=true` is set, or this collector silently loses its token; UM-1508) | Scoped by board row `078333b0` |
 | `mac-host` | `com.jays.mac-server-watchdog` heartbeat | `MAC_HEARTBEAT_INGEST_TOKEN` in `~/.secrets/global-api-keys` | Shared |
 | `codecaps` | CodeCaps menu bar app (Mac) | macOS Keychain, entered in the app's settings | Shared (owner must paste) |
 | `botfleet` | BotFleet harness on the Mac | `~/.botfleet/config.json` `usage.ingestToken` and BotFleet Infisical `USAGE_MONITOR_INGEST_TOKEN` | Shared |
@@ -77,6 +77,6 @@ Not done, so `USAGE_INGEST_REQUIRE_SCOPED_TOKENS` stays unset (off):
 - The Mac LaunchAgents run scripts from `~/Code/Usage-Monitor`, which still has pre-#1533 code.  The quota collector and heartbeat watchdog only pick up their scoped names once that checkout reaches `main`.
 - Running Claude Code sessions keep the old metrics header until they restart; their OTLP exports get `401` until then.
 
-To finish: after the items above, set `USAGE_INGEST_REQUIRE_SCOPED_TOKENS=true` in Usage Monitor Infisical, restart the container, and prove that an unscoped token gets `401` while each producer keeps landing.
+To finish: after the items above, rename the `ANTIGRAVITY_INGEST_TOKEN` entry in the live `com.jays.antigravity-session-collector` plist on the Mac to `ANTIGRAVITY_STATUSLINE_INGEST_TOKEN` (the only plist-pinned name the collector reads; UM-1508), then set `USAGE_INGEST_REQUIRE_SCOPED_TOKENS=true` in Usage Monitor Infisical, restart the container, and prove that an unscoped token gets `401` while each producer keeps landing.
 
 Side effects of verification: two synthetic production rows were written by probes and left in place for the owner to decide on.  One is a heartbeat row `342d8fbe-c18a-4730-ae93-5127d8f3c73e` (superseded by the next real heartbeat).  The other is a `scope-probe-other` / `scope-probe` usage row `6785e638-c611-4586-9881-a36418413d1c` (quantity 1, no cost).

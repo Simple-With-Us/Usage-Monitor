@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import { STATUSLINE_TOKEN_ENV_NAMES } from "../antigravity-session-collector.mjs";
@@ -39,6 +41,14 @@ describe("fleet collector scoped tokens", () => {
     ];
     const first = producers.map((p) => fleetTokenEnvNames(p)[0]);
     expect(new Set(first).size).toBe(producers.length);
+  });
+
+  it("pins the status-line token in the checked-in plist template under the name the collector reads", () => {
+    const plist = readFileSync(new URL("../com.jays.antigravity-session-collector.plist.example", import.meta.url), "utf8");
+    expect(plist).toContain("<key>ANTIGRAVITY_STATUSLINE_INGEST_TOKEN</key>");
+    expect(plist).not.toContain("<key>ANTIGRAVITY_INGEST_TOKEN</key>");
+    expect(plist).not.toContain("REPLACE_WITH_SCOPED_STATUSLINE_TOKEN");
+    expect(plist).toContain("<string></string>");
   });
 
   it("never offers the antigravity-cli token to the status-line collector", () => {
