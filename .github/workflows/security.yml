@@ -105,8 +105,8 @@ jobs:
           EVENT: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
-          PUSH_BEFORE: ${{ github.before }}
-          PUSH_AFTER: ${{ github.after }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
         run: |
           set -euo pipefail
           gitleaks version
@@ -127,6 +127,10 @@ jobs:
               range=""
               ;;
           esac
+
+          if [ "$EVENT" = "push" ] && [ -z "$range" ]; then
+            echo "::warning::gitleaks is scanning FULL HISTORY on a push instead of the changed commit range. The before/after SHAs were empty, all-zero or unreachable (a branch deletion or a force-push) - check that PUSH_BEFORE/PUSH_AFTER use github.event.before / github.event.after, not github.before / github.after (those are not github-context properties, so they expand to empty and silently blind the scanner to new leaks)."
+          fi
 
           report="${RUNNER_TEMP:-/tmp}/gitleaks-report.json"
           rm -f "$report"
