@@ -23,9 +23,11 @@ function candidate(
     isExhausted: partial.isExhausted ?? false,
     resetAt: partial.resetAt ?? null,
     reportedAt: partial.reportedAt,
+    confirmedAt: partial.confirmedAt ?? null,
     freshness: partial.freshness ?? "fresh",
     kindRank: partial.kindRank ?? 1,
     reportedMs: Date.parse(partial.reportedAt),
+    freshnessAt: partial.freshnessAt ?? partial.reportedAt,
   };
 }
 
@@ -39,6 +41,7 @@ function claudeEvent(
     credits: partial.credits ?? 70,
     limit: 100,
     occurredAt: partial.occurredAt,
+    ...(partial.confirmedAt ? { confirmedAt: partial.confirmedAt } : {}),
     metadata: partial.metadata ?? {},
   };
 }
@@ -300,5 +303,104 @@ describe("buildQuotaGroups", () => {
       NOW,
     );
     expect(groups.find((group) => group.provider === "anthropic")?.windows ?? []).toHaveLength(0);
+  });
+
+  it("judges freshness by a confirmation without moving the measurement time", () => {
+    // Measured three hours ago (stale on its own), re-observed unchanged
+    // ten minutes ago: the reading is fresh, but reportedAt still shows
+    // when the measurement was taken and confirmedAt shows the distinction.
+    const groups = buildQuotaGroups(
+      [
+        claudeEvent({
+          occurredAt: "2026-10-12T09:00:00.000Z",
+          confirmedAt: "2026-10-12T11:50:00.000Z",
+          credits: 29,
+          metadata: {
+            bucketId: "anthropic:seven_day",
+            quotaWindow: "weekly",
+            source: "subscription-status-cli",
+            resetAt: "2026-10-15T00:00:00.000Z",
+          },
+        }),
+      ],
+      NOW,
+    );
+    const windows = groups.find((group) => group.provider === "anthropic")?.windows ?? [];
+    expect(windows).toHaveLength(1);
+    expect(windows[0]?.primary.freshness).toBe("fresh");
+    expect(windows[0]?.primary.reportedAt).toBe("2026-10-12T09:00:00.000Z");
+    expect(windows[0]?.primary.confirmedAt).toBe("2026-10-12T11:50:00.000Z");
+    expect(windows[0]?.primary.remainingPercent).toBe(29);
+  });
+
+  it("ignores a confirmation older than the measurement itself", () => {
+    const groups = buildQuotaGroups(
+      [
+        claudeEvent({
+          occurredAt: "2026-10-12T09:00:00.000Z",
+          confirmedAt: "2026-10-12T08:00:00.000Z",
+          credits: 29,
+          metadata: {
+            bucketId: "anthropic:seven_day",
+            quotaWindow: "weekly",
+            source: "subscription-status-cli",
+            resetAt: "2026-10-15T00:00:00.000Z",
+          },
+        }),
+      ],
+      NOW,
+    );
+    const windows = groups.find((group) => group.provider === "anthropic")?.windows ?? [];
+    expect(windows).toHaveLength(1);
+    expect(windows[0]?.primary.freshness).toBe("stale");
+    expect(windows[0]?.primary.confirmedAt).toBeNull();
+  });
+
+  it("keeps a confirmed window visible past the age expiry its measurement alone would hit", () => {
+    // Three days old with a passed reset would expire unconfirmed; a
+    // confirmation ten minutes ago (the producer re-observed the same
+    // values, reset included) keeps it current instead.
+    const groups = buildQuotaGroups(
+      [
+        claudeEvent({
+          occurredAt: "2026-10-09T12:00:00.000Z",
+          confirmedAt: "2026-10-12T11:50:00.000Z",
+          credits: 64,
+          label: "weekly",
+          metadata: {
+            bucketId: "weekly",
+            quotaWindow: "weekly",
+            source: "api.meta.ai",
+            resetAt: "2026-10-10T00:00:00.000Z",
+          },
+        }),
+      ],
+      NOW,
+    );
+    const windows = groups.find((group) => group.provider === "anthropic")?.windows ?? [];
+    expect(windows).toHaveLength(1);
+    expect(windows[0]?.primary.freshness).toBe("fresh");
+  });
+});
+
+describe("pickPrimarySource with confirmations", () => {
+  const nowMs = NOW.getTime();
+
+  it("treats a confirmed-old candidate as fresh without changing its measurement order", () => {
+    const chosen = pickPrimarySource(
+      [
+        candidate({
+          source: "codecaps",
+          reportedAt: "2026-10-12T09:00:00.000Z",
+          confirmedAt: "2026-10-12T11:50:00.000Z",
+          freshnessAt: "2026-10-12T11:50:00.000Z",
+          freshness: "stale",
+          kindRank: 3,
+        }),
+      ],
+      nowMs,
+    );
+    expect(chosen?.source).toBe("codecaps");
+    expect(chosen?.reportedAt).toBe("2026-10-12T09:00:00.000Z");
   });
 });

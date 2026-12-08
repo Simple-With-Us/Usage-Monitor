@@ -28,7 +28,12 @@ vi.mock("@sentry/nextjs", () => ({
   captureException: mocks.captureException,
 }));
 
-import { loadLatestQuotaWindowEvents } from "../quota-events-loader";
+import {
+  attachQuotaConfirmations,
+  isQuotaConfirmation,
+  loadLatestQuotaWindowEvents,
+} from "../quota-events-loader";
+import type { QuotaEventLike } from "../quota-windows";
 
 describe("loadLatestQuotaWindowEvents", () => {
   beforeEach(() => {
@@ -258,5 +263,170 @@ describe("loadLatestQuotaWindowEvents", () => {
 
     expect(mocks.findMany).toHaveBeenCalledOnce();
     errorSpy.mockRestore();
+  });
+
+  it("never lets a confirmation row evict the measurement it names (window query)", async () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec(`CREATE TABLE ExternalUsageEvent (
+      id TEXT, provider TEXT, service TEXT, sourceApp TEXT, label TEXT,
+      credits REAL, "limit" REAL, occurredAt INTEGER, createdAt INTEGER,
+      metadata TEXT, metricType TEXT
+    )`);
+    const insert = db.prepare(`INSERT INTO ExternalUsageEvent VALUES (?, 'muse', 'muse-cli',
+      'muse-collector', ?, ?, 100, ?, ?, ?, 'quota')`);
+    const measurementMeta = JSON.stringify({
+      bucketId: "muse:free-weekly",
+      resetAt: "2026-12-10T01:18:00.000Z",
+      planType: "Power",
+      reportedAt: "2026-10-03T12:00:00.000Z",
+    });
+    const confirmationMeta = JSON.stringify({
+      bucketId: "muse:free-weekly",
+      confirmation: true,
+      confirmedCredits: 29,
+      confirmedResetAt: "2026-12-10T01:18:00.000Z",
+      confirmedPlanType: "Power",
+    });
+    // Measurement at t=2000; a NEWER confirmation at t=5000 must attach as
+    // confirmedAt, not replace the measurement row.
+    insert.run("measure", "Free weekly limit", 29, 2000, 2000, measurementMeta);
+    insert.run("confirm", "Free weekly limit", null, 5000, 5000, confirmationMeta);
+    mocks.queryRaw.mockImplementation((query) => db.prepare(query.sql).all(0));
+    try {
+      const rows = await loadLatestQuotaWindowEvents(new Date(0));
+      expect(rows).toHaveLength(1);
+      expect(rows[0].credits).toBe(29);
+      expect(new Date(rows[0].occurredAt).getTime()).toBe(2000);
+      expect(rows[0].confirmedAt).toBe(new Date(5000).toISOString());
+    } finally {
+      db.close();
+    }
+  });
+
+  it("never lets a confirmation row evict the measurement it names (fallback)", async () => {
+    mocks.queryRaw.mockRejectedValue(new Error("sqlite busy"));
+    mocks.findMany.mockResolvedValue([
+      {
+        id: "confirm", occurredAt: new Date(5000), createdAt: new Date(5000),
+        provider: "muse", service: "muse-cli", sourceApp: "muse-collector",
+        label: "Free weekly limit", credits: null, limit: 100,
+        metadata: {
+          bucketId: "muse:free-weekly",
+          confirmation: true,
+          confirmedCredits: 29,
+          confirmedResetAt: "2026-12-10T01:18:00.000Z",
+          confirmedPlanType: "Power",
+        },
+      },
+      {
+        id: "measure", occurredAt: new Date(2000), createdAt: new Date(2000),
+        provider: "muse", service: "muse-cli", sourceApp: "muse-collector",
+        label: "Free weekly limit", credits: 29, limit: 100,
+        metadata: {
+          bucketId: "muse:free-weekly",
+          resetAt: "2026-12-10T01:18:00.000Z",
+          planType: "Power",
+        },
+      },
+    ]);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const rows = await loadLatestQuotaWindowEvents(new Date(0));
+      expect(rows).toHaveLength(1);
+      expect(rows[0].credits).toBe(29);
+      expect(rows[0].confirmedAt).toBe(new Date(5000).toISOString());
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+});
+
+describe("attachQuotaConfirmations", () => {
+  const measurement: QuotaEventLike = {
+    provider: "muse",
+    label: "Free weekly limit",
+    credits: 29,
+    limit: 100,
+    occurredAt: new Date(2000),
+    metadata: {
+      bucketId: "muse:free-weekly",
+      resetAt: "2026-12-10T01:18:00.000Z",
+      planType: "Power",
+    },
+  };
+  const confirmation = (overrides: Partial<QuotaEventLike> = {}): QuotaEventLike => ({
+    provider: "muse",
+    label: "Free weekly limit",
+    credits: null,
+    limit: 100,
+    occurredAt: new Date(5000),
+    metadata: {
+      bucketId: "muse:free-weekly",
+      confirmation: true,
+      confirmedCredits: 29,
+      confirmedResetAt: "2026-12-10T01:18:00.000Z",
+      confirmedPlanType: "Power",
+    },
+    ...overrides,
+  });
+
+  it("stamps confirmedAt on the measurement it names, leaving its time and values untouched", () => {
+    const rows = attachQuotaConfirmations([{ ...measurement }], [confirmation()]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].confirmedAt).toBe(new Date(5000).toISOString());
+    expect(rows[0].credits).toBe(29);
+    expect(new Date(rows[0].occurredAt).getTime()).toBe(2000);
+  });
+
+  it("does not attach when the confirmed values differ from the stored measurement", () => {
+    const rows = attachQuotaConfirmations(
+      [{ ...measurement }],
+      [
+        confirmation({
+          metadata: {
+            bucketId: "muse:free-weekly",
+            confirmation: true,
+            confirmedCredits: 30,
+            confirmedResetAt: "2026-12-10T01:18:00.000Z",
+            confirmedPlanType: "Power",
+          },
+        }),
+      ],
+    );
+    expect(rows[0].confirmedAt).toBeUndefined();
+  });
+
+  it("does not attach a confirmation recorded before the measurement", () => {
+    const rows = attachQuotaConfirmations(
+      [{ ...measurement }],
+      [confirmation({ occurredAt: new Date(1000) })],
+    );
+    expect(rows[0].confirmedAt).toBeUndefined();
+  });
+
+  it("does not attach across partitions", () => {
+    const rows = attachQuotaConfirmations(
+      [{ ...measurement }],
+      [
+        confirmation({
+          metadata: {
+            bucketId: "muse:additional-tokens",
+            confirmation: true,
+            confirmedCredits: 29,
+            confirmedResetAt: "2026-12-10T01:18:00.000Z",
+            confirmedPlanType: "Power",
+          },
+        }),
+      ],
+    );
+    expect(rows[0].confirmedAt).toBeUndefined();
+  });
+
+  it("recognises confirmation flags in object and JSON-text metadata", () => {
+    expect(isQuotaConfirmation({ confirmation: true })).toBe(true);
+    expect(isQuotaConfirmation(JSON.stringify({ confirmation: true }))).toBe(true);
+    expect(isQuotaConfirmation({ confirmation: false })).toBe(false);
+    expect(isQuotaConfirmation({})).toBe(false);
+    expect(isQuotaConfirmation(null)).toBe(false);
   });
 });

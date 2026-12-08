@@ -25,6 +25,7 @@ export const quotaSourceReadingSchema = z.object({
   isExhausted: z.boolean(),
   resetAt: z.string().nullable(),
   reportedAt: z.string(),
+  confirmedAt: z.string().nullable().optional(),
   freshness: quotaSourceFreshnessSchema,
   detail: z.string().nullable().optional(),
 });

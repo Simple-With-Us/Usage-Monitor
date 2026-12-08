@@ -29,6 +29,13 @@ export interface QuotaEventLike {
   limit?: number | null;
   occurredAt: Date | string;
   metadata?: unknown;
+  /**
+   * When a collector later re-observed this exact measurement unchanged,
+   * the newest such confirmation time (attached by the quota-events
+   * loader).  A freshness signal only: the measurement's own occurredAt
+   * and values never move.  Absent when never confirmed.
+   */
+  confirmedAt?: string | null;
 }
 
 export interface SkipModelType {
@@ -73,6 +80,14 @@ export interface QuotaWindow {
   occurredAt: string;
   /** ISO timestamp of the reading (same instant as `occurredAt`; explicit for clients). */
   reportedAt: string;
+  /**
+   * Newest time a collector re-observed this measurement's exact values
+   * unchanged, when it has.  Distinct from `reportedAt`: the measurement
+   * was taken at `reportedAt`; it was confirmed still current at
+   * `confirmedAt`.  Null when never confirmed.  Always set by
+   * `projectQuotaWindows`; optional in the type for hand-built windows.
+   */
+  confirmedAt?: string | null;
   /** Normalized window key (`5h`, `7d`, …) aligned with `quotaGroups[].windows[].windowKey`. */
   windowKey: string;
   source: string | null;
@@ -373,6 +388,7 @@ export function projectQuotaWindows(
             : null,
         occurredAt: occurredAtIso,
         reportedAt: reportedAtIso,
+        confirmedAt: event.confirmedAt ?? null,
         windowKey,
         source: asString(meta.source),
       },

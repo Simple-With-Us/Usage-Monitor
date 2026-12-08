@@ -10,6 +10,14 @@ import type { QuotaEventLike } from "@/lib/quota-windows";
  * `take` that evicts low-cadence producers.
  * Equal observations prefer the producer settings revision, then receipt time and row ID.
  * Legacy events without a revision remain receipt ordered.
+ *
+ * Confirmation rows (metadata.confirmation = true, emitted by a collector
+ * that re-observed a window unchanged — see buildQuotaConfirmationEvent in
+ * scripts/lib/quota-event.mjs) rank in their OWN partition beside the
+ * measurements, never instead of them: a confirmation is not a measurement
+ * and must never become the projected window.  The newest confirmation per
+ * partition is folded onto its measurement by attachQuotaConfirmations as
+ * `confirmedAt`, which the read side uses for staleness only.
  */
 export async function loadLatestQuotaWindowEvents(since: Date): Promise<QuotaEventLike[]> {
   if (typeof prisma.$queryRaw !== "function") {
@@ -27,6 +35,7 @@ export async function loadLatestQuotaWindowEvents(since: Date): Promise<QuotaEve
         limit: number | null;
         occurredAt: Date;
         metadata: unknown;
+        isConfirmation: number;
       }>
     >(Prisma.sql`
       SELECT
@@ -37,7 +46,8 @@ export async function loadLatestQuotaWindowEvents(since: Date): Promise<QuotaEve
         "credits",
         "limit",
         "occurredAt",
-        "metadata"
+        "metadata",
+        "isConfirmation"
       FROM (
         SELECT
           "provider",
@@ -48,8 +58,9 @@ export async function loadLatestQuotaWindowEvents(since: Date): Promise<QuotaEve
           "limit",
           "occurredAt",
           "metadata",
+          "isConfirmation",
           ROW_NUMBER() OVER (
-            PARTITION BY "producerKey", "seriesKey"
+            PARTITION BY "producerKey", "seriesKey", "isConfirmation"
             ORDER BY "occurredAt" DESC,
               "planRevision" DESC,
               "createdAt" DESC, "id" DESC
@@ -66,6 +77,10 @@ export async function loadLatestQuotaWindowEvents(since: Date): Promise<QuotaEve
             "metadata",
             "createdAt",
             "id",
+            -- A confirmation row asserts its measurement is still current;
+            -- it is ranked apart so it can never evict the measurement it
+            -- names.  json_extract returns 1 for a JSON true.
+            CASE WHEN "rawConfirmation" = 1 THEN 1 ELSE 0 END AS "isConfirmation",
             -- Bounds-checked revision from the single extraction below: typeof
             -- mirrors json_type for JSON numbers, and NULL/text sorts as 0.
             CASE WHEN typeof("rawPlanRevision") IN ('integer', 'real')
@@ -106,7 +121,8 @@ export async function loadLatestQuotaWindowEvents(since: Date): Promise<QuotaEve
               json_extract("metadata", '$.planUserUpdatedAt') AS "rawPlanRevision",
               json_extract("metadata", '$._producerInstanceId') AS "rawProducerId",
               json_extract("metadata", '$.modelId') AS "rawModelId",
-              json_extract("metadata", '$.bucketId') AS "rawBucketId"
+              json_extract("metadata", '$.bucketId') AS "rawBucketId",
+              json_extract("metadata", '$.confirmation') AS "rawConfirmation"
             FROM "ExternalUsageEvent"
             WHERE "metricType" = 'quota'
               AND "occurredAt" >= ${since}
@@ -116,7 +132,14 @@ export async function loadLatestQuotaWindowEvents(since: Date): Promise<QuotaEve
       WHERE "rn" = 1
     `);
     if (!Array.isArray(rows)) return [];
-    return rows;
+    const measurements: QuotaEventLike[] = [];
+    const confirmations: QuotaEventLike[] = [];
+    for (const row of rows) {
+      const { isConfirmation, ...event } = row;
+      if (isConfirmation === 1) confirmations.push(event);
+      else measurements.push(event);
+    }
+    return attachQuotaConfirmations(measurements, confirmations);
   } catch (err) {
     console.error(
       "[quota-events-loader] window query failed; falling back to bounded findMany",
@@ -145,6 +168,101 @@ function seriesText(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const text = value.replace(SERIES_WHITESPACE, "");
   return text === "" ? null : text;
+}
+
+/** Parsed metadata record for a stored row, whether the driver hands back
+ *  the SQLite JSON column as TEXT or as an already-parsed object. */
+function metaRecord(metadata: unknown): Record<string, unknown> {
+  if (typeof metadata === "string") {
+    try {
+      const parsed: unknown = JSON.parse(metadata);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Unparseable metadata carries no confirmation; treat as empty.
+    }
+    return {};
+  }
+  if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
+    return metadata as Record<string, unknown>;
+  }
+  return {};
+}
+
+/** True when a stored row is a confirmation record rather than a measurement. */
+export function isQuotaConfirmation(metadata: unknown): boolean {
+  const value = metaRecord(metadata).confirmation;
+  return value === true || value === 1;
+}
+
+function confirmationPartitionKey(row: {
+  provider: string;
+  label?: string | null;
+  metadata?: unknown;
+}): string {
+  const meta = metaRecord(row.metadata);
+  const series =
+    seriesText(meta.modelId) ??
+    seriesText(meta.bucketId) ??
+    `${row.provider}:${row.label ?? ""}`;
+  const producer = seriesText(meta._producerInstanceId) ?? "";
+  return `${producer}\0${series}`;
+}
+
+function confirmedValueMatches(
+  measurement: QuotaEventLike,
+  confirmation: QuotaEventLike,
+): boolean {
+  const measurementMeta = metaRecord(measurement.metadata);
+  const confirmationMeta = metaRecord(confirmation.metadata);
+  const confirmedCredits = confirmationMeta.confirmedCredits;
+  if (typeof confirmedCredits !== "number" || measurement.credits == null) {
+    return false;
+  }
+  if (confirmedCredits !== measurement.credits) return false;
+  const confirmedReset = seriesText(confirmationMeta.confirmedResetAt);
+  const measuredReset = seriesText(measurementMeta.resetAt);
+  if (confirmedReset !== measuredReset) return false;
+  const confirmedPlan = seriesText(confirmationMeta.confirmedPlanType);
+  const measuredPlan = seriesText(measurementMeta.planType);
+  return confirmedPlan === measuredPlan;
+}
+
+/**
+ * Fold confirmation rows onto the measurements they name.
+ *
+ * A confirmation attaches only when it belongs to the measurement's
+ * partition, was recorded at or after the measurement, and its confirmed
+ * values (credits, resetAt, planType) exactly equal the measurement's — a
+ * confirmation for superseded values attaches to nothing rather than
+ * freshening a measurement it never observed.  The measurement row itself
+ * is returned unmodified apart from the additive `confirmedAt` stamp; its
+ * occurredAt and values never move.
+ */
+export function attachQuotaConfirmations(
+  measurements: QuotaEventLike[],
+  confirmations: QuotaEventLike[],
+): QuotaEventLike[] {
+  if (confirmations.length === 0) return measurements;
+  const byPartition = new Map<string, QuotaEventLike>();
+  for (const measurement of measurements) {
+    byPartition.set(confirmationPartitionKey(measurement), measurement);
+  }
+  for (const confirmation of confirmations) {
+    const measurement = byPartition.get(confirmationPartitionKey(confirmation));
+    if (!measurement) continue;
+    const confirmedMs = new Date(confirmation.occurredAt).getTime();
+    const measuredMs = new Date(measurement.occurredAt).getTime();
+    if (!Number.isFinite(confirmedMs) || !Number.isFinite(measuredMs)) continue;
+    if (confirmedMs < measuredMs) continue;
+    if (!confirmedValueMatches(measurement, confirmation)) continue;
+    const confirmedIso = new Date(confirmedMs).toISOString();
+    if (!measurement.confirmedAt || measurement.confirmedAt < confirmedIso) {
+      measurement.confirmedAt = confirmedIso;
+    }
+  }
+  return measurements;
 }
 
 type FallbackRow = {
@@ -196,6 +314,7 @@ async function loadFallback(since: Date): Promise<QuotaEventLike[]> {
   // can discard the very event the rule exists to promote (and evict
   // low-cadence producers), making this path disagree with the window query.
   const best = new Map<string, FallbackRow>();
+  const bestConfirmation = new Map<string, FallbackRow>();
   let cursor: string | undefined;
   for (;;) {
     const page: FallbackRow[] = await prisma.externalUsageEvent.findMany({
@@ -209,12 +328,19 @@ async function loadFallback(since: Date): Promise<QuotaEventLike[]> {
       },
     });
     for (const row of page) {
+      // Confirmations rank apart from measurements, exactly as in the window
+      // query: the newest confirmation per partition is kept, and it can
+      // never evict the measurement it names.
+      const target = isQuotaConfirmation(row.metadata) ? bestConfirmation : best;
       const key = partitionKey(row);
-      const current = best.get(key);
-      if (current === undefined || outranks(row, current)) best.set(key, row);
+      const current = target.get(key);
+      if (current === undefined || outranks(row, current)) target.set(key, row);
     }
     if (page.length < FALLBACK_PAGE_SIZE) break;
     cursor = page[page.length - 1].id;
   }
-  return [...best.values()];
+  return attachQuotaConfirmations(
+    [...best.values()],
+    [...bestConfirmation.values()],
+  );
 }

@@ -38,6 +38,14 @@ export interface QuotaSourceReading {
   isExhausted: boolean;
   resetAt: string | null;
   reportedAt: string;
+  /**
+   * Newest time the producer re-observed this reading's exact values
+   * unchanged, when it has.  `freshness` is judged by this time when it is
+   * later than `reportedAt`; `reportedAt` itself always stays the moment
+   * the measurement was taken.  Always set by the group builder; optional
+   * in the type for hand-built readings.
+   */
+  confirmedAt?: string | null;
   freshness: QuotaSourceFreshness;
   /** Model or raw window key — tooltip / source detail only, never a card label. */
   detail?: string | null;
@@ -149,6 +157,11 @@ function normalizeSourceId(source: string | null, collector: string | null): str
 export interface QuotaSourceCandidate extends QuotaSourceReading {
   kindRank: number;
   reportedMs: number;
+  /** Timestamp freshness is judged by: `confirmedAt` when it is the later
+   *  of the two, else `reportedAt`.  Ordering between sources still uses
+   *  `reportedMs` — a confirmation must not make one source's measurement
+   *  outrank another's newer measurement. */
+  freshnessAt: string;
 }
 
 /**
@@ -158,10 +171,12 @@ export function pickPrimarySource(
   candidates: QuotaSourceCandidate[],
   nowMs: number,
 ): QuotaSourceCandidate | null {
-  const eligible = candidates.filter((row) => !isExpiredCandidate(row, nowMs));
+  const eligible = candidates.filter(
+    (row) => !isExpiredCandidate({ reportedAt: row.freshnessAt, resetAt: row.resetAt }, nowMs),
+  );
   if (eligible.length === 0) return null;
 
-  const fresh = eligible.filter((row) => quotaSourceFreshness(row.reportedAt, nowMs) === "fresh");
+  const fresh = eligible.filter((row) => quotaSourceFreshness(row.freshnessAt, nowMs) === "fresh");
 
   let tierPool: QuotaSourceCandidate[];
   if (fresh.length > 0) {
@@ -214,8 +229,19 @@ function eventToCandidate(
     via === "antigravity" ? antigravityDisplayLabel(event.label) : event.label;
   const reportedAt = quotaEventReportedAtIso(event.occurredAt, meta);
   const resetAt = asString(meta.resetAt);
-  const rawFreshness = quotaSourceFreshness(reportedAt, nowMs);
-  if (rawFreshness === "expired" && isExpiredCandidate({ reportedAt, resetAt }, nowMs)) {
+  // A confirmation re-observing this measurement's exact values unchanged
+  // (attached by the loader as event.confirmedAt) judges freshness by the
+  // confirmation time.  The measurement's reportedAt never moves, and a
+  // confirmation recorded before the measurement itself is ignored.
+  const confirmedAt =
+    typeof event.confirmedAt === "string" &&
+    Number.isFinite(Date.parse(event.confirmedAt)) &&
+    Date.parse(event.confirmedAt) >= Date.parse(reportedAt)
+      ? event.confirmedAt
+      : null;
+  const freshnessAt = confirmedAt ?? reportedAt;
+  const rawFreshness = quotaSourceFreshness(freshnessAt, nowMs);
+  if (rawFreshness === "expired" && isExpiredCandidate({ reportedAt: freshnessAt, resetAt }, nowMs)) {
     return null;
   }
   // A retained not-yet-reset window reports at the lowest visible tier:
@@ -249,10 +275,12 @@ function eventToCandidate(
     isExhausted,
     resetAt,
     reportedAt,
+    confirmedAt,
     freshness: freshness as QuotaSourceFreshness,
     detail: sourceDetail(meta, rawKey),
     kindRank: sourceKindRank(source, collector),
     reportedMs: Date.parse(reportedAt),
+    freshnessAt,
   };
 }
 
@@ -310,6 +338,7 @@ export function createQuotaGroupBuilder(
     isExhausted: row.isExhausted,
     resetAt: row.resetAt,
     reportedAt: row.reportedAt,
+    confirmedAt: row.confirmedAt,
     freshness: row.freshness,
     detail: row.detail ?? null,
   });

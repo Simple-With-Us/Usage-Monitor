@@ -161,6 +161,7 @@ export function buildQuotaEvent({
       !Array.isArray(reading.metadataExtras)
         ? reading.metadataExtras
         : {}),
+      confirmation: false,
       bucketId: reading.bucketId,
       quotaWindow: reading.quotaWindow,
       resetAt: reading.resetAt,
@@ -174,6 +175,88 @@ export function buildQuotaEvent({
       reportedAt,
       windowKey,
       rawKey,
+      ...(machine ? { machine } : {}),
+    },
+  };
+}
+
+/**
+ * Build a CONFIRMATION record for one window reading.
+ *
+ * A confirmation is not a measurement and never carries `credits`: it asserts
+ * that a producer re-observed, at `confirmedAtIso`, exactly the values in
+ * `reading` (remaining percent, reset instant, plan) and found them unchanged
+ * from the measurement already ingested.  Collectors emit one only after a
+ * successful, complete, current parse whose values match the last posted
+ * measurement; a missing, failing, partial, or replayed parse emits none.
+ *
+ * The read path (`src/lib/quota-events-loader.ts`) never projects a
+ * confirmation as a window.  It attaches `confirmedAt` to the measurement it
+ * names — matched on the confirmed values, not on position — and
+ * `src/lib/quota-groups.ts` judges freshness by that confirmation time while
+ * the measurement's own `reportedAt` / `occurredAt` stay exactly as measured.
+ * Because a confirmation carries no credits and changes no projected value,
+ * it cannot trigger usage or reset alerts, and it never makes an old
+ * measurement look newly measured.
+ *
+ * `eventId` lives in its own `subq-confirm:` namespace and is salted with the
+ * confirmation time, so each tick's confirmation is a distinct row and an
+ * ingest replay of the same confirmation dedupes instead of double-counting.
+ */
+export function buildQuotaConfirmationEvent({
+  provider,
+  service,
+  reading,
+  source,
+  confirmedAtIso = new Date().toISOString(),
+  machine,
+}) {
+  const remaining = reading.remainingUnknown ? null : clampPercent(reading.remainingPercent);
+  const used =
+    reading.usedPercent != null
+      ? clampPercent(reading.usedPercent)
+      : remaining == null
+        ? null
+        : Math.round((100 - remaining) * 100) / 100;
+  const seriesKey = reading.resetAt ?? `${confirmedAtIso.slice(0, 13)}:00`;
+  const { windowKey: normalizedKey, rawKey } = normalizeQuotaWindowKey({
+    quotaWindow: reading.quotaWindow,
+    bucketId: reading.bucketId,
+    label: reading.label,
+    modelId: reading.modelId,
+  });
+  const windowKey = rollupQuotaWindowKey(normalizedKey);
+  return {
+    eventId: `subq-confirm:${provider}:${reading.bucketId}:${seriesKey}:${confirmedAtIso}`,
+    provider,
+    service,
+    label: reading.label,
+    metricType: "quota",
+    billingMode: "actual",
+    confidence: "actual",
+    limit: 100,
+    // Deliberately NO `credits`: a confirmation is not a measurement.  The
+    // confirmed values ride in metadata under `confirmed*` keys so the read
+    // side can match them against the stored measurement before trusting the
+    // confirmation.
+    occurredAt: confirmedAtIso,
+    metadata: {
+      bucketId: reading.bucketId,
+      quotaWindow: reading.quotaWindow,
+      resetAt: reading.resetAt,
+      planType: reading.planType,
+      modelId: reading.modelId,
+      usedPercent: used,
+      isExhausted: Boolean(reading.isExhausted),
+      remainingUnknown: Boolean(reading.remainingUnknown),
+      scale: "percent_0_100",
+      source,
+      windowKey,
+      rawKey,
+      confirmation: true,
+      confirmedCredits: remaining,
+      confirmedResetAt: reading.resetAt,
+      confirmedPlanType: reading.planType,
       ...(machine ? { machine } : {}),
     },
   };

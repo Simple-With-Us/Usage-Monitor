@@ -7,6 +7,9 @@ import {
   MUSE_PRODUCER_ID,
 } from "../lib/session-token-collectors.mjs";
 import {
+  changedBucketIds,
+  confirmationEventsFromEvents,
+  isCompleteMuseParse,
   parseMuseResetLine,
   parseMuseSubscriptionStatus,
   quotaEventsFromMuse,
@@ -14,6 +17,7 @@ import {
   snapshotFromEvents,
   validateAndBuildEvents,
 } from "../muse-usage-collector.mjs";
+import { buildQuotaConfirmationEvent } from "../lib/quota-event.mjs";
 
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 const SAMPLE_TEXT = readFileSync(
@@ -325,5 +329,150 @@ describe("readingsChanged + snapshotFromEvents (material-change gate)", () => {
     expect(Object.keys(snapshot.buckets).sort()).toEqual(
       [WEEKLY_BUCKET, ADDITIONAL_BUCKET].sort(),
     );
+  });
+});
+
+describe("changedBucketIds", () => {
+  const now = new Date("2026-10-04T20:09:19.328Z");
+  const occurredAtIso = "2026-10-04T20:09:19.328Z";
+
+  function events() {
+    return quotaEventsFromMuse(SAMPLE_TEXT, { now, occurredAtIso });
+  }
+
+  it("is empty when the snapshot matches exactly", () => {
+    expect(changedBucketIds(events(), snapshotFromEvents(events(), { now }))).toEqual(
+      new Set(),
+    );
+  });
+
+  it("names only the bucket whose values moved", () => {
+    const snapshot = snapshotFromEvents(events(), { now });
+    snapshot.buckets[WEEKLY_BUCKET].credits = 42;
+    expect(changedBucketIds(events(), snapshot)).toEqual(new Set([WEEKLY_BUCKET]));
+  });
+
+  it("treats a missing snapshot as every bucket changed", () => {
+    expect(changedBucketIds(events(), null)).toEqual(
+      new Set([WEEKLY_BUCKET, ADDITIONAL_BUCKET]),
+    );
+  });
+});
+
+describe("confirmationEventsFromEvents (unchanged-window reconfirmation)", () => {
+  const now = new Date("2026-10-04T20:09:19.328Z");
+  const occurredAtIso = "2026-10-04T20:09:19.328Z";
+  const confirmedAtIso = "2026-10-04T20:24:19.328Z";
+
+  function events() {
+    return quotaEventsFromMuse(SAMPLE_TEXT, { now, occurredAtIso });
+  }
+
+  it("confirms both windows after a complete parse that matches the snapshot", () => {
+    const snapshot = snapshotFromEvents(events(), { now });
+    const confirmations = confirmationEventsFromEvents(events(), snapshot, {
+      confirmedAtIso,
+    });
+    expect(confirmations).toHaveLength(2);
+    const byBucket = Object.fromEntries(
+      confirmations.map((c) => [c.metadata.bucketId, c]),
+    );
+    for (const bucketId of [WEEKLY_BUCKET, ADDITIONAL_BUCKET]) {
+      const confirmation = byBucket[bucketId];
+      // A confirmation is not a measurement: no credits, ever.
+      expect(confirmation.credits).toBeUndefined();
+      expect(confirmation.metricType).toBe("quota");
+      expect(confirmation.provider).toBe("muse");
+      expect(confirmation.occurredAt).toBe(confirmedAtIso);
+      expect(confirmation.metadata.confirmation).toBe(true);
+      expect(confirmation.eventId.startsWith("subq-confirm:muse:")).toBe(true);
+      expect(confirmation.eventId).toContain(confirmedAtIso);
+    }
+    expect(byBucket[WEEKLY_BUCKET].metadata.confirmedCredits).toBe(69);
+    expect(byBucket[WEEKLY_BUCKET].metadata.confirmedResetAt).toBe(
+      "2026-10-11T03:59:00.000Z",
+    );
+    expect(byBucket[ADDITIONAL_BUCKET].metadata.confirmedCredits).toBe(98);
+    expect(byBucket[ADDITIONAL_BUCKET].metadata.confirmedResetAt).toBeNull();
+  });
+
+  it("confirms only the unchanged bucket when the other one moved", () => {
+    const snapshot = snapshotFromEvents(events(), { now });
+    snapshot.buckets[WEEKLY_BUCKET].credits = 42;
+    const confirmations = confirmationEventsFromEvents(events(), snapshot, {
+      confirmedAtIso,
+    });
+    expect(confirmations).toHaveLength(1);
+    expect(confirmations[0].metadata.bucketId).toBe(ADDITIONAL_BUCKET);
+  });
+
+  it("confirms nothing for a partial parse, even when the present window is unchanged", () => {
+    const snapshot = snapshotFromEvents(events(), { now });
+    const partial = events().filter(
+      (event) => event.metadata.bucketId === WEEKLY_BUCKET,
+    );
+    expect(isCompleteMuseParse(partial)).toBe(false);
+    expect(confirmationEventsFromEvents(partial, snapshot, { confirmedAtIso })).toEqual([]);
+  });
+
+  it("confirms nothing without a usable snapshot (first run posts measurements instead)", () => {
+    expect(confirmationEventsFromEvents(events(), null, { confirmedAtIso })).toEqual([]);
+    expect(
+      confirmationEventsFromEvents(
+        events(),
+        { producerId: "other-provider", buckets: {} },
+        { confirmedAtIso },
+      ),
+    ).toEqual([]);
+  });
+
+  it("confirms nothing when no window was parsed (missing data)", () => {
+    const snapshot = snapshotFromEvents(events(), { now });
+    expect(confirmationEventsFromEvents([], snapshot, { confirmedAtIso })).toEqual([]);
+    expect(isCompleteMuseParse([])).toBe(false);
+  });
+
+  it("recognises a complete parse", () => {
+    expect(isCompleteMuseParse(events())).toBe(true);
+  });
+});
+
+describe("buildQuotaConfirmationEvent", () => {
+  it("never carries credits and stamps the confirmed values in metadata", () => {
+    const event = buildQuotaConfirmationEvent({
+      provider: "muse",
+      service: "muse-cli",
+      reading: {
+        bucketId: WEEKLY_BUCKET,
+        label: "Free weekly limit",
+        quotaWindow: "weekly",
+        remainingPercent: 29,
+        usedPercent: 71,
+        resetAt: "2026-12-10T01:18:00.000Z",
+        planType: "Power",
+        modelId: null,
+        remainingUnknown: false,
+        isExhausted: false,
+      },
+      source: "subscription-status-cli",
+      confirmedAtIso: "2026-12-08T17:10:00.000Z",
+    });
+    expect(event.credits).toBeUndefined();
+    expect(event.occurredAt).toBe("2026-12-08T17:10:00.000Z");
+    expect(event.metadata.confirmation).toBe(true);
+    expect(event.metadata.confirmedCredits).toBe(29);
+    expect(event.metadata.confirmedResetAt).toBe("2026-12-10T01:18:00.000Z");
+    expect(event.metadata.confirmedPlanType).toBe("Power");
+    expect(event.metadata.bucketId).toBe(WEEKLY_BUCKET);
+  });
+
+  it("measurement events are stamped confirmation: false so the two kinds never blur", () => {
+    const events = quotaEventsFromMuse(SAMPLE_TEXT, {
+      now: new Date("2026-10-04T12:00:00.000Z"),
+      occurredAtIso: "2026-10-04T20:09:19.328Z",
+    });
+    for (const event of events) {
+      expect(event.metadata.confirmation).toBe(false);
+    }
   });
 });
