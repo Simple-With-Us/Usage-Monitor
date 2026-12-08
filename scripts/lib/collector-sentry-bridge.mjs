@@ -30,7 +30,7 @@ function otlpAckSchema(logs) {
   }).refine((ack) => !(ack.partialSuccess && ack.partial_success));
 }
 
-export function collectorSentryConfig(env = process.env, producerId) {
+export function collectorSentryConfig(env = process.env, producerId, options = {}) {
   if (env.COLLECTOR_SENTRY_ENABLED !== "1") return null;
   if (env.COLLECTOR_TELEMETRY_HUB_ENDPOINT) {
     let hub;
@@ -39,8 +39,11 @@ export function collectorSentryConfig(env = process.env, producerId) {
     const tailnet = octets.length === 4 && octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255) && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
     const local = hub.hostname === "127.0.0.1" || hub.hostname === "[::1]";
     if ((hub.protocol !== "https:" && !(hub.protocol === "http:" && (local || tailnet))) || hub.username || hub.password || hub.search || hub.hash) throw new Error("Collector hub endpoint must use HTTPS or private loopback/Tailscale HTTP");
-    let token = env.COLLECTOR_TELEMETRY_HUB_TOKEN;
-    if (env.COLLECTOR_TELEMETRY_HUB_TOKENS_JSON) {
+    // A credential delivered for this producer alone wins over the shared
+    // per-host map, so a per-consumer grant is not shadowed by the host copy.
+    const scoped = typeof options.hubToken === "string" ? options.hubToken.trim() : "";
+    let token = scoped || env.COLLECTOR_TELEMETRY_HUB_TOKEN;
+    if (!scoped && env.COLLECTOR_TELEMETRY_HUB_TOKENS_JSON) {
       let tokens;
       try { tokens = JSON.parse(env.COLLECTOR_TELEMETRY_HUB_TOKENS_JSON); } catch { throw new Error("Collector hub token mapping is invalid"); }
       if (!tokens || typeof tokens !== "object" || Array.isArray(tokens)) throw new Error("Collector hub token mapping is invalid");
@@ -153,10 +156,10 @@ async function openOutbox(root, { create = true } = {}) {
   return db;
 }
 
-export async function flushCollectorSentry({ producerId, producerInstanceId, checkpointKey, dryRun, log = console.log }) {
+export async function flushCollectorSentry({ producerId, producerInstanceId, checkpointKey, dryRun, hubToken, log = console.log }) {
   if (dryRun) return;
   try {
-    const config = collectorSentryConfig(process.env, producerId);
+    const config = collectorSentryConfig(process.env, producerId, { hubToken });
     if (!config) return;
     const root = await enqueueCollectorSentry([], { producerId, producerInstanceId: producerInstanceId || process.env.USAGE_MACHINE_ID?.trim() || hostname(), checkpointKey }, config);
     const result = await drainCollectorSentry(root, config);

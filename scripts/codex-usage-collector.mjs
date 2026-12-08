@@ -57,6 +57,25 @@ const INGEST_URL =
   process.env.USAGE_MONITOR_INGEST_URL ||
   "https://usage.jays.services/api/ingest/usage";
 
+// The collector's own hub credential name.  It is the name the injector
+// delivers for this producer, so a per-consumer grant reaches the collector
+// without the shared token map in its environment.
+export const COLLECTOR_HUB_TOKEN_ENV_NAMES = ["CODEX_TELEMETRY_HUB_TOKEN"];
+
+/**
+ * This producer's own hub credential, or null.  Only an injected value counts,
+ * so the collector never reaches for a credential it was not handed.  The
+ * shared per-host map stays the host-wide fallback, so the credential has to
+ * be handed over explicitly to win over it.
+ */
+export function collectorHubBearer(env = process.env) {
+  try {
+    return resolveCollectorToken(COLLECTOR_HUB_TOKEN_ENV_NAMES, { env });
+  } catch {
+    return null;
+  }
+}
+
 function log(message) {
   console.log(`[codex-usage-collector] ${message}`);
 }
@@ -114,6 +133,7 @@ async function main() {
   } catch (error) {
     fail(error instanceof Error ? error.message : String(error));
   }
+  const hubBearer = collectorHubBearer();
   const scanStatus = { complete: true };
   const events = await collectCodexEvents({ since: args.since, scanStatus });
   log(`parsed ${events.length} token event(s) since ${args.since.toISOString()}${args.resumedFromState ? " (incremental)" : ""}`);
@@ -132,7 +152,7 @@ async function main() {
     log(`models: ${[...models].join(", ") || "(none)"}`);
   }
   if (events.length === 0) {
-    await flushCollectorSentry({ producerId: PRODUCER_ID, dryRun: DRY || args.dryRun, log });
+    await flushCollectorSentry({ producerId: PRODUCER_ID, hubToken: hubBearer, dryRun: DRY || args.dryRun, log });
     log("nothing to send");
     if (!DRY && canAdvanceCollectorCheckpoint(args, { scanComplete: scanStatus.complete })) {
       await recordCollectorSuccess(PRODUCER_ID, passStartedAt);
