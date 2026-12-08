@@ -10,9 +10,13 @@ const PROFILES = Object.freeze({
   kimi: ["kimi-usage-collector.mjs", "KIMI_CODE_INGEST_TOKEN", "KIMI_CODE_TELEMETRY_HUB_TOKEN"],
   zcode: ["zcode-usage-collector.mjs", "ZCODE_INGEST_TOKEN", "ZCODE_TELEMETRY_HUB_TOKEN"],
   "muse-code": ["muse-code-usage-collector.mjs", "MUSE_CODE_ACCESS_TOKEN", "MUSE_CODE_INGEST_TOKEN"],
+  // The codex collector gets its own grant instead of a key in the shared hub
+  // token map (UM-1692): one ingest token for producer openai-codex and one hub
+  // bearer, both named so the injector can hand them over on their own.
+  codex: ["codex-usage-collector.mjs", "CODEX_INGEST_TOKEN", "CODEX_TELEMETRY_HUB_TOKEN"],
 });
 const SETTINGS = ["HOME", "PATH", "TMPDIR", "LANG", "TZ", "USAGE_MACHINE_ID", "USAGE_MONITOR_INGEST_URL", "COLLECTOR_SENTRY_ENABLED", "COLLECTOR_TELEMETRY_HUB_ENDPOINT", "COLLECTOR_SENTRY_STATE_DIR"];
-const PROFILE_SETTINGS = { kimi: ["KIMI_CODE_HOME"], zcode: ["ZCODE_DB", "ZCODE_DATA_BASE_DIR"], "muse-code": [] };
+const PROFILE_SETTINGS = { kimi: ["KIMI_CODE_HOME"], zcode: ["ZCODE_DB", "ZCODE_DATA_BASE_DIR"], "muse-code": [], codex: [] };
 
 function custody(path) {
   if (!isAbsolute(path)) throw new Error("invalid_custody");

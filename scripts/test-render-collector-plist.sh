@@ -20,7 +20,7 @@ trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/scripts" "$TMP/agents"
 # The render reads the injector and the templates from one scripts dir.
 cp "$SCRIPTS/collector-injector.mjs" "$TMP/scripts/"
-for label in zcode-usage-collector kimi-usage-collector; do
+for label in zcode-usage-collector kimi-usage-collector codex-usage-collector; do
   cp "$SCRIPTS/com.jays.$label.plist.example" "$TMP/scripts/"
 done
 DEST="/Users/x/apps/usage-monitor-collectors"
@@ -206,4 +206,23 @@ grep -q 'warning: could not probe com.jays.zcode-usage-collector' <<<"$out" || f
 [[ "$(bootstraps)" == 2 ]] || fail "probe error triggered a bootstrap"
 rm -f "$STATE7/probe-error-com.jays.zcode-usage-collector"
 
-printf 'ok  collector plist render offline checks\n'
+# 8. The codex agent (UM-1692).  Its installed plist carries the shared hub
+# token map inline, which gives the codex collector every other consumer's
+# credential too.  The rendered agent must drop that map — the codex consumer
+# gets its own named grant through the injector — and must keep the operator's
+# custody path and hub endpoint verbatim.
+install_fixture codex-usage-collector /Users/x/.config/usage-monitor/um-telemetry-custody.json service-token "$DEST"
+perl -0pi -e 's{https://hub\.example\.com}{http://100.69.77.26:4318}' "$TMP/agents/com.jays.codex-usage-collector.plist"
+perl -0pi -e 's{(<key>EnvironmentVariables</key>\s*<dict>)}{$1\n\t<key>COLLECTOR_TELEMETRY_HUB_TOKENS_JSON</key>\n\t<string>{"openai-codex":"sentinel-token"}</string>}' "$TMP/agents/com.jays.codex-usage-collector.plist"
+out="$(render codex-usage-collector)"; rc=$?
+[[ $rc -eq 0 && "$out" == 'rendered' ]] || fail "codex render: $out"
+P8="$TMP/agents/com.jays.codex-usage-collector.plist"
+grep -q 'TOKENS_JSON' "$P8" && fail "rendered codex plist still carries the shared hub token map"
+grep -q '<string>codex</string>' "$P8" || fail "codex profile not rendered"
+grep -q "<string>$DEST/scripts/collector-injector.mjs</string>" "$P8" || fail "codex injector path not rendered at the collectors home"
+grep -q '<string>/Users/x/.config/usage-monitor/um-telemetry-custody.json</string>' "$P8" || fail "codex custody path not preserved"
+grep -q '<string>http://100.69.77.26:4318</string>' "$P8" || fail "codex hub endpoint not preserved"
+[[ "$(mode_of "$P8")" == 'service-token' ]] || fail "codex rendered mode wrong"
+if command -v plutil >/dev/null 2>&1; then plutil -lint "$P8" >/dev/null || fail "rendered codex plist invalid"; fi
+
+printf 'ok  collector plist render offline checks\n' 

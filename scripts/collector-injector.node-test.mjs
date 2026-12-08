@@ -10,7 +10,7 @@ import { resolveCollectorToken, configureCollectorSentryToken } from "./lib/run-
 
 const project = "86e35e51-91bc-4dfd-a045-4484726b9c40";
 const metadata = { workspace: project, permissions: ["read"], scopes: [{ environment: "prod", secretPath: "/telemetry" }], expiresAt: "2999-01-01T00:00:00Z" };
-const pairs = { kimi: ["KIMI_CODE_INGEST_TOKEN", "KIMI_CODE_TELEMETRY_HUB_TOKEN"], zcode: ["ZCODE_INGEST_TOKEN", "ZCODE_TELEMETRY_HUB_TOKEN"], "muse-code": ["MUSE_CODE_ACCESS_TOKEN", "MUSE_CODE_INGEST_TOKEN"] };
+const pairs = { kimi: ["KIMI_CODE_INGEST_TOKEN", "KIMI_CODE_TELEMETRY_HUB_TOKEN"], zcode: ["ZCODE_INGEST_TOKEN", "ZCODE_TELEMETRY_HUB_TOKEN"], "muse-code": ["MUSE_CODE_ACCESS_TOKEN", "MUSE_CODE_INGEST_TOKEN"], codex: ["CODEX_INGEST_TOKEN", "CODEX_TELEMETRY_HUB_TOKEN"] };
 function fixture(t, auth = { token: "st.sentinel" }) {
   const dir = mkdtempSync(join(tmpdir(), "collector-injector-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -143,7 +143,7 @@ test("templates select the injector and failures never print custody values", (t
   // injector.  The Muse CLI rotates its Meta access token inside the
   // macOS keychain, so a provisioned copy goes stale and the collector reads
   // the keychain itself; its LaunchAgent invokes the collector directly.
-  for (const profile of ["kimi", "zcode"]) {
+  for (const profile of ["kimi", "zcode", "codex"]) {
     const template = readFileSync(new URL(`./com.jays.${profile}-usage-collector.plist.example`, import.meta.url), "utf8");
     assert.match(template, /collector-injector\.mjs/); assert.ok(template.includes(`<string>${profile}</string>`));
     assert.match(template, /<string>service-token<\/string>/);
