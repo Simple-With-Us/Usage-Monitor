@@ -1,11 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Template launchd job for scripts/codex-usage-collector.mjs.
+  Scheduled exact Codex Code turn telemetry.  Install from the detached
+  collector runtime after replacing every absolute-path and hub-host placeholder.
 
-  Must run on the Mac that has ~/.codex/sessions.  Install like the
-  Antigravity collector: copy to ~/Library/LaunchAgents, replace
-  ABSOLUTE/PATH placeholders, infisical login once, then bootstrap.
+  The collector's own credentials arrive through the injector: it reads the
+  named secrets CODEX_INGEST_TOKEN and CODEX_TELEMETRY_HUB_TOKEN from the
+  telemetry path with a scoped service token and hands them to the collector on
+  their own (UM-1692).  The shared hub token map does not belong in this plist
+  any more: the codex consumer has its own grant, and the map would give it
+  every other consumer's credential too.
+
+  Provide a scoped service-token custody file; never put secret values in this plist.
 
   StartInterval 900 = 15 minutes.  The first run defaults to a 180-day
   bootstrap; later runs resume from a durable successful-through watermark
@@ -22,17 +28,22 @@
   <key>ProgramArguments</key>
   <array>
     <string>/ABSOLUTE/PATH/TO/node</string>
-    <string>/ABSOLUTE/PATH/TO/Usage-Monitor/scripts/codex-usage-collector.mjs</string>
+    <string>/ABSOLUTE/PATH/TO/COLLECTORS/scripts/collector-injector.mjs</string>
+    <string>codex</string>
+    <string>service-token</string>
+    <string>/ABSOLUTE/PATH/TO/CUSTODY.json</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>COLLECTOR_TELEMETRY_HUB_ENDPOINT</key>
+    <string>https://TELEMETRY-HUB-HOST</string>
   </dict>
-  <key>StartInterval</key>
-  <integer>900</integer>
   <key>RunAtLoad</key>
   <true/>
+  <key>StartInterval</key>
+  <integer>900</integer>
   <key>StandardOutPath</key>
   <string>/ABSOLUTE/PATH/TO/HOME/Library/Logs/codex-usage-collector.log</string>
   <key>StandardErrorPath</key>
