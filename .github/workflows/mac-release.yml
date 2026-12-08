@@ -193,13 +193,20 @@ jobs:
             exit 0
           fi
           if ! command -v sentry-cli >/dev/null 2>&1; then
-            curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION="3.8.0" bash >/dev/null 2>&1 || true
+            curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION="3.4.0" bash >/dev/null 2>&1 || true
             export PATH="${HOME}/.sentry-cli:${PATH}:/opt/homebrew/bin"
           fi
           if ! command -v sentry-cli >/dev/null 2>&1; then
             echo "::warning::sentry-cli missing; skipping dSYM upload"
             exit 0
           fi
+          if ! sentry_cli_version="$(sentry-cli --version 2>/dev/null | awk '{print $NF}')"; then
+            sentry_cli_version=""
+          fi
+          case "$sentry_cli_version" in
+            3.*) ;;
+            *) echo "::warning::sentry-cli 3.x required (pinned) but found '${sentry_cli_version:-unusable}'; skipping dSYM upload"; exit 0 ;;
+          esac
           echo "sentry: uploading debug files for project=usage-monitor (token length ${#SENTRY_AUTH_TOKEN})"
           if ! SENTRY_ORG=simple-with-us SENTRY_PROJECT=usage-monitor \
             sentry-cli debug-files upload --include-sources "macos/dist/Usage Monitor.app"; then

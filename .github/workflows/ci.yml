@@ -363,8 +363,10 @@ jobs:
         run: |
           bash -n scripts/ios-fleet/ship-testflight.sh
           bash -n scripts/ios-fleet/test-asc-credentials.sh
+          bash -n scripts/ios-fleet/test-sentry-cli-version-guard.sh
           node --test scripts/ios-fleet/test-asc-key.test.mjs
           bash scripts/ios-fleet/test-asc-credentials.sh
+          bash scripts/ios-fleet/test-sentry-cli-version-guard.sh
 
       # Version-manifest publish and external beta assignment (UM-1640).
       # Fully offline: a fake gh and a fake App Store Connect client, no secrets.
