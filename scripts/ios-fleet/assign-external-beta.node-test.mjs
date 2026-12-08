@@ -273,7 +273,7 @@ test("the ship script and workflow keep assignment inside the two ship steps", (
     assert.doesNotMatch(body(name), /GH_TOKEN:/);
   }
   assert.doesNotMatch(workflow, /secrets\.GH_PAT/);
-  assert.match(workflow, /actions\/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510/);
+  assert.match(workflow, /actions\/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc/);
   assert.match(workflow, /owner: Simple-With-Us\n\s+repositories: AI-Fleet-Coordinator/);
   assert.match(workflow, /app-id: \$\{\{ vars\.SWU_AUTOFIX_GITHUB_APP_ID \}\}/);
   assert.match(workflow, /private-key: \$\{\{ secrets\.SWU_AUTOFIX_GITHUB_APP_PRIVATE_KEY \}\}/);
