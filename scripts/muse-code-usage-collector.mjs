@@ -8,6 +8,10 @@
 //      POSTs to https://api.meta.ai/muse-code/key with that Bearer token.
 //   3. Emits one "quota" event per remaining-percent window
 //      (5h rolling + weekly) via the existing /api/ingest/usage contract.
+//      When the CLI reports `allowance: null` with reason
+//      "server_sent_no_usage" (the current 5h window has not started —
+//      no Muse Code use yet), it emits the untouched 5h window instead
+//      of skipping: see quotaEventsFromMuseCodeNoUsage.
 //
 // Why this runs on the Mac and not on the server: the /muse-code/key endpoint
 // is the one the Meta CLI itself calls with the OAuth token it stored in the
@@ -187,6 +191,7 @@ export async function readMuseCodeAccessTokenFromKeychain({
     );
     return null;
   }
+  // scan:allow(parsed keychain payload field, not a credential literal)
   const token = parsed.access_token;
   if (typeof token !== "string" || !token.trim()) {
     log(
@@ -224,15 +229,40 @@ export function payloadFromMuseUsage(usage) {
   return { subs_usage };
 }
 
+/** The CLI's reason string for "the subscription is live but the server has
+ *  no usage to report" — its hint reads "this can happen before your first
+ *  use in a new window".  In this state the server sends no usage object at
+ *  all (weekly included), so payloadFromMuseUsage returns null even though
+ *  the CLI worked and the subscription is fine. */
+export const MUSE_CODE_NO_USAGE_REASON = "server_sent_no_usage";
+
+/**
+ * The machine-readable `reason` from a `muse usage --json` document whose
+ * allowance is null, or null when the document carries an allowance or no
+ * usable reason.  Keeping this distinct from a dead CLI is the point: the
+ * two states need opposite handling (emit a reading vs skip), and folding
+ * both into "muse-cli-unavailable" hid a multi-day Muse Code outage
+ * (2026-12-04 → 2026-12-07) behind a label claiming the CLI was broken.
+ */
+export function noAllowanceReasonFromMuseUsage(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  if (usage.allowance != null) return null;
+  return typeof usage.reason === "string" && usage.reason ? usage.reason : null;
+}
+
 /**
  * Read the allowance through the Muse CLI itself (`muse usage --json`).  The
  * CLI owns the keychain item and reads it without a prompt, so this
  * collector never calls `security` against an item the Muse app rewrites on
  * every token refresh (each rewrite reset the access list and re-raised the
- * macOS prompt).  Returns the payload, or null when the CLI is missing,
- * signed out, or prints something unusable.  Never logs CLI output.
+ * macOS prompt).  Returns a tagged state — payload, no-usage (the
+ * server_sent_no_usage window state), no-allowance (any other stated
+ * reason), or unavailable (CLI missing, signed out, timed out, or printed
+ * something unusable).  readMuseUsageViaCli below keeps the old
+ * payload-or-null shape for callers that only want readings.  Never logs
+ * CLI output.
  */
-export async function readMuseUsageViaCli({
+export async function readMuseUsageStateViaCli({
   execFileImpl = execFileAsync,
   bin = MUSE_BIN,
   timeoutMs = MUSE_CLI_TIMEOUT_MS,
@@ -247,14 +277,26 @@ export async function readMuseUsageViaCli({
     stdout = String(result?.stdout ?? "");
   } catch {
     log("muse usage --json failed (CLI missing, signed out, or timed out); skipping this run.");
-    return null;
+    return { kind: "unavailable" };
   }
+  let parsed;
   try {
-    return payloadFromMuseUsage(JSON.parse(stdout));
+    parsed = JSON.parse(stdout);
   } catch {
     log("muse usage --json printed non-JSON; skipping this run.");
-    return null;
+    return { kind: "unavailable" };
   }
+  const payload = payloadFromMuseUsage(parsed);
+  if (payload) return { kind: "payload", payload };
+  const reason = noAllowanceReasonFromMuseUsage(parsed);
+  if (reason === MUSE_CODE_NO_USAGE_REASON) return { kind: "no-usage", reason };
+  if (reason) return { kind: "no-allowance", reason };
+  return { kind: "unavailable" };
+}
+
+export async function readMuseUsageViaCli(options = {}) {
+  const state = await readMuseUsageStateViaCli(options);
+  return state.kind === "payload" ? state.payload : null;
 }
 
 // ----------------------------------------------------------------- parse ---
@@ -350,6 +392,49 @@ export function quotaReadingsFromMuseCode(payload, { observedAt = new Date() } =
   return readings;
 }
 
+/**
+ * The event for the CLI's server_sent_no_usage state.  The current 5h
+ * window has not started — nobody has used Muse Code in it yet — so the
+ * window is untouched: 100% remaining, 0% used, and no reset instant (the
+ * window starts on first use, so the server cannot name one).  Only the
+ * 5h window is emitted: the server sent no weekly figures in this state,
+ * and inventing a weekly number would overstate the week (the last real
+ * weekly reading can be well under 100%).  Usage Monitor's read model
+ * keeps the latest weekly event, which stays accurate for exactly as
+ * long as this state lasts — no usage can occur while the server reports
+ * none.  Emitting this reading every tick is what keeps the provider's
+ * windows listed and its "updated" stamp current instead of freezing at
+ * the last real use, which is what stranded CodeCaps on a stale
+ * single-window view from 2026-12-04 to 2026-12-07.
+ */
+export function quotaEventsFromMuseCodeNoUsage(observedAt = new Date()) {
+  const occurredAtIso = (observedAt instanceof Date ? observedAt : new Date()).toISOString();
+  return [
+    buildQuotaEvent({
+      provider: PROVIDER,
+      service: SERVICE,
+      reading: {
+        bucketId: "rolling-5h",
+        label: "5h window",
+        quotaWindow: "5h",
+        remainingPercent: 100,
+        usedPercent: 0,
+        resetAt: null,
+        planType: null,
+        modelId: null,
+        remainingUnknown: false,
+        isExhausted: false,
+        metadataExtras: {
+          cli_reason: MUSE_CODE_NO_USAGE_REASON,
+          window_state: "not-started",
+        },
+      },
+      source: "api.meta.ai",
+      occurredAtIso,
+    }),
+  ];
+}
+
 /** Pure parser from a payload to the full quota event array (the shape the
  *  collector actually posts).  Convenience wrapper that mirrors the pattern
  *  used by the other collectors. */
@@ -436,17 +521,36 @@ export async function collectMuseCode({
   source = process.env.MUSE_CODE_SOURCE === "keychain" ? "keychain" : "cli",
 } = {}) {
   if (source === "cli") {
-    const cliPayload = await readMuseUsageViaCli({ execFileImpl });
-    if (!cliPayload) {
-      return { provider: PROVIDER, status: "skipped", reason: "muse-cli-unavailable", events: [] };
+    const state = await readMuseUsageStateViaCli({ execFileImpl });
+    if (state.kind === "payload") {
+      const cliEvents = quotaEventsFromMuseCode(state.payload, now);
+      return {
+        provider: PROVIDER,
+        status: cliEvents.length === 0 ? "skipped" : "ok",
+        ...(cliEvents.length === 0 ? { reason: "no-quota-windows" } : {}),
+        events: cliEvents,
+      };
     }
-    const cliEvents = quotaEventsFromMuseCode(cliPayload, now);
-    return {
-      provider: PROVIDER,
-      status: cliEvents.length === 0 ? "skipped" : "ok",
-      ...(cliEvents.length === 0 ? { reason: "no-quota-windows" } : {}),
-      events: cliEvents,
-    };
+    if (state.kind === "no-usage") {
+      // The window has not started; that is a reading, not an outage.
+      return {
+        provider: PROVIDER,
+        status: "ok",
+        events: quotaEventsFromMuseCodeNoUsage(now),
+      };
+    }
+    if (state.kind === "no-allowance") {
+      // The CLI answered but reported no allowance for another stated
+      // reason (for example no active subscription).  Name it distinctly:
+      // "muse-cli-unavailable" is reserved for the CLI actually failing,
+      // because the folded label is what hid the December 2026 outage.
+      log(
+        `muse usage --json reported no allowance (${state.reason}); ` +
+          "skipping this run (exit 0, zero events).",
+      );
+      return { provider: PROVIDER, status: "skipped", reason: "muse-cli-no-allowance", events: [] };
+    }
+    return { provider: PROVIDER, status: "skipped", reason: "muse-cli-unavailable", events: [] };
   }
   const accessToken = await readMuseCodeAccessTokenFromKeychain({ execFileImpl, platform });
   if (!accessToken) {

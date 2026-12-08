@@ -1,13 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  MUSE_CODE_NO_USAGE_REASON,
   MUSE_CODE_PRODUCER_ID,
   collectMuseCode,
   fetchMuseCodeKey,
+  noAllowanceReasonFromMuseUsage,
   quotaEventsFromMuseCode,
+  quotaEventsFromMuseCodeNoUsage,
   quotaReadingsFromMuseCode,
   payloadFromMuseUsage,
   readMuseCodeAccessTokenFromKeychain,
+  readMuseUsageStateViaCli,
   readMuseUsageViaCli,
 } from "../muse-code-usage-collector.mjs";
 
@@ -505,12 +509,100 @@ describe("muse CLI source (default, no keychain call)", () => {
     expect(p.subs_usage.window).toEqual({ used_percent: 1, resets_at: 1795485725000 });
     expect(await readMuseUsageViaCli({ execFileImpl: async () => ({ stdout: usageJson }) })).toEqual(p);
   });
+
+  // The exact document the CLI printed live on 2026-12-07 after the 5h
+  // window rolled over: the subscription is live, the new window has not
+  // started, and the server sent no usage object at all.
+  const noUsageJson = JSON.stringify({
+    schemaVersion: 1,
+    allowance: null,
+    reason: "server_sent_no_usage",
+    hint: "the server sent no usage data for this subscription; this can happen before your first use in a new window",
+  });
+
+  it("emits the untouched 5h window when the CLI reports server_sent_no_usage", async () => {
+    const execFileImpl = vi.fn(async () => ({ stdout: noUsageJson }));
+    const result = await collectMuseCode({ execFileImpl, now: OBSERVED });
+    expect(result.status).toBe("ok");
+    expect(result.events).toHaveLength(1);
+    const [event] = result.events;
+    expect(event.label).toBe("5h window");
+    expect(event.credits).toBe(100);
+    expect(event.metadata.quotaWindow).toBe("5h");
+    expect(event.metadata.bucketId).toBe("rolling-5h");
+    expect(event.metadata.usedPercent).toBe(0);
+    expect(event.metadata.resetAt).toBeNull();
+    expect(event.metadata.isExhausted).toBe(false);
+    expect(event.metadata.cli_reason).toBe(MUSE_CODE_NO_USAGE_REASON);
+    expect(event.metadata.window_state).toBe("not-started");
+    expect(event.occurredAt).toBe(OBSERVED_ISO);
+  });
+
+  it("skips with muse-cli-no-allowance when the CLI states another reason", async () => {
+    const execFileImpl = vi.fn(async () => ({
+      stdout: JSON.stringify({ schemaVersion: 1, allowance: null, reason: "no_active_subscription" }),
+    }));
+    const result = await collectMuseCode({ execFileImpl, now: OBSERVED });
+    expect(result.status).toBe("skipped");
+    expect(result.reason).toBe("muse-cli-no-allowance");
+    expect(result.events).toEqual([]);
+  });
+
+  it("readMuseUsageStateViaCli classifies payload, no-usage, no-allowance and unavailable", async () => {
+    const payloadState = await readMuseUsageStateViaCli({
+      execFileImpl: async () => ({ stdout: usageJson }),
+    });
+    expect(payloadState.kind).toBe("payload");
+    expect(payloadState.payload.subs_usage.weekly.used_percent).toBe(18);
+    expect(
+      await readMuseUsageStateViaCli({ execFileImpl: async () => ({ stdout: noUsageJson }) }),
+    ).toEqual({ kind: "no-usage", reason: "server_sent_no_usage" });
+    expect(
+      await readMuseUsageStateViaCli({
+        execFileImpl: async () => ({
+          stdout: JSON.stringify({ allowance: null, reason: "no_active_subscription" }),
+        }),
+      }),
+    ).toEqual({ kind: "no-allowance", reason: "no_active_subscription" });
+    expect(
+      await readMuseUsageStateViaCli({
+        execFileImpl: async () => {
+          throw new Error("not logged in");
+        },
+      }),
+    ).toEqual({ kind: "unavailable" });
+    expect(
+      await readMuseUsageStateViaCli({ execFileImpl: async () => ({ stdout: "nope" }) }),
+    ).toEqual({ kind: "unavailable" });
+    // The payload-or-null wrapper still collapses every non-payload state.
+    expect(await readMuseUsageViaCli({ execFileImpl: async () => ({ stdout: noUsageJson }) })).toBeNull();
+  });
+
+  it("noAllowanceReasonFromMuseUsage only fires on a null allowance carrying a reason", () => {
+    expect(noAllowanceReasonFromMuseUsage(JSON.parse(noUsageJson))).toBe("server_sent_no_usage");
+    expect(noAllowanceReasonFromMuseUsage(JSON.parse(usageJson))).toBeNull();
+    expect(noAllowanceReasonFromMuseUsage({ allowance: null })).toBeNull();
+    expect(noAllowanceReasonFromMuseUsage({ allowance: null, reason: 42 })).toBeNull();
+    expect(noAllowanceReasonFromMuseUsage(null)).toBeNull();
+    expect(noAllowanceReasonFromMuseUsage("server_sent_no_usage")).toBeNull();
+  });
 });
 
 describe("shared-contract compliance", () => {
   it("every event validates against the v2 ingest event schema", async () => {
     const { UsageTelemetryV2EventSchema } = await import("@jaywedgeworth22/congress-trading-shared");
     for (const event of quotaEventsFromMuseCode(goodPayload(), OBSERVED)) {
+      const parsed = UsageTelemetryV2EventSchema.safeParse(event);
+      expect(
+        parsed.success,
+        `${event.label}: ${JSON.stringify(parsed.error?.issues ?? [])}`,
+      ).toBe(true);
+    }
+  });
+
+  it("the no-usage 5h event validates against the v2 ingest event schema", async () => {
+    const { UsageTelemetryV2EventSchema } = await import("@jaywedgeworth22/congress-trading-shared");
+    for (const event of quotaEventsFromMuseCodeNoUsage(OBSERVED)) {
       const parsed = UsageTelemetryV2EventSchema.safeParse(event);
       expect(
         parsed.success,

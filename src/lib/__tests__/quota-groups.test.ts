@@ -157,6 +157,37 @@ describe("pickPrimarySource", () => {
     );
     expect(chosen).toBeNull();
   });
+
+  it("keeps an old candidate whose window has not reset yet", () => {
+    const chosen = pickPrimarySource(
+      [
+        candidate({
+          source: "api.meta.ai",
+          reportedAt: "2026-10-09T12:00:00.000Z",
+          freshness: "old",
+          resetAt: "2026-10-19T00:00:00.000Z",
+          remainingPercent: 64,
+        }),
+      ],
+      nowMs,
+    );
+    expect(chosen?.remainingPercent).toBe(64);
+  });
+
+  it("returns null for an old candidate whose window already reset", () => {
+    const chosen = pickPrimarySource(
+      [
+        candidate({
+          source: "api.meta.ai",
+          reportedAt: "2026-10-09T12:00:00.000Z",
+          freshness: "old",
+          resetAt: "2026-10-10T00:00:00.000Z",
+        }),
+      ],
+      nowMs,
+    );
+    expect(chosen).toBeNull();
+  });
 });
 
 describe("buildQuotaGroups", () => {
@@ -220,6 +251,50 @@ describe("buildQuotaGroups", () => {
         claudeEvent({
           occurredAt: "2026-10-09T12:00:00.000Z",
           metadata: { bucketId: "anthropic:five_hour", source: "codecaps" },
+        }),
+      ],
+      NOW,
+    );
+    expect(groups.find((group) => group.provider === "anthropic")?.windows ?? []).toHaveLength(0);
+  });
+
+  it("keeps a weekly window whose reset is still ahead when its last report is older than forty-eight hours", () => {
+    const groups = buildQuotaGroups(
+      [
+        claudeEvent({
+          occurredAt: "2026-10-09T12:00:00.000Z",
+          credits: 64,
+          label: "weekly",
+          metadata: {
+            bucketId: "weekly",
+            quotaWindow: "weekly",
+            source: "api.meta.ai",
+            resetAt: "2026-10-19T00:00:00.000Z",
+          },
+        }),
+      ],
+      NOW,
+    );
+    const windows = groups.find((group) => group.provider === "anthropic")?.windows ?? [];
+    expect(windows).toHaveLength(1);
+    expect(windows[0]?.primary.remainingPercent).toBe(64);
+    expect(windows[0]?.primary.freshness).toBe("old");
+    expect(windows[0]?.primary.resetAt).toBe("2026-10-19T00:00:00.000Z");
+  });
+
+  it("omits an old window whose reset has already passed", () => {
+    const groups = buildQuotaGroups(
+      [
+        claudeEvent({
+          occurredAt: "2026-10-09T12:00:00.000Z",
+          credits: 64,
+          label: "weekly",
+          metadata: {
+            bucketId: "weekly",
+            quotaWindow: "weekly",
+            source: "api.meta.ai",
+            resetAt: "2026-10-10T00:00:00.000Z",
+          },
         }),
       ],
       NOW,
