@@ -70,6 +70,42 @@ describe("projectQuotaWindows", () => {
     });
   });
 
+  it("carries confirmedAt onto the window without moving occurredAt or reportedAt", () => {
+    const result = projectQuotaWindows([
+      {
+        provider: "muse",
+        label: "Free weekly limit",
+        credits: 29,
+        limit: 100,
+        occurredAt: "2026-12-08T15:55:58.000Z",
+        confirmedAt: "2026-12-08T17:10:00.000Z",
+        metadata: { bucketId: "muse:free-weekly", source: "subscription-status-cli" },
+      },
+    ]);
+
+    expect(result.windows[0]).toMatchObject({
+      remainingPercent: 29,
+      occurredAt: "2026-12-08T15:55:58.000Z",
+      reportedAt: "2026-12-08T15:55:58.000Z",
+      confirmedAt: "2026-12-08T17:10:00.000Z",
+    });
+  });
+
+  it("leaves confirmedAt null on a window that was never confirmed", () => {
+    const result = projectQuotaWindows([
+      {
+        provider: "muse",
+        label: "Free weekly limit",
+        credits: 29,
+        limit: 100,
+        occurredAt: "2026-12-08T15:55:58.000Z",
+        metadata: { bucketId: "muse:free-weekly", source: "subscription-status-cli" },
+      },
+    ]);
+
+    expect(result.windows[0]?.confirmedAt).toBeNull();
+  });
+
   it("prefers metadata.reportedAt over occurredAt for freshness fields", () => {
     const result = projectQuotaWindows([
       {

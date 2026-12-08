@@ -6,6 +6,15 @@
 //   - free weekly limit (with reset time)
 //   - additional tokens balance (no reset reported by the CLI)
 //
+// When a complete parse (both windows) finds a window unchanged since the
+// last posted measurement, the collector does not re-post the measurement;
+// it posts a confirmation record instead (see buildQuotaConfirmationEvent in
+// scripts/lib/quota-event.mjs).  The read side uses the confirmation only to
+// judge staleness, so an unchanged window stays visibly current inside the
+// 30-minute stale threshold without its measurement ever looking new, and
+// without any usage/reset alert side effects.  Partial parses confirm
+// nothing.
+//
 // Why this runs on the collector VM via cron, NOT a Mac LaunchAgent:
 //   The CLI is not Jay's local OAuth tool; it is the provider-managed
 //   `subscription-status` binary, reachable only from the collector VM.
@@ -45,7 +54,11 @@ import { z } from "zod";
 
 import { MUSE_PRODUCER_ID, postUsageBatches } from "./lib/session-token-collectors.mjs";
 import { resolveCollectorToken } from "./lib/run-session-token-collector.mjs";
-import { buildQuotaEvent, clampPercent } from "./lib/quota-event.mjs";
+import {
+  buildQuotaConfirmationEvent,
+  buildQuotaEvent,
+  clampPercent,
+} from "./lib/quota-event.mjs";
 
 const execFileAsync = promisify(execFile);
 const INGEST_URL =
@@ -370,7 +383,19 @@ export function snapshotFromEvents(events, { now = new Date() } = {}) {
 /** True when the events' per-bucket credits/resetAt/planType differ from the snapshot.
  *  A missing or wrong-producer snapshot counts as "no prior state" -> changed. */
 export function readingsChanged(events, snapshot) {
+  return changedBucketIds(events, snapshot).size > 0;
+}
+
+/**
+ * The set of bucket ids whose credits/resetAt/planType differ from the
+ * snapshot.  A missing or wrong-producer snapshot counts as "no prior state"
+ * -> every current bucket is changed.  A bucket present in the snapshot but
+ * absent from the current parse is NOT listed: its absence is a parse gap,
+ * handled by the completeness gate, never by a change post or a confirmation.
+ */
+export function changedBucketIds(events, snapshot) {
   const next = bucketEntriesFromEvents(events);
+  const changed = new Set();
   if (
     !snapshot ||
     typeof snapshot !== "object" ||
@@ -378,19 +403,87 @@ export function readingsChanged(events, snapshot) {
     !snapshot.buckets ||
     typeof snapshot.buckets !== "object"
   ) {
-    return Object.keys(next).length > 0;
+    for (const bucketId of Object.keys(next)) changed.add(bucketId);
+    return changed;
   }
   const prev = snapshot.buckets;
-  const bucketIds = new Set([...Object.keys(prev), ...Object.keys(next)]);
-  for (const bucketId of bucketIds) {
+  for (const [bucketId, b] of Object.entries(next)) {
     const a = prev[bucketId];
-    const b = next[bucketId];
-    if (!a || !b) return true;
-    if (a.credits !== b.credits) return true;
-    if ((a.resetAt ?? null) !== (b.resetAt ?? null)) return true;
-    if ((a.planType ?? null) !== (b.planType ?? null)) return true;
+    if (!a) {
+      changed.add(bucketId);
+      continue;
+    }
+    if (a.credits !== b.credits) changed.add(bucketId);
+    else if ((a.resetAt ?? null) !== (b.resetAt ?? null)) changed.add(bucketId);
+    else if ((a.planType ?? null) !== (b.planType ?? null)) changed.add(bucketId);
   }
-  return false;
+  return changed;
+}
+
+/**
+ * True only when the parse produced BOTH Muse windows.  A parse missing a
+ * window is partial: it may still post a genuine change for the window it
+ * has, but it must never confirm anything — a confirmation asserts the
+ * producer re-observed the full current state, and a partial parse did not.
+ */
+export function isCompleteMuseParse(events) {
+  const bucketIds = new Set(
+    events
+      .map((event) => event?.metadata?.bucketId)
+      .filter((bucketId) => typeof bucketId === "string" && bucketId),
+  );
+  return bucketIds.has(WEEKLY_BUCKET) && bucketIds.has(ADDITIONAL_BUCKET);
+}
+
+/**
+ * Confirmation events for the buckets a complete, successful parse found
+ * UNCHANGED against the snapshot.  Returns [] unless the parse is complete
+ * and a usable snapshot exists — first runs, partial parses, and changed
+ * buckets produce no confirmations.  A confirmation is built from the
+ * just-parsed reading (this run's live CLI output, never a replay), carries
+ * no credits, and leaves the stored measurement's timestamps untouched; the
+ * read side matches it to the stored measurement by the confirmed values.
+ */
+export function confirmationEventsFromEvents(events, snapshot, { confirmedAtIso } = {}) {
+  if (!isCompleteMuseParse(events)) return [];
+  if (
+    !snapshot ||
+    typeof snapshot !== "object" ||
+    snapshot.producerId !== PROVIDER ||
+    !snapshot.buckets ||
+    typeof snapshot.buckets !== "object"
+  ) {
+    return [];
+  }
+  const confirmed = confirmedAtIso ?? new Date().toISOString();
+  const changed = changedBucketIds(events, snapshot);
+  const confirmations = [];
+  for (const event of events) {
+    const bucketId = event?.metadata?.bucketId;
+    if (typeof bucketId !== "string" || !bucketId) continue;
+    if (changed.has(bucketId)) continue;
+    confirmations.push(
+      buildQuotaConfirmationEvent({
+        provider: PROVIDER,
+        service: SERVICE,
+        reading: {
+          bucketId,
+          label: event.label,
+          quotaWindow: event.metadata?.quotaWindow ?? null,
+          remainingPercent: event.credits ?? null,
+          usedPercent: event.metadata?.usedPercent ?? null,
+          resetAt: event.metadata?.resetAt ?? null,
+          planType: event.metadata?.planType ?? null,
+          modelId: event.metadata?.modelId ?? null,
+          remainingUnknown: event.credits == null,
+          isExhausted: Boolean(event.metadata?.isExhausted),
+        },
+        source: SOURCE,
+        confirmedAtIso: confirmed,
+      }),
+    );
+  }
+  return confirmations;
 }
 
 async function readCollectorSnapshot({ stateRoot } = {}) {
@@ -463,24 +556,44 @@ async function main() {
     return;
   }
 
-  // Material-change gate: skip the ingest call and snapshot write entirely
-  // when the per-bucket credits/resetAt/planType are identical to the last
-  // successful post.  buildQuotaEvent salts eventId with occurredAtIso, so
-  // an unconditional post would write 2 rows every 15-min tick and saturate
-  // the read window in src/app/api/quota-windows/route.ts.
+  // Material-change gate: a bucket whose credits/resetAt/planType are
+  // identical to the last successful post is not re-posted as a measurement.
+  // buildQuotaEvent salts eventId with occurredAtIso, so an unconditional
+  // post would write 2 rows every 15-min tick and saturate the read window
+  // in src/app/api/quota-windows/route.ts — and would make the old
+  // measurement look newly measured.
+  //
+  // Instead, a complete successful parse (BOTH windows present) posts a
+  // confirmation for each unchanged bucket: a distinct record, carrying no
+  // credits, that the read side matches to the stored measurement by value
+  // and uses only for staleness.  The measurement's values and timestamps
+  // stay exactly as posted.  A partial parse confirms nothing, and a bucket
+  // with a genuine change posts a real measurement as before.
   const snapshot = await readCollectorSnapshot();
-  if (!readingsChanged(events, snapshot)) {
+  const changed = changedBucketIds(events, snapshot);
+  const measurementEvents = events.filter((event) =>
+    changed.has(event?.metadata?.bucketId),
+  );
+  const confirmations = confirmationEventsFromEvents(events, snapshot, {
+    confirmedAtIso: new Date().toISOString(),
+  });
+  if (measurementEvents.length === 0 && confirmations.length === 0) {
     log("no material change since last post; skipping ingest");
     return 0;
   }
+  if (measurementEvents.length === 0) {
+    log(
+      `no material change; posting ${confirmations.length} confirmation(s) for unchanged window(s)`,
+    );
+  }
 
-  summarise(events, { redacted: args.redacted });
+  summarise(measurementEvents, { redacted: args.redacted });
 
   // STAGE: ingest -- token resolution + postUsageBatches.
   const token = resolveCollectorToken(["MUSE_INGEST_TOKEN", "USAGE_INGEST_TOKEN"]);
   const ack = await runIngestStage(() =>
     postUsageBatches({
-      events,
+      events: [...measurementEvents, ...confirmations],
       ingestUrl: INGEST_URL,
       ingestToken: token,
       producerId: MUSE_PRODUCER_ID,
