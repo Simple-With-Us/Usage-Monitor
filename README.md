@@ -2,11 +2,23 @@
 
 # Usage Monitor
 
-Usage Monitor brings usage, cost, and subscription information into one dashboard.  It combines supported provider snapshots, telemetry sent by other apps, and OTLP metrics, with project attribution where that information is available.
+Usage Monitor is a self-hosted dashboard for AI usage, costs, budgets, and subscriptions.  It combines supported provider readings with telemetry sent by configured apps and can attribute usage to projects when that data is available.
 
 [App overview](https://simplewithus.com/usage-client/) · [Hosted dashboard](https://usage.jays.services) · [Local Monitor](https://simplewithus.com/usage-local/)
 
 The hosted dashboard requires access.  **Client Monitor** connects to a configured Usage Monitor server; **Local Monitor** provides an on-device workspace.  The app pages list the available builds and setup options.
+
+## Screenshots
+
+[Usage Monitor Client product page](https://simplewithus.com/usage-client/) · [Usage Monitor Local product page](https://simplewithus.com/usage-local/) for platform availability and more context.
+
+<img src="https://raw.githubusercontent.com/Simple-With-Us/Simple-With-Us/80606665506490320bd66b50dd3ef053a13632b2/assets/screenshots/usage-client/dashboard.webp" width="250" alt="Usage Monitor Client dashboard with real-time model quota tracking">
+
+Real-time AI model quota and usage monitoring on iPhone. Reference capture; interface details may have changed.
+
+<img src="https://raw.githubusercontent.com/Simple-With-Us/Simple-With-Us/80606665506490320bd66b50dd3ef053a13632b2/assets/screenshots/usage-local/overview.webp" width="250" alt="Usage Monitor Local overview with on-device subscription costs">
+
+On-device subscription cost tracking and quota monitoring. Reference capture; interface details may have changed.
 
 ## Key endpoints
 
