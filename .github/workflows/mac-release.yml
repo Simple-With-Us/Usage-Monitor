@@ -200,7 +200,9 @@ jobs:
             echo "::warning::sentry-cli missing; skipping dSYM upload"
             exit 0
           fi
-          sentry_cli_version="$(sentry-cli --version 2>/dev/null | awk '{print $NF}')"
+          if ! sentry_cli_version="$(sentry-cli --version 2>/dev/null | awk '{print $NF}')"; then
+            sentry_cli_version=""
+          fi
           case "$sentry_cli_version" in
             3.*) ;;
             *) echo "::warning::sentry-cli 3.x required (pinned 3.4.0) but found '${sentry_cli_version:-unusable}'; skipping dSYM upload"; exit 0 ;;
