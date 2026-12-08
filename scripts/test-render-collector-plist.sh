@@ -206,7 +206,28 @@ grep -q 'warning: could not probe com.jays.zcode-usage-collector' <<<"$out" || f
 [[ "$(bootstraps)" == 2 ]] || fail "probe error triggered a bootstrap"
 rm -f "$STATE7/probe-error-com.jays.zcode-usage-collector"
 
-# 8. The codex agent (UM-1692).  Its installed plist carries the shared hub
+# 8. An agent whose installed plist carries no custody path has not been
+# migrated to the injector yet (UM-1692):  the installer must skip it with a
+# warning and carry on.  The render refuses such a plist because it never
+# invents an operator value, and the installer aborts on a refusal, which
+# would leave every other collector unrendered.
+FIXHOME8="$TMP/home8"
+DEST8="$TMP/dest8"
+mkdir -p "$FIXHOME8/Library/LaunchAgents"
+sed -e 's#/ABSOLUTE/PATH/TO/node#/opt/homebrew/bin/node#' \
+    -e "s#/ABSOLUTE/PATH/TO/COLLECTORS#$DEST8#" \
+    -e "s#/ABSOLUTE/PATH/TO/CUSTODY.json#$FIXHOME8/custody/codex-custody.json#" \
+    -e "s#/ABSOLUTE/PATH/TO/HOME#$FIXHOME8#" \
+    -e 's#TELEMETRY-HUB-HOST#hub.example.com#' \
+    "$SCRIPTS/com.jays.codex-usage-collector.plist.example" > "$FIXHOME8/Library/LaunchAgents/com.jays.codex-usage-collector.plist"
+perl -0pi -e 's{\s*<string>[^<]*codex-custody\.json</string>}' "$FIXHOME8/Library/LaunchAgents/com.jays.codex-usage-collector.plist"
+before8="$(cksum "$FIXHOME8/Library/LaunchAgents/com.jays.codex-usage-collector.plist")"
+out="$(HOME="$FIXHOME8" UM_COLLECTORS_HOME="$DEST8" LAUNCHCTL_STUB_DIR="$STATE7" PATH="$STUBS:$PATH" bash "$INSTALL" --plists 2>&1)"; rc=$?
+[[ $rc -eq 0 ]] || fail "un-migrated agent installer exit $rc: $out"
+grep -q 'com.jays.codex-usage-collector: not migrated to the injector yet' <<<"$out" || fail "un-migrated agent not skipped with a warning: $out"
+[[ "$(cksum "$FIXHOME8/Library/LaunchAgents/com.jays.codex-usage-collector.plist")" == "$before8" ]] || fail "un-migrated agent plist was modified"
+
+# 9. The codex agent (UM-1692).  Its installed plist carries the shared hub
 # token map inline, which gives the codex collector every other consumer's
 # credential too.  The rendered agent must drop that map — the codex consumer
 # gets its own named grant through the injector — and must keep the operator's

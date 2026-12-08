@@ -23,10 +23,14 @@
 # after merging collector changes to refresh the copy.
 #
 # --plists also renders the injector-driven collector LaunchAgents (the ones
-# whose templates run collector-injector.mjs, today ZCode and Kimi) from
-# their repo templates via render-collector-plist.sh, with the injector mode
-# read out of the injector source (UM-1691): an installed plist is a build
-# artifact of the installer, not a hand edit, so its mode cannot drift.
+# whose templates run collector-injector.mjs, today ZCode, Kimi and Codex)
+# from their repo templates via render-collector-plist.sh, with the injector
+# mode read out of the injector source (UM-1691): an installed plist is a
+# build artifact of the installer, not a hand edit, so its mode cannot drift.
+# An installed agent that carries no custody path has not been migrated to
+# the injector yet; it is skipped with a warning and left as it is, because
+# the render refuses to invent an operator value and a refusal here would
+# abort the installer and leave every other collector unrendered (UM-1692).
 #
 # --plists also runs the subscription-quota LaunchAgent through
 # run-subscription-quota-collector.sh, which reads the Claude Code OAuth
@@ -124,6 +128,13 @@ for plist in "$AGENTS_DIR"/com.jays.*collector.plist; do
   echo "repointed + reloaded $label"
 done
 
+# The installed plist's custody-file path:  ProgramArguments index 4, the
+# fifth argument of an injector-driven agent.
+custody_of() {
+  sed -n '/<key>ProgramArguments<\/key>/,/<\/array>/p' "$1" | \
+    ARG_INDEX=4 perl -ne 'if (/<string>([^<]*)<\/string>/) { print "$1\n" if $n == $ENV{ARG_INDEX}; $n++ }' | head -n 1
+}
+
 # Render the injector-driven collector LaunchAgents from their templates
 # (UM-1691).  Hand-edited installed plists drifted once already: their
 # injector mode said "machine-identity" while collector-injector.mjs accepts
@@ -139,6 +150,14 @@ for template in "$SRC"/scripts/com.jays.*.plist.example; do
   label="$(basename "$template" .plist.example)"
   plist="$AGENTS_DIR/$label.plist"
   [[ -f "$plist" ]] || continue
+  # The custody file is the one operator value the render cannot invent, so
+  # an installed agent without one has not been migrated to the injector yet.
+  # Skip it with a warning:  the render would refuse it, and this installer
+  # aborts on a refusal, which would leave the other collectors unrendered.
+  if [[ "$(custody_of "$plist")" != /* ]]; then
+    echo "$label: not migrated to the injector yet (the installed plist carries no custody path); leaving it as-is"
+    continue
+  fi
   rendered="$("$SRC/scripts/render-collector-plist.sh" "$template" "$plist" "$DEST")"
   echo "$label: $rendered"
   # Reload when the plist changed — and also when the job is not loaded at
