@@ -38,6 +38,7 @@ import {
   codexSessionKeyFor,
   botFleetChildExclusionEnabled,
   canAdvanceCollectorCheckpoint,
+  configureCollectorSentryToken,
   expandHome,
   fileMayContainEventsSince,
   isBotFleetManagedCodexSession,
@@ -56,6 +57,11 @@ const PRODUCER_ID = process.env.CODEX_PRODUCER_ID || CODEX_PRODUCER_ID;
 const INGEST_URL =
   process.env.USAGE_MONITOR_INGEST_URL ||
   "https://usage.jays.services/api/ingest/usage";
+
+// The collector's own hub bearer name.  It is the name the injector delivers
+// for this producer, so a per-consumer grant reaches the collector without
+// the shared token map in its environment.
+export const COLLECTOR_HUB_TOKEN_ENV_NAMES = ["CODEX_TELEMETRY_HUB_TOKEN"];
 
 function log(message) {
   console.log(`[codex-usage-collector] ${message}`);
@@ -114,6 +120,7 @@ async function main() {
   } catch (error) {
     fail(error instanceof Error ? error.message : String(error));
   }
+  configureCollectorSentryToken(COLLECTOR_HUB_TOKEN_ENV_NAMES);
   const scanStatus = { complete: true };
   const events = await collectCodexEvents({ since: args.since, scanStatus });
   log(`parsed ${events.length} token event(s) since ${args.since.toISOString()}${args.resumedFromState ? " (incremental)" : ""}`);
