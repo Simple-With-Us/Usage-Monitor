@@ -374,7 +374,7 @@ upload_sentry_artifacts() {
   # errexit.
   local sentry_cli_version
   if ! sentry_cli_version="$(sentry-cli --version 2>/dev/null | awk '{print $NF}')" || [[ "$sentry_cli_version" != 3.* ]]; then
-    log "warning: sentry-cli 3.x required (pinned 3.4.0) but found '${sentry_cli_version:-unusable}'; skipping artifact upload"
+    log "warning: sentry-cli 3.x required (pinned) but found '${sentry_cli_version:-unusable}'; skipping artifact upload"
     return 0
   fi
   log "sentry: uploading debug files for project=${project} (token length ${#SENTRY_AUTH_TOKEN})"

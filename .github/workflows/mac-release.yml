@@ -205,7 +205,7 @@ jobs:
           fi
           case "$sentry_cli_version" in
             3.*) ;;
-            *) echo "::warning::sentry-cli 3.x required (pinned 3.4.0) but found '${sentry_cli_version:-unusable}'; skipping dSYM upload"; exit 0 ;;
+            *) echo "::warning::sentry-cli 3.x required (pinned) but found '${sentry_cli_version:-unusable}'; skipping dSYM upload"; exit 0 ;;
           esac
           echo "sentry: uploading debug files for project=usage-monitor (token length ${#SENTRY_AUTH_TOKEN})"
           if ! SENTRY_ORG=simple-with-us SENTRY_PROJECT=usage-monitor \
