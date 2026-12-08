@@ -86,6 +86,26 @@ export function quotaSourceFreshness(
   return "old";
 }
 
+/**
+ * Whether a candidate's window has expired.  Age alone is not enough: a
+ * window that has not reset yet has no successor reading, so its latest
+ * report is still the current value for that window however old it is.
+ * Expiring purely on age dropped Muse Code's weekly window from the
+ * groups after 48 hours without Muse Code use, even while the provider's
+ * 5h window kept reporting (its collector heartbeats through idle
+ * windows).  A window whose reset has passed, or that carries no reset,
+ * expires on age exactly as before.
+ */
+function isExpiredCandidate(
+  row: { reportedAt: string; resetAt: string | null },
+  nowMs: number,
+): boolean {
+  if (quotaSourceFreshness(row.reportedAt, nowMs) !== "expired") return false;
+  if (!row.resetAt) return true;
+  const resetMs = Date.parse(row.resetAt);
+  return !Number.isFinite(resetMs) || resetMs <= nowMs;
+}
+
 function sourceKindRank(source: string | null, collector: string | null): number {
   const s = (source ?? "").toLowerCase();
   const c = (collector ?? "").toLowerCase();
@@ -138,7 +158,7 @@ export function pickPrimarySource(
   candidates: QuotaSourceCandidate[],
   nowMs: number,
 ): QuotaSourceCandidate | null {
-  const eligible = candidates.filter((row) => quotaSourceFreshness(row.reportedAt, nowMs) !== "expired");
+  const eligible = candidates.filter((row) => !isExpiredCandidate(row, nowMs));
   if (eligible.length === 0) return null;
 
   const fresh = eligible.filter((row) => quotaSourceFreshness(row.reportedAt, nowMs) === "fresh");
@@ -193,8 +213,14 @@ function eventToCandidate(
   const label =
     via === "antigravity" ? antigravityDisplayLabel(event.label) : event.label;
   const reportedAt = quotaEventReportedAtIso(event.occurredAt, meta);
-  const freshness = quotaSourceFreshness(reportedAt, nowMs);
-  if (freshness === "expired") return null;
+  const resetAt = asString(meta.resetAt);
+  const rawFreshness = quotaSourceFreshness(reportedAt, nowMs);
+  if (rawFreshness === "expired" && isExpiredCandidate({ reportedAt, resetAt }, nowMs)) {
+    return null;
+  }
+  // A retained not-yet-reset window reports at the lowest visible tier:
+  // its value is current for the window, but the report itself is old.
+  const freshness: QuotaSourceFreshness = rawFreshness === "expired" ? "old" : rawFreshness;
 
   const omitted = asBoolean(meta.remainingUnknown) || event.credits == null;
   const limit = typeof event.limit === "number" && event.limit > 0 ? event.limit : 100;
@@ -221,7 +247,7 @@ function eventToCandidate(
     remainingPercent,
     remainingUnknown,
     isExhausted,
-    resetAt: asString(meta.resetAt),
+    resetAt,
     reportedAt,
     freshness: freshness as QuotaSourceFreshness,
     detail: sourceDetail(meta, rawKey),
