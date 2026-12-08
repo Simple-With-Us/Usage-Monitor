@@ -2,11 +2,12 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
-import { COLLECTOR_HUB_TOKEN_ENV_NAMES } from "../codex-usage-collector.mjs";
+import { COLLECTOR_HUB_TOKEN_ENV_NAMES, collectorHubBearer } from "../codex-usage-collector.mjs";
 import { collectorSentryConfig } from "../lib/collector-sentry-bridge.mjs";
-import { configureCollectorSentryToken } from "../lib/run-session-token-collector.mjs";
 
 const HUB_ENDPOINT = "https://telemetry.example";
+const SHARED = "test-only-shared-bearer-000000000000000";
+const SCOPED = "test-only-codex-hub-bearer-000000000000000";
 const COLLECTOR_SOURCE = new URL("../codex-usage-collector.mjs", import.meta.url);
 
 function injectedEnv(extra = {}) {
@@ -14,75 +15,61 @@ function injectedEnv(extra = {}) {
     COLLECTOR_SENTRY_ENABLED: "1",
     COLLECTOR_TELEMETRY_HUB_ENDPOINT: HUB_ENDPOINT,
     COLLECTOR_STRICT_INJECTED_SECRETS: "1",
-    CODEX_TELEMETRY_HUB_TOKEN: "test-only-codex-hub-bearer-000000000000000",
+    CODEX_TELEMETRY_HUB_TOKEN: SCOPED,
     ...extra,
   };
 }
 
 describe("codex collector scoped hub credential", () => {
-  it("names the hub bearer the injector delivers for this producer", () => {
+  it("names the hub credential the injector delivers for this producer", () => {
     expect(COLLECTOR_HUB_TOKEN_ENV_NAMES).toEqual(["CODEX_TELEMETRY_HUB_TOKEN"]);
   });
 
-  it("loads the injected bearer without reading the secret store", () => {
+  it("accepts only the injected value and never reaches for the store", () => {
     const env = injectedEnv();
-    let called = false;
-    expect(
-      configureCollectorSentryToken(COLLECTOR_HUB_TOKEN_ENV_NAMES, {
-        env,
-        fleetSecretsGet: () => {
-          called = true;
-          return "unused";
-        },
-      }),
-    ).toBe(true);
-    expect(called).toBe(false);
-    expect(env.COLLECTOR_TELEMETRY_HUB_TOKEN).toBe("test-only-codex-hub-bearer-000000000000000");
+    expect(collectorHubBearer(env)).toBe(SCOPED);
+    const empty = injectedEnv();
+    delete empty.CODEX_TELEMETRY_HUB_TOKEN;
+    expect(collectorHubBearer(empty)).toBeNull();
   });
 
-  it("produces a hub configuration that carries the injected bearer", () => {
-    const env = injectedEnv();
-    configureCollectorSentryToken(COLLECTOR_HUB_TOKEN_ENV_NAMES, { env });
-    const config = collectorSentryConfig(env, "openai-codex");
-    expect(config.destination).toBe("hub");
-    expect(config.token).toBe("test-only-codex-hub-bearer-000000000000000");
-  });
-
-  it("does not read the secret store while Sentry forwarding is disabled", () => {
-    let called = false;
-    expect(
-      configureCollectorSentryToken(COLLECTOR_HUB_TOKEN_ENV_NAMES, {
-        env: { COLLECTOR_SENTRY_ENABLED: "0" },
-        fleetSecretsGet: () => {
-          called = true;
-          return "unused";
-        },
-      }),
-    ).toBe(false);
-    expect(called).toBe(false);
-  });
-
-  it("keeps the shared hub token map from shadowing the injected bearer", () => {
-    // The shared map short-circuits the lookup and the receiver prefers it, so
-    // a per-consumer grant only takes effect once this collector's LaunchAgent
-    // stops carrying COLLECTOR_TELEMETRY_HUB_TOKENS_JSON.
+  it("wins over the shared per-host token map", () => {
     const env = injectedEnv({
-      COLLECTOR_TELEMETRY_HUB_TOKENS_JSON: JSON.stringify({ "openai-codex": "test-only-shared-bearer-000000000000000" }),
+      COLLECTOR_TELEMETRY_HUB_TOKENS_JSON: JSON.stringify({ "openai-codex": SHARED }),
     });
-    let called = false;
-    configureCollectorSentryToken(COLLECTOR_HUB_TOKEN_ENV_NAMES, {
-      env,
-      fleetSecretsGet: () => {
-        called = true;
-        return "unused";
-      },
-    });
-    expect(called).toBe(false);
-    expect(env.COLLECTOR_TELEMETRY_HUB_TOKEN).toBeUndefined();
+    const bearer = collectorHubBearer(env);
+    expect(bearer).toBe(SCOPED);
+    const config = collectorSentryConfig(env, "openai-codex", { hubToken: bearer });
+    expect(config.destination).toBe("hub");
+    expect(config.token).toBe(SCOPED);
   });
 
-  it("configures the hub credential before any collector event is sent", () => {
+  it("falls back to the shared map when no scoped credential is delivered", () => {
+    const env = injectedEnv({
+      COLLECTOR_TELEMETRY_HUB_TOKENS_JSON: JSON.stringify({ "openai-codex": SHARED }),
+    });
+    delete env.CODEX_TELEMETRY_HUB_TOKEN;
+    const bearer = collectorHubBearer(env);
+    expect(bearer).toBeNull();
+    const config = collectorSentryConfig(env, "openai-codex", { hubToken: bearer });
+    expect(config.token).toBe(SHARED);
+  });
+
+  it("leaves another producer's shared map entry untouched", () => {
+    const env = injectedEnv({
+      COLLECTOR_TELEMETRY_HUB_TOKENS_JSON: JSON.stringify({ "claude-code": SHARED }),
+    });
+    const config = collectorSentryConfig(env, "claude-code");
+    expect(config.token).toBe(SHARED);
+  });
+
+  it("does not configure a hub credential while Sentry forwarding is disabled", () => {
+    const env = injectedEnv({ COLLECTOR_SENTRY_ENABLED: "0" });
+    expect(collectorSentryConfig(env, "openai-codex", { hubToken: collectorHubBearer(env) })).toBeNull();
+  });
+
+  it("hands its own credential to the Sentry bridge", () => {
     const source = readFileSync(COLLECTOR_SOURCE, "utf8");
-    expect(source).toContain("configureCollectorSentryToken(COLLECTOR_HUB_TOKEN_ENV_NAMES)");
+    expect(source).toContain("flushCollectorSentry({ producerId: PRODUCER_ID, hubToken: hubBearer");
   });
 });
