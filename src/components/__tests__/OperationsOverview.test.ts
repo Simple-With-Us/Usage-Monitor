@@ -421,7 +421,13 @@ describe("OperationsOverview cards", () => {
     }));
     expect(html).toContain("Jay (Old)");
     expect(html).toContain("R2 is not enabled on this account.");
-    expect(html).not.toContain("116");
+    // The 116 guard covers the old account's own block only: it proves the
+    // account's leftover storage (116 GiB of ghost buckets) never renders
+    // there.  The card header's "Checked ... Nd ago" relative time is
+    // unrelated content and, 116 days after this fixture's fetchedAt,
+    // contains the same digits, so a whole-card assertion false-fails.
+    const oldAccountHtml = html.slice(html.indexOf("Jay (Old)"));
+    expect(oldAccountHtml).not.toContain("116");
     expect(html).not.toContain("Class A ops");
   });
 });
