@@ -87,7 +87,7 @@
   "dependencies": {
     "@datadog/browser-logs": "^7.15.0",
     "@datadog/browser-rum": "^7.9.0",
-    "@jaywedgeworth22/congress-trading-shared": "github:Simple-With-Us/congress-trading-shared#v2.9.0",
+    "@jaywedgeworth22/congress-trading-shared": "github:Simple-With-Us/congress-trading-shared#v2.10.0",
     "@prisma/adapter-better-sqlite3": "^7.0.0",
     "@prisma/client": "^7.0.0",
     "better-sqlite3": "^13.0.0",
