@@ -2,7 +2,7 @@
 
 The existing per-model collector is still the default. This mode deliberately reads the locally authenticated CLI's `/usage` command only; it does not collect transcripts, send an agent prompt, run a quota-start nudge, or automatically sign in. A failed, incomplete, or ambiguous reading is not published.
 
-1. As the intended Linux collector user, finish the interactive personal OAuth flow if necessary. End that terminal and verify the same user's login can be reused noninteractively. Never copy credentials from another installation.
+1. Confirm both identity boundaries with the rollout owner: an already configured, approved Antigravity quota source that returns the intended entitlement, and an approved scoped Usage Monitor ingest binding. They are separate: an ingest token cannot authenticate `agy` or substitute for an upstream subscription. The collector never configures login, imports credentials, or provisions a binding. If no approved upstream source for this entitlement exists, leave scheduled collection off. Verify the approved source noninteractively under the exact service identity.
 2. From a reviewed Usage Monitor checkout, with the same user runtime/D-Bus context that the service will have, run:
    ```sh
    ANTIGRAVITY_CLI_BIN=/usr/local/bin/agy node scripts/antigravity-usage-collector.mjs --grouped-agy --dry-run

@@ -25,6 +25,9 @@ assert.equal(clean.command.data.groups[1].buckets[0].reset_time, null);
 for (const modify of [
   (x) => { x.status = "ERROR"; },
   (x) => { x.command.data.groups.pop(); },
+  (x) => { x.command.data.groups.push({ name: "unexpected", buckets: [] }); },
+  (x) => { x.command.data.groups[0].buckets.push({ id: "new-model-weekly", window: "weekly", remaining_fraction: .5 }); },
+  (x) => { x.command.data.groups[0].buckets[0].reset_time = "not a date"; },
   (x) => { x.command.data.groups[0].buckets[0].window = "weekly"; },
   (x) => { x.command.data.groups[0].buckets.push(x.command.data.groups[0].buckets[0]); },
   (x) => { x.command.data.groups[1].buckets[0].remaining_fraction = null; },

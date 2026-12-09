@@ -18,10 +18,15 @@ export function checkedGroupedAntigravityEnvelope(payload) {
   const seen = new Set();
   const clean = [];
   for (const group of groups) {
-    if (typeof group?.name !== "string" || !Array.isArray(group.buckets)) continue;
+    if (!["Gemini Models", "Claude and GPT models"].includes(group?.name) ||
+        !Array.isArray(group.buckets) || group.buckets.length === 0) {
+      throw new Error("Invalid or unexpected Antigravity quota group.");
+    }
     const buckets = [];
     for (const bucket of group.buckets) {
-      if (!expected.has(bucket?.id)) continue;
+      if (!expected.has(bucket?.id)) {
+        throw new Error("Unexpected Antigravity quota bucket.");
+      }
       const value = bucket.remaining_fraction;
       if (seen.has(bucket.id) || bucket.window !== expected.get(bucket.id) ||
           typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
@@ -30,6 +35,10 @@ export function checkedGroupedAntigravityEnvelope(payload) {
       const family = bucket.id.startsWith("gemini-") ? "Gemini Models" : "Claude and GPT models";
       if (group.name !== family) {
         throw new Error("Unexpected Antigravity quota family.");
+      }
+      if (bucket.reset_time != null &&
+          (typeof bucket.reset_time !== "string" || !Number.isFinite(Date.parse(bucket.reset_time)))) {
+        throw new Error("Invalid Antigravity quota reset time.");
       }
       seen.add(bucket.id);
       buckets.push({
