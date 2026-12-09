@@ -9,14 +9,14 @@ describe("resolveCredentials (service-token pass-through)", () => {
   it("maps INFISICAL_TOKEN in service-token form to serviceToken", () => {
     const creds = resolveCredentials({
       INFISICAL_TOKEN: FAKE_SERVICE_TOKEN,
-    } as NodeJS.ProcessEnv);
+    } as unknown as NodeJS.ProcessEnv);
     expect(creds.serviceToken).toBe(FAKE_SERVICE_TOKEN);
   });
 
   it("maps INFISICAL_UM_READ_TOKEN to serviceToken", () => {
     const creds = resolveCredentials({
       INFISICAL_UM_READ_TOKEN: FAKE_SERVICE_TOKEN,
-    } as NodeJS.ProcessEnv);
+    } as unknown as NodeJS.ProcessEnv);
     expect(creds.serviceToken).toBe(FAKE_SERVICE_TOKEN);
   });
 
@@ -24,7 +24,7 @@ describe("resolveCredentials (service-token pass-through)", () => {
     const creds = resolveCredentials({
       INFISICAL_CLIENT_ID: "generic-client-id",
       INFISICAL_CLIENT_SECRET: "generic-client-secret",
-    } as NodeJS.ProcessEnv);
+    } as unknown as NodeJS.ProcessEnv);
     expect(creds.serviceToken).toBeUndefined();
     expect(creds.clientId).toBe("generic-client-id");
     expect(creds.clientSecret).toBe("generic-client-secret");
@@ -33,7 +33,7 @@ describe("resolveCredentials (service-token pass-through)", () => {
   it("does not treat a non-service-token INFISICAL_TOKEN as a service token", () => {
     const creds = resolveCredentials({
       INFISICAL_TOKEN: "opaque-access-token",
-    } as NodeJS.ProcessEnv);
+    } as unknown as NodeJS.ProcessEnv);
     expect(creds.serviceToken).toBeUndefined();
   });
 });
