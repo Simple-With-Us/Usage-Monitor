@@ -74,7 +74,7 @@ export function readGroupedAntigravityQuota(bin) {
     }
     let raw;
     try {
-      raw = execFileSync(bin, ["-p", "/usage", "--output-format", "json"], {
+      raw = execFileSync(bin, ["usage", "--json"], {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
         timeout: 15_000,

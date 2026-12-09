@@ -46,7 +46,7 @@ if (process.platform === "linux") {
     process.env.USAGE_INGEST_TOKEN = String(process.pid); // Non-secret marker only.
     const fake = [
       "#!/bin/sh", "set -e",
-      'test "$*" = "-p /usage --output-format json"',
+      'test "$*" = "usage --json"',
       'test -z "$USAGE_INGEST_TOKEN"',
       'test "$BROWSER" = "/usr/bin/true"',
       'test "$XDG_OPEN" = "/usr/bin/true"',
