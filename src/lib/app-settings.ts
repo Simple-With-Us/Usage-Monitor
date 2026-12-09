@@ -15,8 +15,15 @@
 //
 // Runtime contract (fleet-wide canonical pattern):
 //   - init()        loads every secret for the project+environment into an
-//                   in-memory cache at startup.  When universal-auth
-//                   credentials are absent (local dev, CI, build) it stays in
+//                   in-memory cache at startup.  When a scoped service token
+//                   is present (INFISICAL_TOKEN, the Coolify bootstrap name,
+//                   resolved by scripts/lib/infisical-app-auth-env.mjs) it
+//                   runs in service-token mode instead: the token is the
+//                   loader's only credential, the 5-minute refresh and the
+//                   admin write-through run on it unchanged, and a 401
+//                   surfaces instead of triggering a re-login.  When
+//                   universal-auth credentials are absent (local dev, CI,
+//                   build) it stays in
 //                   env-fallback mode and reads process.env live — no network.
 //                   When credentials ARE present but the Infisical load fails,
 //                   it logs LOUDLY and stays in env-fallback mode: the
@@ -281,15 +288,25 @@ export function resolveInfisicalEnvironment(
 export interface AppSettingsCredentials {
   clientId?: string;
   clientSecret?: string;
+  /**
+   * Scoped Infisical service token (read + write on the usage-monitor
+   * project, prod, path /).  The adapter resolves it from INFISICAL_TOKEN
+   * (the Coolify bootstrap name for this app) or INFISICAL_UM_READ_TOKEN,
+   * and only for values in service-token form (`st.` prefix).  When it is
+   * present the loader runs in service-token mode and the universal-auth
+   * pair is not used, even if it is also present.
+   */
+  serviceToken?: string;
 }
 
-function resolveCredentials(
+export function resolveCredentials(
   env: NodeJS.ProcessEnv = process.env
 ): AppSettingsCredentials {
   const auth = resolveUmInfisicalEnv(env);
   return {
     clientId: auth.clientId,
     clientSecret: auth.clientSecret,
+    serviceToken: auth.serviceToken,
   };
 }
 
@@ -392,6 +409,7 @@ export class AppSettingsService {
   init(options?: {
     clientId?: string;
     clientSecret?: string;
+    serviceToken?: string;
     environment?: string;
     refreshIntervalMs?: number;
     infisicalUrl?: string;
@@ -406,19 +424,22 @@ export class AppSettingsService {
   private async doInit(options: {
     clientId?: string;
     clientSecret?: string;
+    serviceToken?: string;
     environment?: string;
     refreshIntervalMs?: number;
     infisicalUrl?: string;
     fetchImpl?: typeof fetch;
   }): Promise<void> {
     const envCreds = resolveCredentials();
+    const serviceToken = options.serviceToken ?? envCreds.serviceToken;
     const clientId = options.clientId ?? envCreds.clientId;
     const clientSecret = options.clientSecret ?? envCreds.clientSecret;
     const projectId = resolveInfisicalProjectId();
-    if (!clientId || !clientSecret) {
+    if (!serviceToken && (!clientId || !clientSecret)) {
       console.warn(
-        "[app-settings] No Infisical universal-auth credentials " +
-          "(INFISICAL_CLIENT_ID/INFISICAL_CLIENT_SECRET or " +
+        "[app-settings] No Infisical credentials " +
+          "(INFISICAL_TOKEN service token, or the universal-auth pair " +
+          "INFISICAL_CLIENT_ID/INFISICAL_CLIENT_SECRET or " +
           "INFISICAL_UM_CLIENT_ID/INFISICAL_UM_CLIENT_SECRET); " +
           "running in env-fallback mode. Tunable knobs read process.env. See INFISICAL.md."
       );
@@ -437,21 +458,32 @@ export class AppSettingsService {
       options.refreshIntervalMs ??
       this.readRefreshIntervalMsFromEnv() ??
       DEFAULT_REFRESH_MS;
-    const client = createInfisicalSettings({
+    // The shared library requires exactly one credential form.  In
+    // service-token mode the token is passed on its own; the pinned
+    // library type predates the `serviceToken` option, so the option is
+    // carried on a widened config object (passing a variable, not an
+    // object literal, keeps this compiling against the current pin, and
+    // the pin bump in the swap runbook activates the mode at runtime).
+    const clientConfig: Parameters<typeof createInfisicalSettings>[0] & {
+      serviceToken?: string;
+    } = {
       projectId,
       environment,
       refreshIntervalMs,
       infisicalUrl: options.infisicalUrl,
-      clientId,
-      clientSecret,
       fetchImpl: options.fetchImpl,
       onRefreshError: (error) => {
         // The client already logs loudly; this hook is the seam for
         // alerting without ever receiving secret values.
         console.error(`[app-settings] background refresh hook: ${error.message}`);
       },
-    });
+      ...(serviceToken
+        ? { serviceToken }
+        : { clientId, clientSecret }),
+    };
+    let client: InfisicalSettings | null = null;
     try {
+      client = createInfisicalSettings(clientConfig);
       await client.init();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -461,7 +493,7 @@ export class AppSettingsService {
           `the deploy-time env sync already carries Infisical values. See INFISICAL.md.`
       );
       try {
-        client.stop();
+        client?.stop();
       } catch {
         // best effort
       }
@@ -471,7 +503,8 @@ export class AppSettingsService {
     this.infisicalMode = true;
     console.info(
       `[app-settings] Loaded settings from Infisical (usage-monitor project, ` +
-        `environment "${environment}", refresh every ${refreshIntervalMs} ms).`
+        `environment "${environment}", refresh every ${refreshIntervalMs} ms, ` +
+        `auth ${serviceToken ? "service-token" : "universal-auth"}).`
     );
   }
 

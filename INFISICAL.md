@@ -166,6 +166,27 @@ zero-dependency `createInfisicalSettings` from
 `@jaywedgeworth22/congress-trading-shared`
 (`github:Simple-With-Us/congress-trading-shared#v2.9.0`, the fleet pin; same commit as the org tag).
 
+**Runtime bootstrap (end state):** the settings loader's bootstrap
+credential is one scoped Infisical service token for the `usage-monitor`
+project (prod, path `/`, read + write — write is required because admin
+saves write through to Infisical first).  Coolify holds it as
+`INFISICAL_TOKEN`, the boot injector (`scripts/infisical-run.mjs`) already
+accepts that name and skips universal-auth login when a token is present,
+and the loader passes the same token to `createInfisicalSettings` as its
+`serviceToken` option: in token mode the token is the loader's only
+credential, the 5-minute refresh and the admin write-through run on it
+unchanged, and a 401 surfaces instead of triggering a re-login.  The
+loader log line reports the active mode (`auth service-token`).  The
+universal-auth pair (`INFISICAL_CLIENT_ID` / `INFISICAL_CLIENT_SECRET`, or
+the `INFISICAL_UM_*` pair) remains a supported fallback only until the
+swap is verified live; the machine identity is retired as this app's
+bootstrap once the token route is proven (health endpoint, `/api/ready`,
+and the loader's service-token log line), at which point the pair is
+removed from Coolify.  Activating token mode also requires the shared
+library release that adds the `serviceToken` option: bump the exact
+`congress-trading-shared` pin in `package.json` to that release before
+setting `INFISICAL_TOKEN` in Coolify.
+
 ## Admin gating
 
 This app is single-admin: the dashboard session (`DASHBOARD_PASSWORD` login)
@@ -202,8 +223,8 @@ surface is hidden from non-admins entirely.
 ## Rotation
 
 1. Change the value in the Infisical `usage-monitor` project (right
-   environment, path `/`) — via the Infisical dashboard or the CLI with the
-   machine identity.  Knobs take effect within one refresh interval (or
+   environment, path `/`) — via the Infisical dashboard, or the CLI
+   presenting the app's scoped service token.  Knobs take effect within one refresh interval (or
    `POST /api/settings/runtime`, or SIGHUP); no redeploy.
 2. Secrets rotated in Infisical flow through the existing Infisical→Coolify
    env sync; trigger a redeploy (or wait for the sync's auto-restart) so the
