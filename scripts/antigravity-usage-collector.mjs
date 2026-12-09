@@ -11,7 +11,9 @@
 // endpoint.
 //
 // Usage:
-//   node scripts/antigravity-usage-collector.mjs [--dry-run] [--debug]
+//   node scripts/antigravity-usage-collector.mjs [--dry-run] [--debug] [--grouped-agy]
+//   --grouped-agy is a deliberate Linux-only mode for an authenticated
+//   service user. It is never an automatic fallback for the existing job.
 //
 // Required env (see docs/rollouts/2026-08-11-antigravity-usage-collector.md):
 //   ANTIGRAVITY_INGEST_TOKEN   - the token half of the "antigravity-cli:<token>"
@@ -73,11 +75,13 @@ import {
   rollupQuotaWindowKey,
 } from "./lib/quota-window-display.mjs";
 import { resolveCollectorToken } from "./lib/antigravity-usage-run-session-token-collector.mjs";
+import { readGroupedAntigravityQuota } from "./lib/antigravity-grouped-read.mjs";
 
 const DRY_RUN = process.argv.includes("--dry-run");
 const DEBUG = process.argv.includes("--debug");
 
 const CLI_BIN = process.env.ANTIGRAVITY_CLI_BIN || "agy";
+const GROUPED_AGY = process.argv.includes("--grouped-agy");
 const USAGE_CLI_BIN = process.env.ANTIGRAVITY_USAGE_BIN || "";
 const INCLUDE_AUTOCOMPLETE = process.argv.includes("--all-models");
 const PRODUCER_ID = process.env.ANTIGRAVITY_PRODUCER_ID || "antigravity-cli";
@@ -604,7 +608,7 @@ async function postBatch(events, ingestToken) {
 }
 
 async function main() {
-  const ingestToken = await resolveCollectorToken([
+  const ingestToken = DRY_RUN ? null : await resolveCollectorToken([
     "ANTIGRAVITY_INGEST_TOKEN",
     "USAGE_INGEST_TOKEN",
   ]);
@@ -614,8 +618,10 @@ async function main() {
     );
   }
 
-  const { source, raw } = runAntigravityCli();
-  if (DEBUG) log(`raw CLI output (${source}):\n${raw}`);
+  const { source, raw } = GROUPED_AGY
+    ? { source: "agy-grouped", raw: JSON.stringify(readGroupedAntigravityQuota(process.env.ANTIGRAVITY_CLI_BIN || "/usr/local/bin/agy")) }
+    : runAntigravityCli();
+  if (DEBUG && !GROUPED_AGY) log(`raw CLI output (${source}):\n${raw}`);
 
   let parsedJson;
   try {
