@@ -27,7 +27,7 @@ The website **Download For Local** JSON is the package.  There is no bundle key 
 3. Usage Local Monitor → Settings → **Import Package** → pick the JSON → Merge (usual) or Replace All Data.
 4. Re-enter API keys on each provider (Connect Account).
 
-Optional keys path (not the website JSON): on the Mac, `scripts/local-keys-bundle.mjs build --passphrase-file … --out ….umkeys`, then Settings → **Import Keys** and the passphrase from that file.
+Optional keys path (not the website JSON): on the Mac, build through Infisical — `node scripts/infisical-run.mjs -- node scripts/local-keys-bundle.mjs build --out ….umkeys` — then Settings → **Import Keys** and type the bundle passphrase (the `UMKEYS_PASSPHRASE` value held in Infisical; there is no passphrase file since Dec 8, 2026 — see `docs/rollouts/2026-12-08-umkeys-passphrase-infisical.md`).
 
 ## Verification
 

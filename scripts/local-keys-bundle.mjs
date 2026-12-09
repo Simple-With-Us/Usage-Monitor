@@ -16,16 +16,19 @@
  * Security rules (binding):
  *   - No secret VALUE is ever printed, logged, or embedded in an error.
  *     Names and counts only.
- *   - The passphrase comes from --passphrase-file (chmod 600), never argv.
+ *   - The passphrase comes from the UMKEYS_PASSPHRASE environment variable,
+ *     injected by Infisical through scripts/infisical-run.mjs (project
+ *     usage-monitor, environment prod, secret path /).  There is no
+ *     passphrase file and the passphrase is never argv.
  *
  * Subcommands:
  *   list                       Print provider source-name presence, without checking usable values.
- *   build  --passphrase-file <path> --out <path.umkeys>
+ *   build  --out <path.umkeys>   (run through scripts/infisical-run.mjs)
  *          [--providers a,b,c] [--config <local-export.json>]
  *          [--secrets-file <path>] [--iterations <n>]
  *   Keys come from Infisical-synced environment values.  --secrets-file names a KEY=VALUE
  *   fixture file for tests;  never point it at the retired flat secrets file.
- *   verify --passphrase-file <path> <path.umkeys>
+ *   verify <path.umkeys>         (run through scripts/infisical-run.mjs)
  */
 
 import crypto from "node:crypto";
@@ -166,32 +169,24 @@ function readSecretNames(secretsPath) {
   return new Set(readSecretsMap(secretsPath).keys());
 }
 
-/** Refuse group/world-readable passphrase files; read and trim one trailing newline. */
-export function readPassphraseFile(passphrasePath) {
-  // Stat and read through ONE file descriptor so the permission check and the
-  // read cannot be split by a path swap (TOCTOU).  A stat-then-read on the
-  // path would validate one file and read another.
-  let fd;
-  try {
-    fd = fs.openSync(passphrasePath, "r");
-  } catch {
-    throw new CliError(`Cannot read passphrase file at ${passphrasePath}.`);
+/** The Infisical secret name that carries the bundle passphrase. */
+export const PASSPHRASE_ENV_NAME = "UMKEYS_PASSPHRASE";
+
+/**
+ * Read the bundle passphrase from the environment.  In real use
+ * scripts/infisical-run.mjs injects it from Infisical (project
+ * usage-monitor, environment prod, secret path /); tests set it directly.
+ * There is deliberately no file route: the fleet does not use secrets files.
+ */
+export function readPassphraseFromEnvironment(env = process.env) {
+  const raw = env[PASSPHRASE_ENV_NAME];
+  const passphrase = typeof raw === "string" ? raw.replace(/\r?\n$/, "") : "";
+  if (passphrase === "") {
+    throw new CliError(
+      `${PASSPHRASE_ENV_NAME} is not set.  Run this script through scripts/infisical-run.mjs so Infisical injects it; there is no passphrase file.`
+    );
   }
-  try {
-    const stat = fs.fstatSync(fd);
-    if ((stat.mode & 0o077) !== 0) {
-      throw new CliError(
-        `Refusing to use ${passphrasePath}: it is group- or world-readable.  Run chmod 600 on it first.`
-      );
-    }
-    const passphrase = fs.readFileSync(fd, "utf8").replace(/\r?\n$/, "");
-    if (passphrase === "") {
-      throw new CliError("Passphrase file is empty.");
-    }
-    return passphrase;
-  } finally {
-    fs.closeSync(fd);
-  }
+  return passphrase;
 }
 
 // ---------------------------------------------------------------------------
@@ -390,7 +385,6 @@ function cmdList(args) {
 }
 
 function cmdBuild(args) {
-  const passphrasePath = requireArg(args, "--passphrase-file");
   const outPath = requireArg(args, "--out");
   const secretsPath = args.get("--secrets-file");
   const iterations = args.has("--iterations")
@@ -441,7 +435,7 @@ function cmdBuild(args) {
     config = parsed;
   }
 
-  const passphrase = readPassphraseFile(passphrasePath);
+  const passphrase = readPassphraseFromEnvironment();
   const secretsMap = readSecretsMap(secretsPath);
 
   const secrets = [];
@@ -497,13 +491,12 @@ function cmdBuild(args) {
   }
   console.log(`Config section embedded: ${config ? "yes" : "no"}`);
   console.log(`Iterations: ${iterations}`);
-  console.log(`Wrote ${outPath} (chmod 600).  Keep the passphrase off this Mac's clipboard.`);
+  console.log(`Wrote ${outPath} (chmod 600).  The passphrase lives only in Infisical.`);
 }
 
 function cmdVerify(args, positionals) {
-  const passphrasePath = requireArg(args, "--passphrase-file");
   if (positionals.length !== 1) {
-    throw new CliError("Usage: verify --passphrase-file <path> <path.umkeys>");
+    throw new CliError("Usage: verify <path.umkeys>");
   }
   const bundlePath = positionals[0];
   let envelope;
@@ -512,7 +505,7 @@ function cmdVerify(args, positionals) {
   } catch {
     throw new CliError(`Bundle file at ${bundlePath} is missing or not valid JSON.`);
   }
-  const passphrase = readPassphraseFile(passphrasePath);
+  const passphrase = readPassphraseFromEnvironment();
   const payload = decryptEnvelope(envelope, passphrase);
   const providers = Array.isArray(payload.secrets)
     ? payload.secrets.map((secret) => secret && secret.provider).filter(Boolean)
@@ -529,7 +522,6 @@ function cmdVerify(args, positionals) {
 // ---------------------------------------------------------------------------
 
 const FLAG_NAMES = new Set([
-  "--passphrase-file",
   "--out",
   "--providers",
   "--config",

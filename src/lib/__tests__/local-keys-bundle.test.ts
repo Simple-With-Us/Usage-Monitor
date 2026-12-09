@@ -40,13 +40,13 @@ const ROUND_TRIP_PASSPHRASE = "fixture-bundle-passphrase";
 const TEST_ITERATIONS = 100000;
 
 let tempDirectory: string;
-let passphraseFile: string;
 let secretsFile: string;
 let trapDirectory: string;
 let readerMarker: string;
 
 function runNode(args: string[], syncedEnv: Record<string, string> = {}) {
   const childEnv: NodeJS.ProcessEnv = {
+    UMKEYS_PASSPHRASE: ROUND_TRIP_PASSPHRASE,
     ...syncedEnv,
     HOME: tempDirectory, PATH: trapDirectory, FIXTURE_READER_MARKER: readerMarker,
     NODE_ENV: "test", VITEST: "true",
@@ -75,6 +75,7 @@ function runInProcess(args: string[], syncedEnv: Record<string, string> = {}) {
   const lines: string[] = [];
   try {
     process.env = {
+      UMKEYS_PASSPHRASE: ROUND_TRIP_PASSPHRASE,
       ...syncedEnv,
       HOME: tempDirectory, PATH: trapDirectory, FIXTURE_READER_MARKER: readerMarker,
       NODE_ENV: "test", VITEST: "true",
@@ -103,8 +104,6 @@ beforeAll(() => {
   for (const name of ["fleet-secrets", "infisical", "security"]) {
     fs.writeFileSync(path.join(trapDirectory, name), '#!/bin/sh\nprintf invoked >> "$FIXTURE_READER_MARKER"\nexit 99\n', { mode: 0o700 });
   }
-  passphraseFile = path.join(tempDirectory, "passphrase.txt");
-  fs.writeFileSync(passphraseFile, `${ROUND_TRIP_PASSPHRASE}\n`, { mode: 0o600 });
   secretsFile = path.join(tempDirectory, "fixture-secrets");
   fs.writeFileSync(
     secretsFile,
@@ -152,8 +151,6 @@ describe("local-keys-bundle CLI round-trip", () => {
 
     const buildResult = runCli([
       "build",
-      "--passphrase-file",
-      passphraseFile,
       "--out",
       outPath,
       "--secrets-file",
@@ -168,7 +165,7 @@ describe("local-keys-bundle CLI round-trip", () => {
     expect(buildResult.stdout).toContain("Skipped: openai");
     expectNoSecretValues(buildResult.combined);
 
-    const verifyResult = runCli(["verify", "--passphrase-file", passphraseFile, outPath]);
+    const verifyResult = runCli(["verify", outPath]);
     expect(verifyResult.status).toBe(0);
     expect(verifyResult.stdout).toContain("usage-monitor-local-keys-payload v1");
     expect(verifyResult.stdout).toContain("Providers (3): openrouter, xai, backblaze");
@@ -198,8 +195,6 @@ describe("local-keys-bundle CLI round-trip", () => {
     const outPath = path.join(tempDirectory, "wrong-pass.umkeys");
     const buildResult = runCli([
       "build",
-      "--passphrase-file",
-      passphraseFile,
       "--out",
       outPath,
       "--secrets-file",
@@ -211,9 +206,7 @@ describe("local-keys-bundle CLI round-trip", () => {
     ]);
     expect(buildResult.status).toBe(0);
 
-    const wrongPassphraseFile = path.join(tempDirectory, "wrong-passphrase.txt");
-    fs.writeFileSync(wrongPassphraseFile, "fixture-wrong-passphrase\n", { mode: 0o600 });
-    const verifyResult = runCli(["verify", "--passphrase-file", wrongPassphraseFile, outPath]);
+    const verifyResult = runCli(["verify", outPath], { UMKEYS_PASSPHRASE: "fixture-wrong-passphrase" });
     expect(verifyResult.status).toBe(1);
     expect(verifyResult.stderr).toContain("Decryption failed");
     expectNoSecretValues(verifyResult.combined);
@@ -224,8 +217,6 @@ describe("local-keys-bundle CLI round-trip", () => {
     const failedOutPath = path.join(tempDirectory, "never-written.umkeys");
     const failedBuild = runCli([
       "build",
-      "--passphrase-file",
-      passphraseFile,
       "--out",
       failedOutPath,
       "--secrets-file",
@@ -249,31 +240,24 @@ describe("local-keys-bundle CLI round-trip", () => {
 
     const weakPath = path.join(tempDirectory, "weak.umkeys");
     fs.writeFileSync(weakPath, JSON.stringify(weakEnvelope));
-    const pinnedPassphraseFile = path.join(tempDirectory, "pinned-passphrase.txt");
-    fs.writeFileSync(pinnedPassphraseFile, `${PINNED_PASSPHRASE}\n`, { mode: 0o600 });
-    const verifyResult = runCli(["verify", "--passphrase-file", pinnedPassphraseFile, weakPath]);
+    const verifyResult = runCli(["verify", weakPath], { UMKEYS_PASSPHRASE: PINNED_PASSPHRASE });
     expect(verifyResult.status).toBe(1);
     expect(verifyResult.stderr).toContain("below the minimum");
   });
 
-  it("refuses a group- or world-readable passphrase file", () => {
-    const openPassphraseFile = path.join(tempDirectory, "open-passphrase.txt");
-    fs.writeFileSync(openPassphraseFile, "fixture-open-passphrase\n", { mode: 0o644 });
-    fs.chmodSync(openPassphraseFile, 0o644);
+  it("fails closed when UMKEYS_PASSPHRASE is not set", () => {
     const outPath = path.join(tempDirectory, "refused.umkeys");
     const buildResult = runCli([
       "build",
-      "--passphrase-file",
-      openPassphraseFile,
       "--out",
       outPath,
       "--secrets-file",
       secretsFile,
       "--iterations",
       String(TEST_ITERATIONS),
-    ]);
+    ], { UMKEYS_PASSPHRASE: "" });
     expect(buildResult.status).toBe(1);
-    expect(buildResult.stderr).toContain("group- or world-readable");
+    expect(buildResult.stderr).toContain("UMKEYS_PASSPHRASE is not set");
     expect(fs.existsSync(outPath)).toBe(false);
   });
 });
@@ -350,7 +334,7 @@ describe("local-keys-bundle synced environment", () => {
 
   it("builds and verifies only the fixed catalog's synced values with private output", () => {
     const outPath = path.join(tempDirectory, "synced.umkeys");
-    const result = runCli(["build", "--passphrase-file", passphraseFile, "--out", outPath, "--iterations", String(TEST_ITERATIONS)], {
+    const result = runCli(["build", "--out", outPath, "--iterations", String(TEST_ITERATIONS)], {
       OPENROUTER_ADMIN_KEY: FAKE_OPENROUTER,
       OPENAI_ADMIN_KEY: "", ANTHROPIC_ADMIN_KEY: " \t ",
       XAI_MANAGEMENT_KEY: FAKE_XAI, XAI_TEAM_ID: FAKE_XAI_TEAM,
@@ -376,14 +360,14 @@ describe("local-keys-bundle synced environment", () => {
       { provider: "xai", apiKey: FAKE_XAI, teamId: FAKE_XAI_TEAM },
       { provider: "backblaze", apiKey: `${FAKE_B2_KEY_ID}:${FAKE_B2_APP_KEY}` },
     ]);
-    expect(runCli(["verify", "--passphrase-file", passphraseFile, outPath]).status).toBe(0);
+    expect(runCli(["verify", outPath]).status).toBe(0);
   });
 
   it("refuses an absent or partial catalog without a reader call or partial output", () => {
     const cases: Array<Record<string, string>> = [{}, { XAI_MANAGEMENT_KEY: FAKE_XAI }, { BACKBLAZE_MASTER_KEY_ID: FAKE_B2_KEY_ID }];
     for (const [index, env] of cases.entries()) {
       const outPath = path.join(tempDirectory, `absent-${index}.umkeys`);
-      const result = runCli(["build", "--passphrase-file", passphraseFile, "--out", outPath, "--iterations", String(TEST_ITERATIONS)], env);
+      const result = runCli(["build", "--out", outPath, "--iterations", String(TEST_ITERATIONS)], env);
       expect(result.status).toBe(1);
       expect(result.stderr).toContain("No provider keys found to bundle");
       expectNoSecretValues(result.combined);
@@ -396,7 +380,7 @@ describe("local-keys-bundle synced environment", () => {
 
   it("keeps explicit fixture-file precedence over synced values", () => {
     const outPath = path.join(tempDirectory, "fixture-precedence.umkeys");
-    const result = runCli(["build", "--passphrase-file", passphraseFile, "--out", outPath, "--providers", "openrouter", "--secrets-file", secretsFile, "--iterations", String(TEST_ITERATIONS)], {
+    const result = runCli(["build", "--out", outPath, "--providers", "openrouter", "--secrets-file", secretsFile, "--iterations", String(TEST_ITERATIONS)], {
       OPENROUTER_ADMIN_KEY: "fixture-env-must-not-win",
     });
     expect(result.status).toBe(0);
@@ -407,7 +391,7 @@ describe("local-keys-bundle synced environment", () => {
   for (const [label, value] of Object.entries({ empty: "", whitespace: " \t\n " })) {
     it(`refuses ${label} provider values without writing a bundle`, () => {
       const outPath = path.join(tempDirectory, `blank-${label}.umkeys`);
-      const result = runCli(["build", "--passphrase-file", passphraseFile, "--out", outPath, "--iterations", String(TEST_ITERATIONS)], {
+      const result = runCli(["build", "--out", outPath, "--iterations", String(TEST_ITERATIONS)], {
         OPENAI_ADMIN_KEY: value,
       });
       expect(result.status).toBe(1);
@@ -431,7 +415,7 @@ describe("local-keys-bundle in-process CLI boundaries", () => {
     const config = { format: "usage-monitor-local-export", formatVersion: 1, providers: [] };
     fs.writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
     const outPath = path.join(tempDirectory, "in-process.umkeys");
-    const output = runInProcess(["build", "--passphrase-file", passphraseFile, "--out", outPath,
+    const output = runInProcess(["build", "--out", outPath,
       "--config", configPath, "--iterations", String(TEST_ITERATIONS)], syncedEnv);
     expect(output).toContain(`Included providers (${PROVIDER_SOURCES.length})`);
     expectNoSecretValues(output);
@@ -444,7 +428,7 @@ describe("local-keys-bundle in-process CLI boundaries", () => {
     } finally {
       fs.closeSync(descriptor);
     }
-    const verified = runInProcess(["verify", "--passphrase-file", passphraseFile, outPath]);
+    const verified = runInProcess(["verify", outPath]);
     expect(verified).toContain(`Providers (${PROVIDER_SOURCES.length})`);
     expect(verified).toContain("Config section embedded: yes");
     expectNoSecretValues(verified);
@@ -459,7 +443,7 @@ describe("local-keys-bundle in-process CLI boundaries", () => {
     expect(listed).toContain("Partial (XAI_MANAGEMENT_KEY is set but XAI_TEAM_ID is missing)");
     expectNoSecretValues(listed);
     const outPath = path.join(tempDirectory, "in-process-fixture.umkeys");
-    const output = runInProcess(["build", "--passphrase-file", passphraseFile, "--out", outPath,
+    const output = runInProcess(["build", "--out", outPath,
       "--providers", " openrouter, ", "--secrets-file", fixturePath, "--iterations", String(TEST_ITERATIONS)],
     { OPENROUTER_ADMIN_KEY: "fixture-other" });
     expectNoSecretValues(output);
@@ -471,7 +455,7 @@ describe("local-keys-bundle in-process CLI boundaries", () => {
     const cases: Array<Record<string, string>> = [{}, { OPENAI_ADMIN_KEY: " \t " },
       { XAI_MANAGEMENT_KEY: FAKE_XAI }, { BACKBLAZE_MASTER_KEY_ID: FAKE_B2_KEY_ID }];
     for (const env of cases) {
-      expect(() => runInProcess(["build", "--passphrase-file", passphraseFile, "--out", outPath], env)).toThrow(/No provider keys found/);
+      expect(() => runInProcess(["build", "--out", outPath], env)).toThrow(/No provider keys found/);
       expect(fs.existsSync(outPath)).toBe(false);
     }
     expect(fs.readdirSync(tempDirectory).filter((name) => name.includes(".tmp-"))).toEqual([]);
@@ -480,7 +464,7 @@ describe("local-keys-bundle in-process CLI boundaries", () => {
   it("removes its temporary file if the atomic rename fails", () => {
     const outPath = path.join(tempDirectory, "existing-directory");
     fs.mkdirSync(outPath);
-    expect(() => runInProcess(["build", "--passphrase-file", passphraseFile, "--out", outPath,
+    expect(() => runInProcess(["build", "--out", outPath,
       "--iterations", String(TEST_ITERATIONS)], { OPENROUTER_ADMIN_KEY: FAKE_OPENROUTER })).toThrow(/EISDIR|ENOTDIR/);
     expect(fs.readdirSync(outPath)).toEqual([]);
     expect(fs.readdirSync(tempDirectory).filter((name) => name.includes(".tmp-"))).toEqual([]);
@@ -488,31 +472,25 @@ describe("local-keys-bundle in-process CLI boundaries", () => {
 
   it("rejects invalid source, config, passphrase, and CLI inputs without output", () => {
     const outPath = path.join(tempDirectory, "invalid-input.umkeys");
-    const base = ["build", "--passphrase-file", passphraseFile, "--out", outPath];
+    const base = ["build", "--out", outPath];
     const missingPath = path.join(tempDirectory, "missing-fixture");
     const invalidConfig = path.join(tempDirectory, "invalid-config.json");
     fs.writeFileSync(invalidConfig, "{}", { mode: 0o600 });
-    const emptyPassphrase = path.join(tempDirectory, "empty-passphrase");
-    fs.writeFileSync(emptyPassphrase, "\n", { mode: 0o600 });
-    const publicPassphrase = path.join(tempDirectory, "public-passphrase");
-    fs.writeFileSync(publicPassphrase, "fixture-pass", { mode: 0o600 });
-    fs.chmodSync(publicPassphrase, 0o644);
     const cases: Array<[string[], RegExp]> = [
       [[], /Usage:/], [["list", "--unknown"], /Unknown flag/], [["list", "--secrets-file"], /needs a value/],
       [["build"], /Missing required flag/], [[...base, "--providers", "twilio"], /is excluded/],
       [[...base, "--providers", "fixture"], /Unknown provider/], [[...base, "--config", missingPath], /missing or not valid JSON/],
       [[...base, "--config", invalidConfig], /complete/], [[...base, "--secrets-file", missingPath], /Cannot read secrets file/],
-      [["build", "--passphrase-file", missingPath, "--out", outPath], /Cannot read passphrase/],
-      [["build", "--passphrase-file", emptyPassphrase, "--out", outPath], /Passphrase file is empty/],
-      [["build", "--passphrase-file", publicPassphrase, "--out", outPath], /group- or world-readable/],
       [[...base, "--iterations", "0"], /below the minimum/], [[...base, "--iterations", "999999999"], /above the maximum/],
-      [[...base, "--iterations", "fixture"], /must be an integer/], [["verify", "--passphrase-file", passphraseFile], /Usage: verify/],
-      [["verify", "--passphrase-file", passphraseFile, missingPath], /missing or not valid JSON/],
+      [[...base, "--iterations", "fixture"], /must be an integer/], [["verify"], /Usage: verify/],
+      [["verify", missingPath], /missing or not valid JSON/],
     ];
     for (const [args, error] of cases) {
       expect(() => runInProcess(args, { OPENROUTER_ADMIN_KEY: FAKE_OPENROUTER })).toThrow(error);
       expect(fs.existsSync(outPath)).toBe(false);
     }
+    expect(() => runInProcess(["build", "--out", outPath], { OPENROUTER_ADMIN_KEY: FAKE_OPENROUTER, UMKEYS_PASSPHRASE: "" })).toThrow(/UMKEYS_PASSPHRASE is not set/);
+    expect(fs.existsSync(outPath)).toBe(false);
     expect(fs.readdirSync(tempDirectory).filter((name) => name.includes(".tmp-"))).toEqual([]);
   });
 });
