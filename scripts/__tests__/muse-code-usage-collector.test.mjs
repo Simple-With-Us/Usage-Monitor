@@ -4,6 +4,8 @@ import {
   MUSE_CODE_NO_USAGE_REASON,
   MUSE_CODE_PRODUCER_ID,
   collectMuseCode,
+  museCodePollDiagnostics,
+  museCodePollDiagnosticsLine,
   fetchMuseCodeKey,
   noAllowanceReasonFromMuseUsage,
   quotaEventsFromMuseCode,
@@ -617,5 +619,76 @@ describe("shared-contract compliance", () => {
       expect(event.provider).toBe("muse-code");
       expect(event.service).toBe("muse-code");
     }
+  });
+});
+describe("museCodePollDiagnostics (CC-237 allowlisted poll diagnostics)", () => {
+  it("classifies a both-windows payload with the weekly normalized", () => {
+    const payload = goodPayload();
+    const events = quotaEventsFromMuseCode(payload, OBSERVED);
+    expect(museCodePollDiagnostics(payload, events)).toEqual({
+      responseClass: "windows_both",
+      rawWeeklyPresent: true,
+      normalizedWeeklyPresent: true,
+    });
+  });
+
+  it("classifies window_only when the raw payload carries no weekly object", () => {
+    const payload = goodPayload();
+    delete payload.subs_usage.weekly;
+    const events = quotaEventsFromMuseCode(payload, OBSERVED);
+    expect(museCodePollDiagnostics(payload, events)).toEqual({
+      responseClass: "window_only",
+      rawWeeklyPresent: false,
+      normalizedWeeklyPresent: false,
+    });
+  });
+
+  it("classifies weekly_only when the raw payload carries no 5h window object", () => {
+    const payload = goodPayload();
+    delete payload.subs_usage.window;
+    const events = quotaEventsFromMuseCode(payload, OBSERVED);
+    expect(museCodePollDiagnostics(payload, events)).toEqual({
+      responseClass: "weekly_only",
+      rawWeeklyPresent: true,
+      normalizedWeeklyPresent: true,
+    });
+  });
+
+  it("keeps raw and normalized weekly presence apart when the weekly does not parse", () => {
+    const payload = goodPayload({
+      subs_usage: {
+        window: { used_percent: 25, resets_at: 1_758_990_000 },
+        weekly: { used_percent: "nope", resets_at: 1_759_248_000 },
+      },
+    });
+    const events = quotaEventsFromMuseCode(payload, OBSERVED);
+    expect(museCodePollDiagnostics(payload, events)).toEqual({
+      responseClass: "windows_both",
+      rawWeeklyPresent: true,
+      normalizedWeeklyPresent: false,
+    });
+  });
+
+  it("classifies absent and inactive payloads without inventing a weekly", () => {
+    expect(museCodePollDiagnostics(null, []).responseClass).toBe("no_payload");
+    expect(museCodePollDiagnostics({}, []).responseClass).toBe("subs_usage_absent");
+    expect(
+      museCodePollDiagnostics(goodPayload({ is_subs_active: false }), []).responseClass,
+    ).toBe("subs_inactive");
+    expect(
+      museCodePollDiagnostics({ subs_usage: {} }, []).responseClass,
+    ).toBe("windows_none");
+  });
+
+  it("renders exactly the three allowlisted fields and nothing else", () => {
+    expect(
+      museCodePollDiagnosticsLine({
+        responseClass: "window_only",
+        rawWeeklyPresent: false,
+        normalizedWeeklyPresent: false,
+      }),
+    ).toBe(
+      "poll diagnostics: response-class=window_only raw-weekly-present=false normalized-weekly-present=false",
+    );
   });
 });
