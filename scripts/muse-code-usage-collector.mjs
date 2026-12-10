@@ -451,6 +451,49 @@ export function quotaEventsFromMuseCode(payload, observedAt = new Date()) {
   );
 }
 
+// ------------------------------------------------------- poll diagnostics ---
+
+/**
+ * Allowlisted per-poll diagnostics (CC-237 seq 544): the response class and
+ * two weekly-presence booleans — raw (the payload this poll actually received
+ * carries a weekly object) and normalized (the parser emitted a weekly
+ * reading from it).  These three fields are the ONLY facts the diagnostics
+ * line carries: no payload, no values, no identifiers.  They exist so a
+ * one-window pass can be told apart from the log alone — the server sent no
+ * weekly, a weekly arrived but did not normalize, or a weekly arrived and
+ * normalized — without logging the response.
+ */
+export function museCodePollDiagnostics(payload, events = []) {
+  const subsUsage =
+    payload && typeof payload === "object" ? payload.subs_usage : null;
+  const hasSubsUsage = !!subsUsage && typeof subsUsage === "object";
+  const rawWindowPresent =
+    hasSubsUsage && !!subsUsage.window && typeof subsUsage.window === "object";
+  const rawWeeklyPresent =
+    hasSubsUsage && !!subsUsage.weekly && typeof subsUsage.weekly === "object";
+  let responseClass;
+  if (!payload || typeof payload !== "object") responseClass = "no_payload";
+  else if (payload.is_subs_active === false) responseClass = "subs_inactive";
+  else if (!hasSubsUsage) responseClass = "subs_usage_absent";
+  else if (rawWindowPresent && rawWeeklyPresent) responseClass = "windows_both";
+  else if (rawWindowPresent) responseClass = "window_only";
+  else if (rawWeeklyPresent) responseClass = "weekly_only";
+  else responseClass = "windows_none";
+  const normalizedWeeklyPresent = (events ?? []).some(
+    (event) => event?.metadata?.quotaWindow === "weekly",
+  );
+  return { responseClass, rawWeeklyPresent, normalizedWeeklyPresent };
+}
+
+/** The one-line diagnostics record for a poll (see museCodePollDiagnostics). */
+export function museCodePollDiagnosticsLine(diagnostics) {
+  return (
+    `poll diagnostics: response-class=${diagnostics.responseClass} ` +
+    `raw-weekly-present=${diagnostics.rawWeeklyPresent} ` +
+    `normalized-weekly-present=${diagnostics.normalizedWeeklyPresent}`
+  );
+}
+
 // ----------------------------------------------------------------- http ---
 
 /**
@@ -526,6 +569,7 @@ export async function collectMuseCode({
       const cliEvents = quotaEventsFromMuseCode(state.payload, now);
       return {
         provider: PROVIDER,
+        diagnostics: museCodePollDiagnostics(state.payload, cliEvents),
         status: cliEvents.length === 0 ? "skipped" : "ok",
         ...(cliEvents.length === 0 ? { reason: "no-quota-windows" } : {}),
         events: cliEvents,
@@ -535,6 +579,11 @@ export async function collectMuseCode({
       // The window has not started; that is a reading, not an outage.
       return {
         provider: PROVIDER,
+        diagnostics: {
+          responseClass: "server_sent_no_usage",
+          rawWeeklyPresent: false,
+          normalizedWeeklyPresent: false,
+        },
         status: "ok",
         events: quotaEventsFromMuseCodeNoUsage(now),
       };
@@ -577,6 +626,7 @@ export async function collectMuseCode({
   const events = quotaEventsFromMuseCode(payload, now);
   return {
     provider: PROVIDER,
+    diagnostics: museCodePollDiagnostics(payload, events),
     status: events.length === 0 ? "skipped" : "ok",
     // Every skipped result carries a distinct reason so callers can tell
     // the skip causes apart: access-token-missing, access-token-rejected,
@@ -605,6 +655,8 @@ async function main() {
     // exit 1 is intentional: launchd will retry on the next 15-minute tick.
     process.exit(1);
   }
+
+  if (result.diagnostics) log(museCodePollDiagnosticsLine(result.diagnostics));
 
   if (result.status === "skipped") {
     log(
