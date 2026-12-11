@@ -102,6 +102,17 @@ fetch_via_curl() {
     return 127
   fi
   log "Fetching secrets via curl + python3 (scoped service token, value-blind)"
+  # The collection read is this caller's contract:  the container boots the
+  # whole app, so it needs every secret on this path and the token's own
+  # scope is the boundary.  Assert that scope before the read instead of
+  # assuming it (UM-1701).
+  if [ -f "${REPO_ROOT}/scripts/check-infisical-token.mjs" ]; then
+    INFISICAL_UM_READ_TOKEN="$INFISICAL_TOKEN" \
+      INFISICAL_UM_PROJECT_ID="$INFISICAL_PROJECT_ID" \
+      INFISICAL_UM_SECRET_PATH="${INFISICAL_PATH:-/}" \
+      node "${REPO_ROOT}/scripts/check-infisical-token.mjs" read >/dev/null 2>&1 \
+      || { log "The scoped read token does not verify read access to this path; refusing the collection read."; return 1; }
+  fi
   python3 - <<'PYEOF' >"${ENV_FILE}.tmp" 2>"${ENV_DIR}/${REPO_NAME}.fetch.err" || exit $?
 import json, os, sys, urllib.request, urllib.parse
 

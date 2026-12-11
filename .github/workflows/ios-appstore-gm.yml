@@ -54,6 +54,10 @@ jobs:
           # only.  No login happens; the CLI reads with the token it is given.
           INFISICAL_UM_ASC_READ_TOKEN: ${{ secrets.INFISICAL_UM_ASC_READ_TOKEN }}
           INFISICAL_UM_DIST_READ_TOKEN: ${{ secrets.INFISICAL_UM_DIST_READ_TOKEN }}
+          # The Fleet-OPS project id is a governed setting, not source:  it
+          # lives in the repository variables, next to the token that reads
+          # it.  The workflow refuses to run without it.
+          INFISICAL_FLEET_ASC_PROJECT_ID: ${{ vars.INFISICAL_FLEET_ASC_PROJECT_ID }}
         run: |
           set +o xtrace
           set -euo pipefail
@@ -81,7 +85,11 @@ jobs:
           # ASC API credentials live in the Fleet-OPS Infisical project under
           # /asc (owner ruling 2026-10-11).  The distribution certificate stays
           # in this app's project at / -- two sources, resolved independently.
-          FLEET_ASC_PROJECT_ID="8dae6d03-8f12-48b2-adf3-e5c1b881c8c5"
+          FLEET_ASC_PROJECT_ID="${INFISICAL_FLEET_ASC_PROJECT_ID:-}"
+          if [ -z "$FLEET_ASC_PROJECT_ID" ]; then
+            echo "::error::Missing INFISICAL_FLEET_ASC_PROJECT_ID repository variable (Fleet-OPS /asc project id)." >&2
+            exit 1
+          fi
           FLEET_ASC_PATH="/asc"
           stage() {
             local name="$1" token="$2" project="$3" path="$4" val line
