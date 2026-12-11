@@ -19,57 +19,6 @@ import type { QuotaEventLike } from "@/lib/quota-windows";
  * partition is folded onto its measurement by attachQuotaConfirmations as
  * `confirmedAt`, which the read side uses for staleness only.
  */
-/**
- * CC-237 TEMPORARY read-path diagnostic (allowlisted flags only).
- *
- * One line per watched series per loader call, naming which step of the
- * read path a series survives: persisted measurement returned, newest
- * confirmation returned, and whether the confirmation joined its
- * measurement (`confirmedAt` set by attachQuotaConfirmations).  Only the
- * series label, presence flags, and coarse age bands are logged — no
- * values, identifiers, or payload.  Remove together with the companion
- * line in src/app/api/quota-windows/route.ts once the CC-237 step is
- * named; the regression test (quota-events-loader-muse-pair.test.ts)
- * stays.
- */
-const READ_PATH_WATCHED_SERIES = [
-  { label: "extra", bucketId: "muse:additional-tokens" },
-  { label: "weekly", bucketId: "muse:free-weekly" },
-] as const;
-
-function readPathAgeBand(occurredAt: Date | string, nowMs: number): string {
-  const ageMs = nowMs - new Date(occurredAt).getTime();
-  if (!Number.isFinite(ageMs)) return "unknown";
-  const hours = ageMs / 3_600_000;
-  if (hours < 1) return "lt_1h";
-  if (hours < 24) return "1h_1d";
-  if (hours < 48) return "1d_2d";
-  if (hours < 168) return "2d_7d";
-  if (hours < 336) return "7d_14d";
-  return "gt_14d";
-}
-
-export function logQuotaReadPathDiagnostics(
-  measurements: QuotaEventLike[],
-  confirmations: QuotaEventLike[],
-  nowMs: number,
-): void {
-  for (const { label, bucketId } of READ_PATH_WATCHED_SERIES) {
-    const inSeries = (row: QuotaEventLike) =>
-      seriesText(metaRecord(row.metadata).bucketId) === bucketId;
-    const measurement = measurements.find(inSeries);
-    const confirmation = confirmations.find(inSeries);
-    console.log(
-      `readpath diagnostics: series=${label}` +
-        ` measurement=${measurement ? "present" : "absent"}` +
-        ` measurement-age=${measurement ? readPathAgeBand(measurement.occurredAt, nowMs) : "none"}` +
-        ` confirmation=${confirmation ? "present" : "absent"}` +
-        ` confirmation-age=${confirmation ? readPathAgeBand(confirmation.occurredAt, nowMs) : "none"}` +
-        ` joined=${measurement?.confirmedAt ? "yes" : "no"}`,
-    );
-  }
-}
-
 export async function loadLatestQuotaWindowEvents(since: Date): Promise<QuotaEventLike[]> {
   if (typeof prisma.$queryRaw !== "function") {
     return loadFallback(since);
@@ -190,9 +139,7 @@ export async function loadLatestQuotaWindowEvents(since: Date): Promise<QuotaEve
       if (isConfirmation === 1) confirmations.push(event);
       else measurements.push(event);
     }
-    const attached = attachQuotaConfirmations(measurements, confirmations);
-    logQuotaReadPathDiagnostics(measurements, confirmations, Date.now());
-    return attached;
+    return attachQuotaConfirmations(measurements, confirmations);
   } catch (err) {
     console.error(
       "[quota-events-loader] window query failed; falling back to bounded findMany",
@@ -392,9 +339,8 @@ async function loadFallback(since: Date): Promise<QuotaEventLike[]> {
     if (page.length < FALLBACK_PAGE_SIZE) break;
     cursor = page[page.length - 1].id;
   }
-  const measurements = [...best.values()];
-  const confirmations = [...bestConfirmation.values()];
-  const attached = attachQuotaConfirmations(measurements, confirmations);
-  logQuotaReadPathDiagnostics(measurements, confirmations, Date.now());
-  return attached;
+  return attachQuotaConfirmations(
+    [...best.values()],
+    [...bestConfirmation.values()],
+  );
 }
