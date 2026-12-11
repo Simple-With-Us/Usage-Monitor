@@ -35,7 +35,10 @@ export async function loadLatestQuotaWindowEvents(since: Date): Promise<QuotaEve
         limit: number | null;
         occurredAt: Date;
         metadata: unknown;
-        isConfirmation: number;
+        // The Prisma SQLite driver returns this computed integer flag as a
+        // BigInt at runtime (verified by the driver fixture test), whatever
+        // the declared element type says.
+        isConfirmation: number | bigint;
       }>
     >(Prisma.sql`
       SELECT
@@ -136,7 +139,13 @@ export async function loadLatestQuotaWindowEvents(since: Date): Promise<QuotaEve
     const confirmations: QuotaEventLike[] = [];
     for (const row of rows) {
       const { isConfirmation, ...event } = row;
-      if (isConfirmation === 1) confirmations.push(event);
+      // The driver hands the CASE flag back as a BigInt, and a BigInt one
+      // is not `=== 1`: a strict number check classifies every ranked
+      // confirmation as a measurement, so the confirmation set comes back
+      // empty AND the confirmation rows leak into the measurement set.
+      // Compare numerically so exactly the integer one counts in either
+      // runtime form; every other value stays a measurement.
+      if (Number(isConfirmation) === 1) confirmations.push(event);
       else measurements.push(event);
     }
     return attachQuotaConfirmations(measurements, confirmations);
