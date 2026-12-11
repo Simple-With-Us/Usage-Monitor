@@ -27,11 +27,11 @@ assert_contains() {
   esac
 }
 
-# The environment the fake app container reports.  The wrapper requires the
-# scoped Infisical client pair and the project id, and refuses a legacy
-# automation token.
-DEFAULT_ENV="INFISICAL_CLIENT_ID=fake-client
-INFISICAL_CLIENT_SECRET=fake-secret
+# The environment the fake app container reports.  The wrapper requires a
+# scoped read-only Infisical service token and the project id, and refuses a
+# legacy automation token.  A machine identity (a client id plus a client
+# secret) is retired fleet-wide by the owner ruling of 2026-12-11.
+DEFAULT_ENV="INFISICAL_TOKEN=fake-token
 INFISICAL_UM_PROJECT_ID=fake-project"
 
 # --- the fake docker -------------------------------------------------------
@@ -94,7 +94,7 @@ assert_contains "$run_line" "--reclaim-only" \
   "arguments are passed through to the archive script"
 assert_contains "$run_line" "sha256:fakeimageid" \
   "the archive runs the image the app container is running"
-assert_contains "$(cat "$FAKE_DOCKER_STDIN" 2>/dev/null)" "INFISICAL_CLIENT_ID=fake-client" \
+assert_contains "$(cat "$FAKE_DOCKER_STDIN" 2>/dev/null)" "INFISICAL_TOKEN=fake-token" \
   "the app container's environment reaches the archive container"
 
 # --- no credential is written to disk ---------------------------------------
@@ -126,12 +126,12 @@ assert_contains "$first" "--name um-r2-archive-" \
 
 # --- the identity is checked before anything starts -------------------------
 # The wrapper must not start a container whose environment lacks the scoped
-# Infisical pair, and it must refuse a legacy automation token.  A container
-# started with an empty environment would fail late, inside the archive, with
-# an error that looks like a credential problem rather than a wrapper problem.
+# Infisical read token, and it must refuse a legacy automation token.  A
+# container started with an empty environment would fail late, inside the
+# archive, with an error that looks like a credential problem rather than a
+# wrapper problem.
 : > "$FAKE_DOCKER_LOG"
-FAKE_ENV="INFISICAL_CLIENT_ID=fake-client
-INFISICAL_CLIENT_SECRET=fake-secret"
+FAKE_ENV="INFISICAL_TOKEN=fake-token"
 rc=0
 out="$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" 2>&1)" || rc=$?
 assert_eq "$rc" "1" "an environment without the project id fails the run"
@@ -143,10 +143,9 @@ else
 fi
 
 : > "$FAKE_DOCKER_LOG"
-FAKE_ENV="INFISICAL_CLIENT_ID=fake-client
-INFISICAL_CLIENT_SECRET=fake-secret
+FAKE_ENV="INFISICAL_TOKEN=fake-token
 INFISICAL_UM_PROJECT_ID=fake-project
-INFISICAL_TOKEN=legacy-automation"
+INFISICAL_AUTOMATION_TOKEN=fake-legacy-automation"
 rc=0
 out="$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" 2>&1)" || rc=$?
 assert_eq "$rc" "1" "a legacy automation token fails the run"

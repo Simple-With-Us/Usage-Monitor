@@ -665,13 +665,15 @@ export function resolveArchiveConfig(env = process.env, overrides = {}) {
  */
 export const INFISICAL_REEXEC_GUARD = "R2_ARCHIVE_INFISICAL_REEXEC";
 
-/** True when this process can reach Infisical on its own. Mirrors start-with-infisical.sh. */
+/**
+ * True when this process can reach Infisical on its own.  Mirrors
+ * start-with-infisical.sh:  a scoped read-only service token is the only
+ * route.  A machine identity (a client id plus a client secret) is retired
+ * fleet-wide by the owner ruling of 2026-12-11, so it is not a bootstrap.
+ */
 export function infisicalBootstrapPresent(env = process.env) {
   const single = (env.INFISICAL_UM_READ_TOKEN || env.INFISICAL_TOKEN || "").trim();
-  if (single) return true;
-  const id = (env.INFISICAL_CLIENT_ID || env.INFISICAL_UM_CLIENT_ID || "").trim();
-  const secret = (env.INFISICAL_CLIENT_SECRET || env.INFISICAL_UM_CLIENT_SECRET || "").trim();
-  return Boolean(id && secret);
+  return Boolean(single);
 }
 
 /**

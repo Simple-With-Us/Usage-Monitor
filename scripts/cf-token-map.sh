@@ -14,7 +14,7 @@
 #   INFISICAL_PROJECT_ID   (see fleet-ops:ATTACK-MAP.md)
 #   INFISICAL_ENV          default prod
 #   INFISICAL_API_URL      Infisical host if not the public default
-#   INFISICAL_UM_READ_TOKEN, or an explicit UM machine-identity pair
+#   INFISICAL_UM_READ_TOKEN (a scoped read-only service token)
 #
 # Output is names, lengths, an 8-hex SHA-256 fingerprint (so two names holding
 # the same token can be spotted), and the Cloudflare account list each token
@@ -36,22 +36,11 @@ command -v python3 >/dev/null 2>/dev/null || die "python3 not found on PATH."
 node "$ROOT/scripts/check-infisical-token.mjs" config || die "Infisical target configuration rejected."
 
 TOKEN="${INFISICAL_UM_READ_TOKEN:-${INFISICAL_TOKEN:-}}"
-if [ -z "$TOKEN" ]; then
-  CID="${INFISICAL_UM_CLIENT_ID:-}"
-  CSEC="${INFISICAL_UM_CLIENT_SECRET:-}"
-  [ -n "$CID" ] && [ -n "$CSEC" ] || die \
-    "No Infisical read credential. Export INFISICAL_UM_READ_TOKEN or an explicit project machine-identity pair."
-
-  # Credentials via env, not argv (avoids `ps` / debug-echo leaks).
-  export INFISICAL_UNIVERSAL_AUTH_CLIENT_ID="$CID"
-  export INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET="$CSEC"
-  if [ -n "$INF_URL" ]; then
-    export INFISICAL_API_URL="$INF_URL"
-  fi
-  TOKEN="$(infisical login --method=universal-auth --plain --silent 2>/dev/null || true)"
-  unset INFISICAL_UNIVERSAL_AUTH_CLIENT_ID INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET CID CSEC
+[ -n "${TOKEN:-}" ] || die \
+  "No Infisical read credential. Export INFISICAL_UM_READ_TOKEN (a scoped read-only service token)."
+if [ -n "$INF_URL" ]; then
+  export INFISICAL_API_URL="$INF_URL"
 fi
-[ -n "${TOKEN:-}" ] || die "infisical login failed"
 INFISICAL_TOKEN="$TOKEN" INFISICAL_UM_PROJECT_ID="$UM" INFISICAL_UM_SECRET_PATH="$SECRET_PATH" \
   node "$ROOT/scripts/check-infisical-token.mjs" read || die "Infisical credential verification failed."
 

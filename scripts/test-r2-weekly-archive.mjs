@@ -530,33 +530,42 @@ const ARCHIVE_CREDS = {
 
 await test("needsInfisicalReexec is false when the archive keys are present", () => {
   assert.equal(
-    needsInfisicalReexec({ ...ARCHIVE_CREDS, INFISICAL_CLIENT_ID: "id", INFISICAL_CLIENT_SECRET: "sec" }),
+    needsInfisicalReexec({ ...ARCHIVE_CREDS, INFISICAL_TOKEN: "token" }),
     false
   );
 });
 
-await test("needsInfisicalReexec is true when only the Infisical identity is present", () => {
+await test("needsInfisicalReexec is true when only a scoped read token is present", () => {
   assert.equal(
-    needsInfisicalReexec({ INFISICAL_CLIENT_ID: "id", INFISICAL_CLIENT_SECRET: "sec" }),
+    needsInfisicalReexec({ INFISICAL_TOKEN: "token" }),
     true,
     "this is the exact docker-exec shape that broke the weekly archive"
   );
-  assert.equal(needsInfisicalReexec({ INFISICAL_UM_CLIENT_ID: "id", INFISICAL_UM_CLIENT_SECRET: "sec" }), true);
-  assert.equal(needsInfisicalReexec({ INFISICAL_TOKEN: "token" }), true);
   assert.equal(needsInfisicalReexec({ INFISICAL_UM_READ_TOKEN: "token" }), true);
+});
+
+await test("a machine identity is not a bootstrap route", () => {
+  assert.equal(
+    needsInfisicalReexec({ INFISICAL_CLIENT_ID: "id", INFISICAL_CLIENT_SECRET: "sec" }),
+    false,
+    "machine identities are retired fleet-wide (UM-1701)"
+  );
+  assert.equal(
+    infisicalBootstrapPresent({ INFISICAL_CLIENT_ID: "id", INFISICAL_CLIENT_SECRET: "sec" }),
+    false
+  );
 });
 
 await test("needsInfisicalReexec is false without any bootstrap identity", () => {
   assert.equal(needsInfisicalReexec({}), false, "a cron with no identity must fail honestly");
-  assert.equal(needsInfisicalReexec({ INFISICAL_CLIENT_ID: "id" }), false, "half a pair is not auth");
-  assert.equal(infisicalBootstrapPresent({ INFISICAL_CLIENT_ID: "id" }), false);
+  assert.equal(needsInfisicalReexec({ INFISICAL_TOKEN: "" }), false, "an empty token is not auth");
+  assert.equal(infisicalBootstrapPresent({ INFISICAL_TOKEN: "" }), false);
 });
 
 await test("the re-exec guard prevents a hand-off loop", () => {
   assert.equal(
     needsInfisicalReexec({
-      INFISICAL_CLIENT_ID: "id",
-      INFISICAL_CLIENT_SECRET: "sec",
+      INFISICAL_TOKEN: "token",
       [INFISICAL_REEXEC_GUARD]: "1",
     }),
     false
@@ -566,8 +575,7 @@ await test("the re-exec guard prevents a hand-off loop", () => {
 await test("the re-exec can be disabled explicitly for an operator run", () => {
   assert.equal(
     needsInfisicalReexec({
-      INFISICAL_CLIENT_ID: "id",
-      INFISICAL_CLIENT_SECRET: "sec",
+      INFISICAL_TOKEN: "token",
       R2_ARCHIVE_INFISICAL_REEXEC_DISABLE: "1",
     }),
     false
@@ -576,7 +584,7 @@ await test("the re-exec can be disabled explicitly for an operator run", () => {
 
 await test("buildInfisicalReexec forwards the injector, this script and its argv", () => {
   const plan = buildInfisicalReexec({
-    env: { INFISICAL_CLIENT_ID: "id", INFISICAL_CLIENT_SECRET: "sec" },
+    env: { INFISICAL_TOKEN: "token" },
     argv: ["--keep", "3"],
     scriptPath: "/app/scripts/ops/r2-weekly-archive.mjs",
     execPath: "/usr/bin/node",
@@ -609,8 +617,7 @@ await test("a docker-exec-shaped run re-execs through the injector exactly once"
     );
     const env = {
       PATH: process.env.PATH,
-      INFISICAL_CLIENT_ID: "id",
-      INFISICAL_CLIENT_SECRET: "sec",
+      INFISICAL_TOKEN: "token",
       R2_ARCHIVE_INFISICAL_RUNNER: stubRunner,
       R2_ARCHIVE_STATUS_PATH: join(dir, "status.json"),
       REEXEC_RECORD: recordPath,
@@ -643,8 +650,7 @@ await test("a failed injector writes a failure receipt instead of leaving the la
     writeFileSync(stubRunner, ["process.exit(2);"].join("\n"));
     const env = {
       PATH: process.env.PATH,
-      INFISICAL_CLIENT_ID: "id",
-      INFISICAL_CLIENT_SECRET: "sec",
+      INFISICAL_TOKEN: "token",
       R2_ARCHIVE_INFISICAL_RUNNER: stubRunner,
       R2_ARCHIVE_STATUS_PATH: statusPath,
     };
@@ -675,8 +681,7 @@ await test("a child that writes its own receipt keeps its precise reason", () =>
     );
     const env = {
       PATH: process.env.PATH,
-      INFISICAL_CLIENT_ID: "id",
-      INFISICAL_CLIENT_SECRET: "sec",
+      INFISICAL_TOKEN: "token",
       R2_ARCHIVE_INFISICAL_RUNNER: stubRunner,
       R2_ARCHIVE_STATUS_PATH: statusPath,
     };
