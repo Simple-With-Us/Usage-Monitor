@@ -47,10 +47,17 @@ jobs:
       - name: Load Infisical signing secrets
         env:
           INFISICAL_PROJECT_ID: ${{ secrets.INFISICAL_PROJECT_ID }}
-          INFISICAL_UNIVERSAL_AUTH_CLIENT_ID: ${{ secrets.INFISICAL_UNIVERSAL_AUTH_CLIENT_ID }}
-          INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET: ${{ secrets.INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET }}
-          INFISICAL_CLIENT_ID: ${{ secrets.INFISICAL_CLIENT_ID }}
-          INFISICAL_CLIENT_SECRET: ${{ secrets.INFISICAL_CLIENT_SECRET }}
+          # UM-1701: the shared Universal Auth machine identity is retired.  The
+          # ship producer's own qualified finite read-only service tokens
+          # replace it:  INFISICAL_UM_ASC_READ_TOKEN reads Fleet-OPS prod
+          # /asc only, INFISICAL_UM_DIST_READ_TOKEN reads this app's prod /
+          # only.  No login happens; the CLI reads with the token it is given.
+          INFISICAL_UM_ASC_READ_TOKEN: ${{ secrets.INFISICAL_UM_ASC_READ_TOKEN }}
+          INFISICAL_UM_DIST_READ_TOKEN: ${{ secrets.INFISICAL_UM_DIST_READ_TOKEN }}
+          # The Fleet-OPS project id is a governed setting, not source:  it
+          # lives in the repository variables, next to the token that reads
+          # it.  The workflow refuses to run without it.
+          INFISICAL_FLEET_ASC_PROJECT_ID: ${{ vars.INFISICAL_FLEET_ASC_PROJECT_ID }}
         run: |
           set +o xtrace
           set -euo pipefail
@@ -62,28 +69,36 @@ jobs:
           if [ -z "${INFISICAL_PROJECT_ID:-}" ]; then
             echo "::error::Missing INFISICAL_PROJECT_ID GitHub secret."; exit 1
           fi
-          CLIENT_ID="${INFISICAL_UNIVERSAL_AUTH_CLIENT_ID:-${INFISICAL_CLIENT_ID:-}}"
-          CLIENT_SECRET="${INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET:-${INFISICAL_CLIENT_SECRET:-}}"
-          if [ -z "$CLIENT_ID" ] || [ -z "$CLIENT_SECRET" ]; then
-            echo "::error::Missing Infisical machine identity."; exit 1
+          ASC_TOKEN="${INFISICAL_UM_ASC_READ_TOKEN:-}"
+          DIST_TOKEN="${INFISICAL_UM_DIST_READ_TOKEN:-}"
+          if [ -z "$ASC_TOKEN" ] || [ -z "$DIST_TOKEN" ]; then
+            echo "::error::Missing Infisical service-token binding.  Set INFISICAL_UM_ASC_READ_TOKEN and INFISICAL_UM_DIST_READ_TOKEN on the repo (UM-1676, UM-1701)."; exit 1
           fi
-          TOKEN="$(
-            env -u INFISICAL_CLIENT_ID -u INFISICAL_CLIENT_SECRET -u INFISICAL_TOKEN \
-              INFISICAL_UNIVERSAL_AUTH_CLIENT_ID="$CLIENT_ID" \
-              INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET="$CLIENT_SECRET" \
-              infisical login --method=universal-auth --silent --plain --telemetry=false 2>/dev/null || true
-          )"
-          if [ -z "$TOKEN" ]; then
-            echo "::error::Infisical universal-auth login failed."; exit 1
+          for tok in "$ASC_TOKEN" "$DIST_TOKEN"; do
+            if [[ "$tok" == *$'\n'* || "$tok" == *$'\r'* ]]; then
+              echo '::error::Infisical service token must be single-line.' >&2
+              exit 1
+            fi
+            printf '::add-mask::%s\n' "${tok//'%'/'%25'}"
+          done
+          unset tok
+          # ASC API credentials live in the Fleet-OPS Infisical project under
+          # /asc (owner ruling 2026-10-11).  The distribution certificate stays
+          # in this app's project at / -- two sources, resolved independently.
+          FLEET_ASC_PROJECT_ID="${INFISICAL_FLEET_ASC_PROJECT_ID:-}"
+          if [ -z "$FLEET_ASC_PROJECT_ID" ]; then
+            echo "::error::Missing INFISICAL_FLEET_ASC_PROJECT_ID repository variable (Fleet-OPS /asc project id)." >&2
+            exit 1
           fi
-          echo "::add-mask::$TOKEN"
-          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8 IOS_DIST_P12_BASE64 IOS_DIST_P12_PASSWORD; do
+          FLEET_ASC_PATH="/asc"
+          stage() {
+            local name="$1" token="$2" project="$3" path="$4" val line
             val="$(
-              INFISICAL_TOKEN="$TOKEN" infisical secrets get "$name" \
+              INFISICAL_TOKEN="$token" infisical secrets get "$name" \
                 --plain --silent --telemetry=false --expand=false \
-                --projectId="$INFISICAL_PROJECT_ID" --env=prod --path=/ 2>/dev/null || true
+                --projectId="$project" --env=prod --path="$path" 2>/dev/null || true
             )"
-            [ -n "$val" ] || continue
+            [ -n "$val" ] || return 0
             while IFS= read -r line; do
               if [ -n "$line" ]; then
                 line="${line//%/%25}"; line="${line//$'\r'/%0D}"
@@ -91,8 +106,14 @@ jobs:
               fi
             done <<< "$val"
             { echo "${name}<<INFISICAL_EOF"; printf '%s\n' "$val"; echo "INFISICAL_EOF"; } >> "$GITHUB_ENV"
+          }
+          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8; do
+            stage "$name" "$ASC_TOKEN" "$FLEET_ASC_PROJECT_ID" "$FLEET_ASC_PATH"
           done
-          unset TOKEN CLIENT_ID CLIENT_SECRET val line
+          for name in IOS_DIST_P12_BASE64 IOS_DIST_P12_PASSWORD; do
+            stage "$name" "$DIST_TOKEN" "$INFISICAL_PROJECT_ID" "/"
+          done
+          unset val ASC_TOKEN DIST_TOKEN
 
       - name: Import signing + ASC key
         run: bash "$GITHUB_WORKSPACE/scripts/ios-appstore-gm-prepare.sh"

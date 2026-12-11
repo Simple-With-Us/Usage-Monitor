@@ -62,24 +62,23 @@ archive_env() {
   docker inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}'
 }
 
-# Check that the environment carries the identity the archive needs, and that
-# it does not carry a legacy automation token.  It reads the environment from
-# stdin and writes NOTHING, so the values never reach a variable, a command
-# line or a file.  Only names are reported, on stderr.
+# Check that the environment carries a scoped read-only Infisical service
+# token (a machine identity is retired fleet-wide by the owner ruling of
+# 2026-12-11), and that it does not carry a legacy automation token.  It reads
+# the environment from stdin and writes NOTHING, so the values never reach a
+# variable, a command line or a file.  Only names are reported, on stderr.
 #
 # Exit 0 when the environment is usable, 3 when it is not.
 check_archive_env() {
   awk '
-    /^INFISICAL_CLIENT_ID=/ { cid = 1 }
-    /^INFISICAL_CLIENT_SECRET=/ { sec = 1 }
+    /^INFISICAL_UM_READ_TOKEN=/ || /^INFISICAL_TOKEN=/ { token = 1 }
     /^INFISICAL_UM_PROJECT_ID=/ { pid = 1 }
-    /^INFISICAL_TOKEN=/ || /^INFISICAL_AUTOMATION_TOKEN=/ { legacy = 1 }
+    /^INFISICAL_AUTOMATION_TOKEN=/ { legacy = 1 }
     END {
-      if (!cid) print "[um-r2-archive] the app container has no INFISICAL_CLIENT_ID" > "/dev/stderr"
-      if (!sec) print "[um-r2-archive] the app container has no INFISICAL_CLIENT_SECRET" > "/dev/stderr"
+      if (!token) print "[um-r2-archive] the app container has no scoped Infisical read token" > "/dev/stderr"
       if (!pid) print "[um-r2-archive] the app container has no INFISICAL_UM_PROJECT_ID" > "/dev/stderr"
       if (legacy) print "[um-r2-archive] the app container carries a legacy Infisical automation token" > "/dev/stderr"
-      exit (cid && sec && pid && !legacy) ? 0 : 3
+      exit (token && pid && !legacy) ? 0 : 3
     }
   '
 }

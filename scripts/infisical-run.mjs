@@ -2,8 +2,11 @@
 // Launches a command with secrets injected from Infisical for Usage-Monitor,
 // then propagates the child's exit code. Sets SECRETS_SOURCE=infisical.
 //
-// Auth: explicitly supplied app machine identity or project service token.
-// Fleet Automation and other projects' credentials are never borrowed.
+// Auth: an explicitly supplied scoped read-only service token.  A machine
+// identity (client id plus client secret) is retired fleet-wide by the owner
+// ruling of 2026-12-11, so this launcher never asks for one and never logs
+// in with one.  Fleet Automation and other projects' credentials are never
+// borrowed.
 //
 // Usage: node scripts/infisical-run.mjs -- npm run start
 //        node scripts/infisical-run.mjs --check
@@ -66,42 +69,11 @@ if (!projectId) {
   process.exit(2);
 }
 
-const clientId = explicitAuth.clientId;
-const clientSecret = explicitAuth.clientSecret;
-let token = explicitAuth.token;
-
-if (Boolean(clientId) !== Boolean(clientSecret)) {
-  console.error(
-    "[infisical] Partial universal-auth credentials: set BOTH client ID and client secret (or neither)."
-  );
-  process.exit(2);
-}
-
-if (clientId && clientSecret && !token) {
-  const mintEnv = {
-    ...process.env,
-    INFISICAL_UNIVERSAL_AUTH_CLIENT_ID: clientId,
-    INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET: clientSecret,
-  };
-  const loginArgs = ["login", "--method=universal-auth", "--silent", "--plain"];
-  if (process.env.INFISICAL_BASE_URL) {
-    loginArgs.push(`--domain=${process.env.INFISICAL_BASE_URL}`);
-  }
-  const r = spawnSync("infisical", loginArgs, {
-    encoding: "utf8",
-    env: mintEnv,
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  if (r.status !== 0) {
-    console.error(`[infisical] Universal-auth login failed (exit ${r.status}).`);
-    process.exit(r.status ?? 1);
-  }
-  token = r.stdout.trim();
-}
+const token = explicitAuth.token;
 
 if (!token) {
   console.error(
-    "[infisical] Missing app credentials: set an app-specific client pair or INFISICAL_UM_READ_TOKEN."
+    "[infisical] Missing app credentials: set a scoped read-only service token (INFISICAL_UM_READ_TOKEN or INFISICAL_TOKEN)."
   );
   process.exit(2);
 }

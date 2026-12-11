@@ -9,29 +9,48 @@ const InfisicalSecretSchema = z.object({
 }).passthrough();
 const InfisicalSecretListSchema = z.object({ secrets: z.array(InfisicalSecretSchema).max(2000) }).passthrough();
 const InfisicalValueListSchema = z.object({ secrets: z.array(InfisicalSecretSchema.extend({ secretValue: z.string().max(64 * 1024) })).max(2000) }).passthrough();
-const InfisicalLoginSchema = z.object({ accessToken: z.string().min(1).max(8192) }).passthrough();
 const InfisicalTokenMetadataSchema = z.object({
   workspace: z.string().min(1), permissions: z.array(z.enum(["read", "write"])).max(2),
   scopes: z.array(z.object({ environment: z.string(), secretPath: z.string() })).max(20), expiresAt: z.string().nullable().optional(),
 }).passthrough();
 
+/**
+ * The retired machine-identity mode.  Machine identities are retired
+ * fleet-wide (owner ruling 2026-12-11): every secret access uses a scoped
+ * service token.  A stored row may still carry the retired mode or a
+ * credential pair, so the reader recognises it and fails closed instead of
+ * crashing or quietly falling back to another credential.
+ */
+export const INFISICAL_RETIRED_MODE = "machine-identity";
+
 function responseSchema(path: string, init: RequestInit, origin: string) {
   const url = new URL(path, origin);
-  if (url.pathname === "/api/v1/auth/universal-auth/login") return InfisicalLoginSchema;
   if (url.pathname === "/api/v2/service-token") return InfisicalTokenMetadataSchema;
-  if ((!init.method || init.method === "GET") && ["/api/v3/secrets/raw", "/api/v4/secrets"].includes(url.pathname)) return url.searchParams.get("viewSecretValue") === "true" ? InfisicalValueListSchema : InfisicalSecretListSchema;
+  if ((!init.method || init.method === "GET") && url.pathname === "/api/v3/secrets/raw") return url.searchParams.get("viewSecretValue") === "true" ? InfisicalValueListSchema : InfisicalSecretListSchema;
   return InfisicalObjectSchema;
 }
 
 export class InfisicalAuthError extends Error {
   constructor(readonly code: string) { super(code); this.name = "InfisicalAuthError"; }
 }
+
+/** True when a supplied or stored connection still carries the retired mode
+ * or a client id / client secret pair. */
+export function isRetiredInfisicalConnection(value: { mode?: string; clientId?: string; clientSecret?: string }): boolean {
+  return value.mode === INFISICAL_RETIRED_MODE || Boolean(value.clientId) || Boolean(value.clientSecret);
+}
+
+/** Fail closed.  The retired mode is never authenticated and never falls
+ * back to another credential. */
+export function assertServiceTokenConnection(value: { mode?: string; clientId?: string; clientSecret?: string }): void {
+  if (isRetiredInfisicalConnection(value)) throw new InfisicalAuthError("machine_identity_retired");
+}
 export function requireConcreteInfisicalValue(value: string): string {
   if (/\$\{[^}]+\}/.test(value)) throw new InfisicalAuthError("unexpanded_secret_reference");
   return value;
 }
 /** Legacy raw responses may omit folder identity; only a token with one exact
- * metadata-verified scope makes that omission unambiguous.  Contradictions
+ * metadata-verified scope makes that omission unambiguous.  Contradictions
  * always fail closed, and multi-folder tokens must echo the exact identity.
  */
 export function requireInfisicalSecretIdentity(connection: InfisicalConnection, path: string, secret: Record<string, unknown>) {
@@ -82,14 +101,9 @@ function equalSet(left: readonly string[], right: readonly string[]) {
 }
 /** Inspect the token's own metadata; a successful secretPath query proves no scope. */
 export async function authorizeInfisical(connection: InfisicalConnection, secretPath: string, permission: "read" | "write", options: { baseUrl?: string; fetchImpl?: typeof fetch } = {}) {
+  assertServiceTokenConnection(connection);
   const paths = permission === "read" ? connection.readPaths : connection.writePaths;
   if (!paths.includes(secretPath)) throw new InfisicalAuthError("folder_permission_denied");
-  if (connection.mode === "machine-identity") {
-    if (!connection.clientId || !connection.clientSecret) throw new InfisicalAuthError("incomplete_credentials");
-    const login = await infisicalJson("/api/v1/auth/universal-auth/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ clientId: connection.clientId, clientSecret: connection.clientSecret }) }, options);
-    if (typeof login.accessToken !== "string" || !login.accessToken) throw new InfisicalAuthError("auth_invalid_response");
-    return login.accessToken;
-  }
   const candidates = connection.tokens.filter((entry) => entry.permissions.includes(permission) && entry.paths.includes(secretPath));
   if (candidates.length !== 1 || !candidates[0].token) throw new InfisicalAuthError("ambiguous_or_missing_token");
   const entry = candidates[0];
@@ -106,8 +120,8 @@ export async function authorizeInfisical(connection: InfisicalConnection, secret
   return token;
 }
 
-export function infisicalSecretApi(connection: InfisicalConnection) { return connection.mode === "service-tokens" ? "/api/v3/secrets/raw" : "/api/v4/secrets"; }
+/** Service tokens read and write through the v3 raw endpoint. */
+export function infisicalSecretApi(): string { return "/api/v3/secrets/raw"; }
 export function infisicalSecretParams(connection: InfisicalConnection, path: string, values = false) {
-  const legacy = connection.mode === "service-tokens";
-  return new URLSearchParams({ [legacy ? "workspaceId" : "projectId"]: connection.projectId, environment: "prod", secretPath: path, viewSecretValue: String(values), expandSecretReferences: "false", recursive: "false", [legacy ? "include_imports" : "includeImports"]: "false", includePersonalOverrides: "false" });
+  return new URLSearchParams({ workspaceId: connection.projectId, environment: "prod", secretPath: path, viewSecretValue: String(values), expandSecretReferences: "false", recursive: "false", include_imports: "false", includePersonalOverrides: "false" });
 }

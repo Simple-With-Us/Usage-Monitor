@@ -1,30 +1,27 @@
 /**
  * Secrets platform probes.
  *
- * Infisical is the fleet's credential source of truth: `infisical-provider-sync`
- * exchanges a Universal Auth machine identity for a short-lived access token and
- * pulls provider credentials from four project scopes.  When that identity stops
- * authenticating nothing crashes — provider keys simply stop rotating, which is a
- * silent production outage.  This probe makes that failure loud by proving, on
- * every sweep, that each configured machine identity can still log in and still
- * sees secrets in its project.
+ * Infisical is the fleet's credential source of truth: every project scope is
+ * read with a scoped service token, and `infisical-provider-sync` pulls
+ * provider credentials from four project scopes.  When a service token stops
+ * authenticating nothing crashes — provider keys simply stop rotating, which
+ * is a silent production outage.  This probe makes that failure loud by
+ * proving, on every sweep, that each configured connection still
+ * authenticates and still holds the folder scope it declares.
  *
- * The probe reads names only.  `viewSecretValue=false` on the list call means no
- * secret value ever reaches this process, and nothing derived from a client id,
- * client secret, or access token is ever placed on the card.
+ * The probe reads names only.  The service-token metadata endpoint reports
+ * the token's own permissions and folders, never a secret value, and
+ * nothing derived from a token is ever placed on the card.
  */
 
 import { resolveProdInfisicalEnvironment } from "../../infisical-environment";
 import { resolveInfisicalConnection, hasStoredInfisicalConnections, isInfisicalConnectionDisabled, type InfisicalConnection, type InfisicalSource } from "../../infisical-connections";
 import { authorizeInfisical, InfisicalAuthError } from "../../infisical-auth";
 import {
-  asArray,
-  asRecord,
   envValue,
   failureResult,
   formatCount,
   metric,
-  requestJson,
   upstreamFailure,
 } from "../probe-helpers";
 import type { PlatformMetric, PlatformProbe, PlatformProbeResult } from "../types";
@@ -34,15 +31,14 @@ import { unconfiguredResult } from "../types";
 const DEFAULT_BASE_URL = "https://app.infisical.com";
 /** Same allowlist `infisical-provider-sync.infisicalBaseUrl()` enforces. */
 const ALLOWED_HOSTS = new Set(["app.infisical.com", "us.infisical.com", "eu.infisical.com"]);
-const DEFAULT_SECRET_PATH = "/";
 
 
 interface ScopeDefinition {
   source: InfisicalSource;
   /** Project display name, used verbatim as the metric label. */
   label: string;
-  clientIdEnv: string;
-  clientSecretEnv: string;
+  /** Scoped service token env var for this project. */
+  readTokenEnv: string;
   projectIdEnv: string;
   pathEnv: string;
   defaultProjectId: string;
@@ -50,15 +46,14 @@ interface ScopeDefinition {
 
 /**
  * Mirrors `SOURCE_DEFINITIONS` in `src/lib/infisical-provider-sync.ts` — same
- * env var names, same verified default project ids (project ids identify a
- * project and are not credentials).  Keep the two lists in step.
+ * project env var names, same verified default project ids (project ids
+ * identify a project and are not credentials).  Keep the two lists in step.
  */
 const SCOPES: readonly ScopeDefinition[] = [
   {
     source: "st",
     label: "SocraticTrade.com",
-    clientIdEnv: "INFISICAL_ST_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_ST_CLIENT_SECRET",
+    readTokenEnv: "INFISICAL_ST_READ_TOKEN",
     projectIdEnv: "INFISICAL_ST_PROJECT_ID",
     pathEnv: "INFISICAL_ST_SECRET_PATH",
     defaultProjectId: process.env.INFISICAL_ST_PROJECT_ID || "",
@@ -66,8 +61,7 @@ const SCOPES: readonly ScopeDefinition[] = [
   {
     source: "ct",
     label: "Congress.Trade",
-    clientIdEnv: "INFISICAL_CT_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_CT_CLIENT_SECRET",
+    readTokenEnv: "INFISICAL_CT_READ_TOKEN",
     projectIdEnv: "INFISICAL_CT_PROJECT_ID",
     pathEnv: "INFISICAL_CT_SECRET_PATH",
     defaultProjectId: process.env.INFISICAL_CT_PROJECT_ID || "",
@@ -75,8 +69,7 @@ const SCOPES: readonly ScopeDefinition[] = [
   {
     source: "shared",
     label: "Shared",
-    clientIdEnv: "INFISICAL_SHARED_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_SHARED_CLIENT_SECRET",
+    readTokenEnv: "INFISICAL_SHARED_READ_TOKEN",
     projectIdEnv: "INFISICAL_SHARED_PROJECT_ID",
     pathEnv: "INFISICAL_SHARED_SECRET_PATH",
     defaultProjectId: process.env.INFISICAL_SHARED_PROJECT_ID || "",
@@ -84,8 +77,7 @@ const SCOPES: readonly ScopeDefinition[] = [
   {
     source: "um",
     label: "Usage-Monitor",
-    clientIdEnv: "INFISICAL_UM_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_UM_CLIENT_SECRET",
+    readTokenEnv: "INFISICAL_UM_READ_TOKEN",
     projectIdEnv: "INFISICAL_UM_PROJECT_ID",
     pathEnv: "INFISICAL_UM_SECRET_PATH",
     defaultProjectId: process.env.INFISICAL_UM_PROJECT_ID || "",
@@ -93,47 +85,37 @@ const SCOPES: readonly ScopeDefinition[] = [
 ] as const;
 
 interface ResolvedScope {
-  connection?: InfisicalConnection;
+  connection: InfisicalConnection;
   label: string;
-  clientId: string;
-  clientSecret: string;
-  projectId: string;
-  secretPath: string;
 }
 
 interface ResolvedScopes {
   ready: ResolvedScope[];
-  /** Scopes with exactly one half of the credential pair set. */
+  /** Scopes whose configured credential could not be resolved. */
   incomplete: number;
+  /** Scopes whose stored connection still uses the retired mode. */
+  retired: number;
 }
 
-/** Resolve saved connections or explicit project credentials; never a fleet fallback. */
+/** Resolve saved connections or explicit project service tokens; never a fleet fallback. */
 async function resolveScopes(): Promise<ResolvedScopes> {
   const ready: ResolvedScope[] = [];
   let incomplete = 0;
+  let retired = 0;
 
   for (const scope of SCOPES) {
+    if (isInfisicalConnectionDisabled(scope.source)) continue;
     let connection: InfisicalConnection | null;
     try { connection = await resolveInfisicalConnection(scope.source); }
-    catch { incomplete += 1; continue; }
-    if (isInfisicalConnectionDisabled(scope.source)) continue;
-    const clientId = connection?.clientId ?? envValue(scope.clientIdEnv);
-    const clientSecret = connection?.clientSecret ?? envValue(scope.clientSecretEnv);
-    if (connection && (clientId && clientSecret || connection.mode === "service-tokens")) {
-      ready.push({
-        connection,
-        label: scope.label,
-        clientId: clientId ?? "",
-        clientSecret: clientSecret ?? "",
-        projectId: connection.projectId,
-        secretPath: connection.secretPath,
-      });
-    } else if (clientId || clientSecret) {
-      incomplete += 1;
+    catch (error) {
+      if (error instanceof InfisicalAuthError && error.code === "machine_identity_retired") retired += 1;
+      else incomplete += 1;
+      continue;
     }
+    if (connection) ready.push({ connection, label: scope.label });
   }
 
-  return { ready, incomplete };
+  return { ready, incomplete, retired };
 }
 
 /** The configured base URL, or null when it is not an allowed Infisical host. */
@@ -157,64 +139,23 @@ function allowedBaseUrl(): string | null {
 }
 
 type ScopeOutcome =
-  | { kind: "ok"; label: string; secrets: number | null }
+  | { kind: "ok"; label: string }
   | { kind: "http"; label: string; status: number }
-  | { kind: "invalid"; label: string }
   | { kind: "error"; label: string; error: unknown };
 
 /**
- * Log one machine identity in and count the secret names it can see.  Values
- * are never requested, so nothing sensitive enters this process.
+ * Prove that one scoped service token still authenticates and still holds
+ * every folder it declares.  No secret value is ever requested.
  */
 async function readScope(
   baseUrl: string,
-  scope: ResolvedScope,
-  environment: string
+  scope: ResolvedScope
 ): Promise<ScopeOutcome> {
   try {
-    if (scope.connection?.mode === "service-tokens") {
-      await authorizeInfisical(scope.connection, scope.secretPath, "read", { baseUrl });
-      return { kind: "ok", label: scope.label, secrets: null };
+    for (const path of scope.connection.readPaths) {
+      await authorizeInfisical(scope.connection, path, "read", { baseUrl });
     }
-    const login = await requestJson(
-      `${baseUrl}/api/v1/auth/universal-auth/login`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          clientId: scope.clientId,
-          clientSecret: scope.clientSecret,
-        }),
-      },
-      { security: "untrusted" }
-    );
-    if (!login.ok) return { kind: "http", label: scope.label, status: login.status };
-
-    const accessToken = asRecord(login.data)?.accessToken;
-    if (typeof accessToken !== "string" || accessToken.length === 0) {
-      return { kind: "invalid", label: scope.label };
-    }
-
-    const params = new URLSearchParams({
-      projectId: scope.projectId,
-      environment,
-      secretPath: scope.secretPath,
-      viewSecretValue: "false",
-      expandSecretReferences: "false",
-      recursive: "false",
-      includePersonalOverrides: "false",
-      includeImports: "false",
-    });
-    const listed = await requestJson(
-      `${baseUrl}/api/v4/secrets?${params.toString()}`,
-      { headers: { authorization: `Bearer ${accessToken}` } },
-      { security: "untrusted" }
-    );
-    if (!listed.ok) return { kind: "http", label: scope.label, status: listed.status };
-
-    const body = asRecord(listed.data);
-    if (!body || !Array.isArray(body.secrets)) return { kind: "invalid", label: scope.label };
-    return { kind: "ok", label: scope.label, secrets: asArray(body.secrets).length };
+    return { kind: "ok", label: scope.label };
   } catch (error) {
     if (error instanceof InfisicalAuthError && /^http_\d+$/.test(error.code)) return { kind: "http", label: scope.label, status: Number(error.code.slice(5)) };
     return { kind: "error", label: scope.label, error };
@@ -222,12 +163,12 @@ async function readScope(
 }
 
 function isConfigured(): boolean {
-  return hasStoredInfisicalConnections() || SCOPES.some((scope) => !isInfisicalConnectionDisabled(scope.source) && Boolean(envValue(scope.clientIdEnv) && envValue(scope.clientSecretEnv) || envValue(`${scope.clientIdEnv.replace(/_CLIENT_ID$/, "")}_READ_TOKEN`)));
+  return hasStoredInfisicalConnections() || SCOPES.some((scope) => !isInfisicalConnectionDisabled(scope.source) && Boolean(envValue(scope.readTokenEnv)));
 }
 
 async function probe(): Promise<PlatformProbeResult> {
-  const { ready, incomplete } = await resolveScopes();
-  if (ready.length === 0 && incomplete === 0) return unconfiguredResult();
+  const { ready, incomplete, retired } = await resolveScopes();
+  if (ready.length === 0 && incomplete === 0 && retired === 0) return unconfiguredResult();
   const baseUrl = allowedBaseUrl();
   if (!baseUrl) {
     return {
@@ -240,10 +181,19 @@ async function probe(): Promise<PlatformProbeResult> {
   }
 
   if (ready.length === 0) {
+    if (retired > 0) {
+      return {
+        state: "degraded",
+        headline:
+          "A stored Infisical connection still uses the retired machine identity.  Replace it with a scoped service token in Settings.",
+        metrics: [],
+        error: "machine_identity_retired",
+      };
+    }
     return {
       state: "degraded",
       headline:
-        "No Infisical connection is fully configured.  Configure project credentials in Settings.",
+        "No Infisical connection is fully configured.  Configure a scoped service token in Settings.",
       metrics: [],
       error: "incomplete_credentials",
     };
@@ -254,16 +204,13 @@ async function probe(): Promise<PlatformProbeResult> {
     "INFISICAL_ENV"
   );
   const outcomes = await Promise.all(
-    ready.map((scope) => readScope(baseUrl, scope, environment))
+    ready.map((scope) => readScope(baseUrl, scope))
   );
 
-  // Aggregate PER SCOPE.  The four machine identities are independent — the
-  // whole reason they exist separately — so one rejected identity must not
-  // erase the three that still work.  In production exactly that happened: a
-  // single stale Socratic Trade client secret made this card claim Infisical
-  // had "rejected the machine identity credentials" wholesale, while boot,
-  // CT, Shared and Automation were all fine.  Failure only outranks success
-  // when NOTHING succeeded.
+  // Aggregate PER SCOPE.  The four scopes are independent — the whole
+  // reason they exist separately — so one rejected token must not erase the
+  // three that still work.  Failure only outranks success when NOTHING
+  // succeeded.
   const authenticated = outcomes.filter(
     (outcome): outcome is Extract<ScopeOutcome, { kind: "ok" }> => outcome.kind === "ok"
   );
@@ -277,7 +224,7 @@ async function probe(): Promise<PlatformProbeResult> {
     if (rejectedScopes.length > 0) {
       return upstreamFailure(
         rejectedScopes[0].status,
-        "Infisical rejected the machine identity credentials.  Provider credential sync cannot refresh secrets."
+        "Infisical rejected the service token.  Provider credential sync cannot refresh secrets."
       );
     }
     const failed = outcomes.find(
@@ -307,15 +254,13 @@ async function probe(): Promise<PlatformProbeResult> {
     };
   }
 
-  // Partial failure — degraded, naming exactly which identity needs attention
-  // so the operator rotates one client secret instead of suspecting all four.
+  // Partial failure — degraded, naming exactly which scope needs attention
+  // so the operator rotates one token instead of suspecting all four.
   const troubled = outcomes.filter((outcome) => outcome.kind !== "ok");
   if (troubled.length > 0) {
     const names = troubled.map((outcome) => outcome.label).join(", ");
     const metrics: PlatformMetric[] = [
-      ...authenticated.map((outcome) =>
-        metric(outcome.label, outcome.secrets === null ? "Scope verified" : formatCount(outcome.secrets, "secret"))
-      ),
+      ...authenticated.map((outcome) => metric(outcome.label, "Scope verified")),
       ...troubled.map((outcome) =>
         metric(
           outcome.label,
@@ -328,51 +273,46 @@ async function probe(): Promise<PlatformProbeResult> {
     ];
     return {
       state: "degraded",
-      headline: `${authenticated.length} of ${outcomes.length} machine identities authenticated.  ${rejectedScopes.length === troubled.length ? `The stored client secret for ${names} was rejected` : `The ${names} ${troubled.length === 1 ? "identity" : "identities"} could not be verified`}, so that scope's credential sync is stalled.`,
+      headline: `${authenticated.length} of ${outcomes.length} connections verified.  The ${names} ${troubled.length === 1 ? "connection" : "connections"} could not be verified, so that scope's credential sync is stalled.`,
       metrics,
-      error: rejectedScopes.length > 0 ? "identity_rejected" : "scope_unreachable",
+      error: rejectedScopes.length > 0 ? "token_rejected" : "scope_unreachable",
     };
   }
-  const empty = authenticated.filter((outcome) => outcome.secrets === 0);
-  const total = authenticated.reduce((sum, outcome) => sum + (outcome.secrets ?? 0), 0);
-
   const metrics: PlatformMetric[] = authenticated.map((outcome) =>
-    metric(outcome.label, outcome.secrets === null ? "Scope verified" : formatCount(outcome.secrets, "secret"))
+    metric(outcome.label, "Scope verified")
   );
   if (incomplete > 0) {
     metrics.push(
       metric(
-        "Incomplete Identities",
-        formatCount(incomplete, "identity", "identities"),
-        "client id and secret must both be set"
+        "Incomplete Connections",
+        formatCount(incomplete, "connection", "connections"),
+        "a scoped service token must be set"
+      )
+    );
+  }
+  if (retired > 0) {
+    metrics.push(
+      metric(
+        "Retired Connections",
+        formatCount(retired, "connection", "connections"),
+        "replace it with a scoped service token"
       )
     );
   }
   metrics.push(metric("Environment", environment));
 
-  if (empty.length > 0) {
+  if (incomplete > 0 || retired > 0) {
     return {
       state: "degraded",
-      headline: `No secrets are visible in ${formatCount(empty.length, "project")}.  Provider credential sync has nothing to read there.`,
+      headline: `${formatCount(authenticated.length, "connection", "connections")} verified for ${environment}.  ${retired > 0 ? `${formatCount(retired, "connection", "connections")} still use the retired machine identity.` : `${formatCount(incomplete, "connection", "connections")} could not be resolved.`}`,
       metrics,
-      error: "no_secrets_visible",
-    };
-  }
-
-  if (incomplete > 0) {
-    return {
-      state: "degraded",
-      headline: `Authenticated.  Half a credential pair is set for ${formatCount(incomplete, "identity", "identities")}.`,
-      metrics,
-      error: "incomplete_credentials",
+      error: retired > 0 ? "machine_identity_retired" : "incomplete_credentials",
     };
   }
 
   return {
     state: "healthy",
-    headline: authenticated.some((outcome) => outcome.secrets === null)
-      ? `${formatCount(authenticated.length, "connection")} verified for ${environment}.`
-      : `${formatCount(authenticated.length, "machine identity", "machine identities")} authenticated.  ${formatCount(total, "secret")} visible in ${environment}.`,
+    headline: `${formatCount(authenticated.length, "connection", "connections")} verified for ${environment}.`,
     metrics,
   };
 }
@@ -382,7 +322,7 @@ export const SECRETS_PROBES: readonly PlatformProbe[] = [
     id: "infisical",
     name: "Infisical",
     category: "secrets",
-    // Saved or explicit project credentials enable each independent scope.
+    // Saved or explicit project service tokens enable each independent scope.
     requiredEnv: [],
     consoleUrl: "https://app.infisical.com",
     isConfigured,

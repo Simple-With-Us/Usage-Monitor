@@ -4,6 +4,7 @@ import { decryptJson, encryptJson } from "./crypto";
 import { prisma } from "./prisma";
 import { createHash } from "node:crypto";
 import { resolveUmInfisicalEnv } from "../../scripts/lib/infisical-app-auth-env.mjs";
+import { InfisicalAuthError, INFISICAL_RETIRED_MODE, isRetiredInfisicalConnection } from "./infisical-auth";
 
 export const InfisicalSourceSchema = z.enum(["st", "ct", "shared", "um", "st-primary"]);
 export type InfisicalSource = z.infer<typeof InfisicalSourceSchema>;
@@ -19,60 +20,93 @@ const tokenSchema = z.object({
     .refine((values) => new Set(values).size === values.length),
   token: secret,
 }).strict();
+/** The only supported mode.  A scoped service token is the sole credential. */
 export const InfisicalConnectionSchema = z.object({
   source: InfisicalSourceSchema,
   projectId: projectIdSchema,
-  mode: z.enum(["machine-identity", "service-tokens"]),
+  mode: z.literal("service-tokens"),
+  secretPath: pathSchema,
+  readPaths: pathsSchema.min(1),
+  writePaths: pathsSchema,
+  tokens: z.array(tokenSchema).min(1).max(2),
+}).strict().superRefine((value, ctx) => {
+  if (!value.readPaths.includes(value.secretPath)) ctx.addIssue({ code: "custom", message: "Primary folder must be readable" });
+  if (new Set(value.tokens.map((token) => token.id)).size !== value.tokens.length) ctx.addIssue({ code: "custom", message: "Duplicate token id" });
+  for (const permission of ["read", "write"] as const) {
+    const routes = value.tokens.filter((token) => token.permissions.includes(permission)).flatMap((token) => token.paths);
+    const expected = permission === "read" ? value.readPaths : value.writePaths;
+    if (new Set(routes).size !== routes.length || JSON.stringify([...routes].sort()) !== JSON.stringify([...expected].sort())) {
+      ctx.addIssue({ code: "custom", message: "Token routes must match declared folders without overlap" });
+    }
+  }
+});
+export type InfisicalConnection = z.infer<typeof InfisicalConnectionSchema>;
+/**
+ * What a stored row may still look like.  Owner settings written before the
+ * machine-identity retirement can carry the retired mode or a credential
+ * pair; the reader accepts that shape so it can fail closed with a clear
+ * error instead of crashing on read.
+ */
+const StoredInfisicalConnectionSchema = z.object({
+  source: InfisicalSourceSchema,
+  projectId: projectIdSchema,
+  mode: z.enum(["service-tokens", INFISICAL_RETIRED_MODE]),
   secretPath: pathSchema,
   readPaths: pathsSchema.min(1),
   writePaths: pathsSchema,
   clientId: secret,
   clientSecret: secret,
   tokens: z.array(tokenSchema).max(2),
-}).strict().superRefine((value, ctx) => {
-  if (!value.readPaths.includes(value.secretPath)) ctx.addIssue({ code: "custom", message: "Primary folder must be readable" });
-  if (value.mode === "machine-identity" && value.tokens.length) ctx.addIssue({ code: "custom", message: "Machine identities cannot contain service tokens" });
-  if (value.mode === "service-tokens") {
-    if (value.clientId || value.clientSecret || !value.tokens.length) ctx.addIssue({ code: "custom", message: "Choose one authentication mode" });
-    if (new Set(value.tokens.map((token) => token.id)).size !== value.tokens.length) ctx.addIssue({ code: "custom", message: "Duplicate token id" });
-    for (const permission of ["read", "write"] as const) {
-      const routes = value.tokens.filter((token) => token.permissions.includes(permission)).flatMap((token) => token.paths);
-      const expected = permission === "read" ? value.readPaths : value.writePaths;
-      if (new Set(routes).size !== routes.length || JSON.stringify([...routes].sort()) !== JSON.stringify([...expected].sort())) {
-        ctx.addIssue({ code: "custom", message: "Token routes must match declared folders without overlap" });
-      }
-    }
-  }
-});
-export type InfisicalConnection = z.infer<typeof InfisicalConnectionSchema>;
+}).passthrough();
 const key = (source: InfisicalSource) => `infisical.connection.v1.${source}`;
 const knownStoredSources = new Set<InfisicalSource>();
 const disabledSources = new Set<InfisicalSource>();
+const retiredSources = new Set<InfisicalSource>();
 export const hasStoredInfisicalConnections = () => knownStoredSources.size > 0;
 export const isInfisicalConnectionDisabled = (source: InfisicalSource) => disabledSources.has(source);
+/** True when the stored connection still uses the retired mode. */
+export const isInfisicalConnectionRetired = (source: InfisicalSource) => retiredSources.has(source);
 
+export interface InfisicalConnectionSnapshot {
+  connection: InfisicalConnection | null;
+  revision: string | null;
+  unreadable: boolean;
+  /** The stored row still uses the retired mode; it is refused, not used. */
+  retired: boolean;
+}
 const revision = (row: { key: string; value: string | null } | null) => row ? createHash("sha256").update(JSON.stringify([row.key, row.value])).digest("hex") : null;
-export async function loadInfisicalConnectionSnapshot(source: InfisicalSource) {
+export async function loadInfisicalConnectionSnapshot(source: InfisicalSource): Promise<InfisicalConnectionSnapshot> {
   const row = await prisma.appSetting.findUnique({ where: { key: key(source) } });
   const rowRevision = revision(row);
-  if (!row) { knownStoredSources.delete(source); disabledSources.delete(source); return { connection: null, revision: rowRevision, unreadable: false }; }
+  if (!row) { knownStoredSources.delete(source); disabledSources.delete(source); retiredSources.delete(source); return { connection: null, revision: rowRevision, unreadable: false, retired: false }; }
   knownStoredSources.add(source);
   try {
     if (!row.value) throw new Error();
     const stored = decryptJson(row.value);
-    if (stored.disabled === true && stored.source === source) { disabledSources.add(source); knownStoredSources.delete(source); return { connection: null, revision: rowRevision, unreadable: false }; }
+    if (stored.disabled === true && stored.source === source) { disabledSources.add(source); knownStoredSources.delete(source); retiredSources.delete(source); return { connection: null, revision: rowRevision, unreadable: false, retired: false }; }
     disabledSources.delete(source);
-    const connection = InfisicalConnectionSchema.parse(stored);
-    if (connection.source !== source) throw new Error();
-    return { connection, revision: rowRevision, unreadable: false };
+    const parsed = StoredInfisicalConnectionSchema.safeParse(stored);
+    if (!parsed.success) throw new Error();
+    if (parsed.data.source !== source) throw new Error();
+    if (isRetiredInfisicalConnection(parsed.data)) {
+      // Fail closed.  The row stays exactly as the owner left it; it is
+      // never used as a credential and never silently replaced.
+      retiredSources.add(source);
+      return { connection: null, revision: rowRevision, unreadable: false, retired: true };
+    }
+    retiredSources.delete(source);
+    const connection = InfisicalConnectionSchema.parse(parsed.data);
+    return { connection, revision: rowRevision, unreadable: false, retired: false };
   } catch {
     disabledSources.delete(source);
-    return { connection: null, revision: rowRevision, unreadable: true };
+    retiredSources.delete(source);
+    return { connection: null, revision: rowRevision, unreadable: true, retired: false };
   }
 }
 export async function loadInfisicalConnection(source: InfisicalSource): Promise<InfisicalConnection | null> {
   const snapshot = await loadInfisicalConnectionSnapshot(source);
   if (snapshot.unreadable) throw new Error("infisical_connection_unreadable");
+  if (snapshot.retired) throw new InfisicalAuthError("machine_identity_retired");
   return snapshot.connection;
 }
 
@@ -80,8 +114,7 @@ export function connectionMetadata(connection: InfisicalConnection) {
   return {
     source: connection.source, projectId: connection.projectId, mode: connection.mode,
     secretPath: connection.secretPath, readPaths: connection.readPaths, writePaths: connection.writePaths,
-    clientIdConfigured: Boolean(connection.clientId), clientSecretConfigured: Boolean(connection.clientSecret),
-    writePermissionsVerified: connection.mode === "service-tokens" || connection.writePaths.length === 0,
+    writePermissionsVerified: true,
     tokens: connection.tokens.map(({ id, paths, permissions, token }) => ({ id, paths, permissions, configured: Boolean(token) })),
   };
 }
@@ -89,21 +122,12 @@ export function connectionMetadata(connection: InfisicalConnection) {
 export function mergeConnectionCredentials(input: InfisicalConnection, previous: InfisicalConnection | null): InfisicalConnection {
   const same = previous?.source === input.source && previous.projectId === input.projectId && previous.mode === input.mode;
   const merged = { ...input, tokens: input.tokens.map((token) => ({ ...token })) };
-  if (input.mode === "machine-identity") {
-    // Blank fields preserve credentials only when their identity and scope stay fixed.
-    const coordinatesMatch = same && JSON.stringify([previous?.secretPath, previous?.readPaths, previous?.writePaths]) === JSON.stringify([input.secretPath, input.readPaths, input.writePaths]);
-    const sameClient = !input.clientId || input.clientId === previous?.clientId;
-    merged.clientId = input.clientId?.trim() || (coordinatesMatch ? previous?.clientId : undefined);
-    merged.clientSecret = input.clientSecret?.trim() || (coordinatesMatch && sameClient ? previous?.clientSecret : undefined);
-    if (!merged.clientId || !merged.clientSecret) throw new Error("infisical_credentials_required");
-  } else {
-    merged.tokens = input.tokens.map((entry) => {
-      const old = same ? previous?.tokens.find((item) => item.id === entry.id && JSON.stringify([item.paths, item.permissions]) === JSON.stringify([entry.paths, entry.permissions])) : undefined;
-      const token = entry.token?.trim() || old?.token;
-      if (!token) throw new Error("infisical_credentials_required");
-      return { ...entry, token };
-    });
-  }
+  merged.tokens = input.tokens.map((entry) => {
+    const old = same ? previous?.tokens.find((item) => item.id === entry.id && JSON.stringify([item.paths, item.permissions]) === JSON.stringify([entry.paths, entry.permissions])) : undefined;
+    const token = entry.token?.trim() || old?.token;
+    if (!token) throw new Error("infisical_credentials_required");
+    return { ...entry, token };
+  });
   return InfisicalConnectionSchema.parse(merged);
 }
 
@@ -140,12 +164,14 @@ export async function saveInfisicalConnection(connection: InfisicalConnection, e
   });
   knownStoredSources.add(connection.source);
   disabledSources.delete(connection.source);
+  retiredSources.delete(connection.source);
 }
 export async function deleteInfisicalConnection(source: InfisicalSource) {
   const value = encryptJson({ source, disabled: true });
   await prisma.appSetting.upsert({ where: { key: key(source) }, create: { key: key(source), value }, update: { value } });
   knownStoredSources.delete(source);
   disabledSources.add(source);
+  retiredSources.delete(source);
 }
 
 /** Explicit project credentials only; the fleet Automation identity is never borrowed. */
@@ -159,16 +185,10 @@ function infisicalConnectionEnvInput(source: InfisicalSource, env: NodeJS.Proces
   const splitPaths = (value: string | undefined) => value?.trim() ? value.split(",").map((path) => path.trim()).filter(Boolean) : [secretPath];
   const readPaths = splitPaths(env[`${prefix}_READ_PATHS`]);
   const writePaths = writeToken ? splitPaths(env[`${prefix}_WRITE_PATHS`]) : [];
-  const ownPair = Boolean(env[`${prefix}_CLIENT_ID`]?.trim() || env[`${prefix}_CLIENT_SECRET`]?.trim());
-  const clientId = source === "um" ? um.clientId : ownPair ? env[`${prefix}_CLIENT_ID`]?.trim() : undefined;
-  const clientSecret = source === "um" ? um.clientSecret : ownPair ? env[`${prefix}_CLIENT_SECRET`]?.trim() : undefined;
-  if (!readToken && !writeToken && !clientId && !clientSecret) return null;
-  if (!projectId && !readToken && !writeToken && (!clientId || !clientSecret)) return null;
+  if (!readToken && !writeToken) return null;
   return { source, projectId, secretPath, readPaths,
     writePaths: readToken || writeToken ? writePaths : readPaths,
-    mode: readToken || writeToken ? "service-tokens" : "machine-identity",
-    clientId: readToken || writeToken ? undefined : clientId,
-    clientSecret: readToken || writeToken ? undefined : clientSecret,
+    mode: "service-tokens",
     tokens: [
       ...(readToken ? [{ id: "read", paths: readPaths, permissions: ["read"], token: readToken }] : []),
       ...(writeToken ? [{ id: "write", paths: writePaths, permissions: ["write"], token: writeToken }] : []),

@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # Production entrypoint wrapper:
-#   - When explicit app machine-identity or service-token credentials are present, inject
-#     secrets from the usage-monitor Infisical project and then start.
+#   - When an explicit scoped read-only service token is present, inject secrets
+#     from the usage-monitor Infisical project and then start.
 #   - Otherwise run start-with-litestream.sh with the process environment as-is
 #     (Docker Compose env_file materialization path).
+#
+# A machine identity is retired fleet-wide (owner ruling 2026-12-11):  this
+# entrypoint never asks for a client id and client secret.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 has_bootstrap=false
-if [[ -n "${INFISICAL_UM_READ_TOKEN:-${INFISICAL_TOKEN:-}}" ||
-  -n "${INFISICAL_CLIENT_ID:-}${INFISICAL_CLIENT_SECRET:-}${INFISICAL_UM_CLIENT_ID:-}${INFISICAL_UM_CLIENT_SECRET:-}" ]]; then
+if [[ -n "${INFISICAL_UM_READ_TOKEN:-${INFISICAL_TOKEN:-}}" ]]; then
   has_bootstrap=true
 fi
 
