@@ -18,8 +18,9 @@ for (const viewport of [{ name: "desktop", width: 1280, height: 1000 }, { name: 
           if (rejectSave) { await route.fulfill({ status: 400, json: { error: "Infisical connection could not be verified or saved" } }); return; }
           const body = route.request().postDataJSON();
           expect(body).not.toHaveProperty("clientIdConfigured");
-          const { clientId: _id, clientSecret: _secret, tokens, ...metadata } = body;
-          void _id; void _secret;
+          expect(body).not.toHaveProperty("clientId");
+          expect(body).not.toHaveProperty("clientSecret");
+          const { tokens, ...metadata } = body;
           saved = { ...metadata, clientIdConfigured: false, clientSecretConfigured: false, tokens: tokens.map(({ token: _token, ...entry }: { token?: string; id: string }) => { void _token; return { ...entry, configured: true }; }) };
           await route.fulfill({ json: { connection: saved } }); return;
         }
@@ -34,11 +35,11 @@ for (const viewport of [{ name: "desktop", width: 1280, height: 1000 }, { name: 
     await expect(page.getByRole("heading", { name: "Infisical Connections", exact: true })).toBeVisible();
     const panel = page.getByRole("region", { name: "Infisical connections" });
     await expect(panel.getByRole("button", { name: "Verify And Save" })).toBeEnabled();
-    await panel.getByRole("combobox", { name: "Authentication", exact: true }).selectOption("machine-identity");
-    await expect(panel.getByLabel("Client ID", { exact: true })).toBeVisible();
-    await expect(panel.getByLabel("Client Secret", { exact: true })).toHaveAttribute("type", "password");
-    await panel.getByRole("combobox", { name: "Authentication", exact: true }).selectOption("service-tokens");
+    // A machine identity is retired fleet-wide (UM-1701):  the editor offers
+    // scoped service tokens only, and there is no client id and client secret.
+    await expect(panel.getByRole("combobox", { name: "Authentication", exact: true })).toHaveCount(0);
     await expect(panel.getByLabel("Client ID", { exact: true })).toHaveCount(0);
+    await expect(panel.getByLabel("Client Secret", { exact: true })).toHaveCount(0);
     await panel.getByLabel("Infisical Project ID", { exact: true }).fill("mock-project");
     await panel.getByLabel("Service Token", { exact: true }).fill("test-only-service-token");
     await panel.getByRole("button", { name: "Verify And Save" }).click();
