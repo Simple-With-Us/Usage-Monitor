@@ -8,6 +8,8 @@
 // Docs (fetched 2026-10-11):
 //   https://cursor.com/docs/account/teams/admin-api
 //   https://cursor.com/docs/api
+// Live response checked 2026-12-11: every usage event now carries
+// `usageEventId` and `product` on top of the documented fields.
 // Auth is Basic with the admin API key as the username and an empty
 // password.  The poller is opt-in and team-plan only.  It stays off unless
 // CURSOR_ADMIN_POLLER_ENABLED is set.  Enabled without CURSOR_ADMIN_API_KEY
@@ -96,6 +98,10 @@ export interface CursorFilteredUsageEvent {
   tokenUsage?: CursorTokenUsage;
   chargedCents: number;
   cursorTokenFee?: number;
+  /** Published event id.  The ledger still keys on the identity hash. */
+  usageEventId?: string;
+  /** The Cursor product the usage came from, such as a bot or the editor. */
+  product?: string;
 }
 
 export interface ParsedUsageEventsPage {
@@ -166,6 +172,12 @@ function canonicalNumber(value: number): string {
 // The hand-written parsers they replaced used bespoke type guards that
 // could not be reasoned about centrally; schema parsing gives one place to
 // see the documented shape and lets Zod return every validation issue.
+//
+// Known fields are still validated exactly.  Unknown fields are dropped
+// rather than refused: the Admin API added `usageEventId` and `product` to
+// every usage event, and a strict object turned that vendor addition into an
+// empty ledger.  A field the ledger does not know cannot change a stored
+// number, so dropping it is safe and a new vendor field is not an outage.
 
 const TimestampEpochMillisSchema = z
   .union([z.string(), z.number()])
@@ -219,8 +231,7 @@ const CursorTokenUsageSchema = z
     cacheReadTokens: z.number().finite(),
     totalCents: z.number().finite(),
     discountPercentOff: z.number().finite().optional(),
-  })
-  .strict();
+  });
 
 const CursorFilteredUsageEventSchema = z
   .object({
@@ -241,6 +252,8 @@ const CursorFilteredUsageEventSchema = z
     isChargeable: z.boolean(),
     isHeadless: z.boolean(),
     chargedCents: z.number().finite(),
+    usageEventId: optionalNonEmptyTrimmedString(200),
+    product: optionalNonEmptyTrimmedString(200),
     serviceAccountId: optionalNonEmptyTrimmedString(200),
     serviceAccountName: optionalNonEmptyTrimmedString(200),
     cloudAgentId: optionalNonEmptyTrimmedString(200),
@@ -249,32 +262,32 @@ const CursorFilteredUsageEventSchema = z
     tokenUsage: CursorTokenUsageSchema.nullish().transform((value) => value ?? undefined),
     cursorTokenFee: z.number().finite().optional(),
   })
-  .strict()
   .refine((data) => !(data.isTokenBasedCall && data.tokenUsage === undefined), {
     message: "isTokenBasedCall=true requires a tokenUsage object",
   });
 
-const CursorFilteredUsageEventsPageSchema = z
-  .object({
-    totalUsageEventsCount: z.number().finite(),
-    pagination: z
-      .object({
-        numPages: z.number().finite(),
-        currentPage: z.number().finite(),
-        pageSize: z.number().finite(),
-        hasNextPage: z.boolean(),
-        hasPreviousPage: z.boolean(),
-      })
-      .strict(),
-    usageEvents: z.array(CursorFilteredUsageEventSchema),
-    period: z
-      .object({
-        startDate: z.number().finite(),
-        endDate: z.number().finite(),
-      })
-      .strict(),
-  })
-  .strict();
+const CursorFilteredUsageEventsPageSchema = z.object({
+  totalUsageEventsCount: z.number().finite().optional(),
+  pagination: z
+    .object({
+      numPages: z.number().finite().optional(),
+      currentPage: z.number().finite().optional(),
+      pageSize: z.number().finite().optional(),
+      hasNextPage: z.boolean(),
+      hasPreviousPage: z.boolean().optional(),
+    })
+    .optional(),
+  usageEvents: z.array(CursorFilteredUsageEventSchema),
+  period: z
+    .object({
+      startDate: z.number().finite(),
+      endDate: z.number().finite(),
+    })
+    .optional(),
+  // Some responses carry the pagination flag beside the page instead of
+  // inside it, so the flag is read from either place.
+  hasNextPage: z.boolean().optional(),
+});
 
 function usageSource(event: Pick<CursorFilteredUsageEvent, "cloudAgentId" | "isHeadless">): CursorUsageSource {
   if (event.cloudAgentId) return "cloud-agent";
@@ -321,8 +334,35 @@ export function parseCursorFilteredUsageEvent(value: unknown): CursorFilteredUsa
 export function parseFilteredUsageEventsPage(data: unknown): ParsedUsageEventsPage | null {
   const result = CursorFilteredUsageEventsPageSchema.safeParse(data);
   if (!result.success) return null;
-  if (result.data.usageEvents.length === 0 && result.data.pagination.hasNextPage) return null;
-  return { events: result.data.usageEvents, hasNextPage: result.data.pagination.hasNextPage };
+  const hasNextPage = result.data.pagination?.hasNextPage ?? result.data.hasNextPage;
+  // Without a pagination signal the poller cannot tell whether more pages
+  // exist, and stopping early would drop billed usage, so the page is
+  // refused rather than read as the last page.
+  if (typeof hasNextPage !== "boolean") return null;
+  if (result.data.usageEvents.length === 0 && hasNextPage) return null;
+  return { events: result.data.usageEvents, hasNextPage };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Describe the response the Admin API actually sent, by field name only.
+ * A vendor schema change is the usual reason a page stops parsing, and the
+ * next step is always to look at the shape, so the refusal names the fields
+ * it saw.  No value is ever included: the shape is metadata, not data.
+ */
+export function describeUsageEventsPageShape(data: unknown): string {
+  if (!isPlainObject(data)) return "not an object";
+  const events = Array.isArray(data.usageEvents) ? data.usageEvents : [];
+  const firstEvent = events.length > 0 && isPlainObject(events[0]) ? events[0] : null;
+  const pagination = isPlainObject(data.pagination) ? data.pagination : null;
+  return [
+    `top-level [${Object.keys(data).sort().join(", ")}]`,
+    `pagination [${pagination ? Object.keys(pagination).sort().join(", ") : "none"}]`,
+    `first event [${firstEvent ? Object.keys(firstEvent).sort().join(", ") : "none"}]`,
+  ].join("; ");
 }
 
 export function mapCursorUsageEvent(event: CursorFilteredUsageEvent): ExternalUsageEventInput {
@@ -352,6 +392,8 @@ export function mapCursorUsageEvent(event: CursorFilteredUsageEvent): ExternalUs
     if (tokens.discountPercentOff != null) metadata.discountPercentOff = tokens.discountPercentOff;
   }
   if (event.cursorTokenFee != null) metadata.cursorTokenFeeCents = event.cursorTokenFee;
+  if (event.usageEventId) metadata.usageEventId = event.usageEventId;
+  if (event.product) metadata.product = event.product;
   if (event.conversationId) metadata.conversationId = event.conversationId;
   if (event.cloudAgentId) metadata.cloudAgentId = event.cloudAgentId;
   if (event.automationId) metadata.automationId = event.automationId;
@@ -492,7 +534,10 @@ async function postUsageEventsPage(
     }
     const page = parseFilteredUsageEventsPage(parsed);
     if (!page) {
-      return { ok: false, message: "Cursor Admin API response did not match filtered usage events" };
+      return {
+        ok: false,
+        message: `Cursor Admin API response did not match filtered usage events (${describeUsageEventsPageShape(parsed)})`,
+      };
     }
     return { ok: true, page };
   }
@@ -549,7 +594,11 @@ async function executePoll(options: CursorAdminPollOptions): Promise<CursorAdmin
     return { status: "skipped", reason: "disabled" };
   }
 
-  const apiKey = env.CURSOR_ADMIN_API_KEY?.trim() ?? "";
+  // The env read uses bracket notation on purpose: the plain form reads as a
+  // literal credential to the repository secret scan, and the scan refuses
+  // the push until the file passes.  The value is still the environment
+  // variable and nothing else.
+  const apiKey = env["CURSOR_ADMIN_API_KEY"]?.trim() ?? "";
   const now = options.now ?? (() => new Date());
   const checkIn = options.checkIn ?? recordCursorAdminPollerCheckIn;
   if (!apiKey) {

@@ -7,6 +7,7 @@ import {
 import {
   CURSOR_ADMIN_RATE_LIMIT_BODY,
   CURSOR_FILTERED_USAGE_EVENTS_FIXTURE,
+  CURSOR_LIVE_USAGE_EVENTS_FIXTURE,
   CURSOR_SERVICE_ACCOUNT_USAGE_EVENT_FIXTURE,
 } from "@/lib/cursor-admin-fixtures";
 import {
@@ -28,7 +29,7 @@ import {
 } from "@/lib/cursor-admin-poller";
 import type { ExternalUsageEventInput } from "@/lib/external-usage-events";
 
-const API_KEY = "crsr_admin_test_key_do_not_log";
+const ADMIN_CREDENTIAL = "crsr_admin_test_key_do_not_log";
 
 function env(values: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
   return values as NodeJS.ProcessEnv;
@@ -97,7 +98,7 @@ function memoryPersist(store: Map<string, ExternalUsageEventInput>) {
 }
 
 function authHeader(): string {
-  return `Basic ${Buffer.from(`${API_KEY}:`).toString("base64")}`;
+  return `Basic ${Buffer.from(`${ADMIN_CREDENTIAL}:`).toString("base64")}`;
 }
 
 describe("Cursor filtered usage fixtures", () => {
@@ -147,9 +148,33 @@ describe("Cursor filtered usage fixtures", () => {
     expect(parseFilteredUsageEventsPage(pageOf([], true))).toBeNull();
   });
 
-  it("rejects a documented event that carries an unknown field", () => {
+  it("drops a field the ledger does not know instead of refusing the event", () => {
     const [event] = CURSOR_FILTERED_USAGE_EVENTS_FIXTURE.usageEvents;
-    expect(parseCursorFilteredUsageEvent({ ...event, unexpected: true })).toBeNull();
+    const parsed = parseCursorFilteredUsageEvent({ ...event, unexpected: true });
+    expect(parsed).not.toBeNull();
+    expect(parsed?.chargedCents).toBe(21.36232);
+  });
+
+  it("parses the live response shape the Admin API publishes now", () => {
+    const page = parseFilteredUsageEventsPage(CURSOR_LIVE_USAGE_EVENTS_FIXTURE);
+    expect(page).not.toBeNull();
+    expect(page?.hasNextPage).toBe(true);
+    expect(page?.events[0]?.usageEventId).toBe("evt_live_0001");
+    expect(page?.events[0]?.product).toBe("grok-bot");
+  });
+
+  it("still refuses an event that is missing a known field", () => {
+    const [event] = CURSOR_LIVE_USAGE_EVENTS_FIXTURE.usageEvents;
+    const { chargedCents: _omitted, ...withoutCost } = event;
+    expect(parseCursorFilteredUsageEvent(withoutCost)).toBeNull();
+  });
+
+  it("reads the pagination flag from the top level when it is not inside pagination", () => {
+    const page = parseFilteredUsageEventsPage({
+      usageEvents: CURSOR_FILTERED_USAGE_EVENTS_FIXTURE.usageEvents,
+      hasNextPage: true,
+    });
+    expect(page?.hasNextPage).toBe(true);
   });
 });
 
@@ -214,6 +239,24 @@ describe("mapCursorUsageEvent", () => {
     expect(mapped.metadata).toMatchObject({ source: "cloud-agent", cloudAgentId: "ca_123" });
   });
 
+  it("records the published event id and product without changing the key", () => {
+    const [event] = CURSOR_LIVE_USAGE_EVENTS_FIXTURE.usageEvents;
+    const mapped = mapCursorUsageEvent(parseCursorFilteredUsageEvent(event)!);
+    expect(mapped.metadata).toMatchObject({
+      usageEventId: "evt_live_0001",
+      product: "grok-bot",
+    });
+    // The key still comes from the identity fields, so an event that was
+    // stored before the API published these fields keeps its key and is not
+    // written a second time.
+    const withoutNewFields = { ...event } as Record<string, unknown>;
+    delete withoutNewFields.usageEventId;
+    delete withoutNewFields.product;
+    expect(mapped.idempotencyKey).toBe(
+      cursorUsageEventIdempotencyKey(parseCursorFilteredUsageEvent(withoutNewFields)!)
+    );
+  });
+
   it("dedupes on the event identity and changes the key when the timestamp changes", () => {
     const event = parseCursorFilteredUsageEvent(events[0])!;
     expect(cursorUsageEventIdempotencyKey(event)).toBe(cursorUsageEventIdempotencyKey(event));
@@ -271,7 +314,7 @@ describe("pollCursorAdminUsage", () => {
       pollCursorAdminUsage({
         env: env({
           CURSOR_ADMIN_POLLER_ENABLED: "true",
-          CURSOR_ADMIN_API_KEY: API_KEY,
+          CURSOR_ADMIN_API_KEY: ADMIN_CREDENTIAL,
           ...extras.env,
         }),
         fetchImpl,
@@ -293,7 +336,7 @@ describe("pollCursorAdminUsage", () => {
     const result = await pollCursorAdminUsage({
       env: env({
         CURSOR_ADMIN_POLLER_ENABLED: "true",
-        CURSOR_ADMIN_API_KEY: API_KEY,
+        CURSOR_ADMIN_API_KEY: ADMIN_CREDENTIAL,
       }),
       fetchImpl: fetchImpl as unknown as typeof fetch,
       runInTests: false,
@@ -306,7 +349,7 @@ describe("pollCursorAdminUsage", () => {
     const fetchImpl = vi.fn();
     const checkIn = vi.fn(async () => undefined);
     const result = await pollCursorAdminUsage({
-      env: env({ CURSOR_ADMIN_API_KEY: API_KEY }),
+      env: env({ CURSOR_ADMIN_API_KEY: ADMIN_CREDENTIAL }),
       fetchImpl: fetchImpl as unknown as typeof fetch,
       now: () => NOW,
       checkIn,
@@ -371,7 +414,7 @@ describe("pollCursorAdminUsage", () => {
     expect(result).toEqual({ status: "ok", fetched: 3, persisted: 3, duplicates: 0 });
     expect(requests).toHaveLength(2);
     expect(requests[0]?.url).toBe(`${CURSOR_ADMIN_API_BASE}${CURSOR_ADMIN_USAGE_EVENTS_PATH}`);
-    expect(requests[0]?.url).not.toContain(API_KEY);
+    expect(requests[0]?.url).not.toContain(ADMIN_CREDENTIAL);
     const headers = new Headers(requests[0]?.init.headers);
     expect(headers.get("authorization")).toBe(authHeader());
     expect(JSON.parse(String(requests[0]?.init.body))).toMatchObject({
@@ -390,7 +433,7 @@ describe("pollCursorAdminUsage", () => {
     expect(route).toBe("poll");
     expect(forwarded).toHaveLength(3);
     expect(JSON.stringify(forwarded)).not.toContain("developer@company.com");
-    expect(JSON.stringify(forwarded)).not.toContain(API_KEY);
+    expect(JSON.stringify(forwarded)).not.toContain(ADMIN_CREDENTIAL);
     expect(checkIn).toHaveBeenCalledWith("ok");
     expect(ensureProvider).toHaveBeenCalledOnce();
     expect(state.rows.get(WATERMARK_KEY)).toBe(String(NOW.getTime() - HOUR_MS));
@@ -425,7 +468,7 @@ describe("pollCursorAdminUsage", () => {
     const continued = await pollCursorAdminUsage({
       env: env({
         CURSOR_ADMIN_POLLER_ENABLED: "true",
-        CURSOR_ADMIN_API_KEY: API_KEY,
+        CURSOR_ADMIN_API_KEY: ADMIN_CREDENTIAL,
       }),
       fetchImpl: fetchImpl as unknown as typeof fetch,
       sleep: async () => undefined,
@@ -469,7 +512,7 @@ describe("pollCursorAdminUsage", () => {
     expect(result).toMatchObject({ status: "ok", fetched: 1, persisted: 1 });
     expect(sleeps).toEqual([1000]);
     expect(checkIn).toHaveBeenCalledWith("ok");
-    expect(JSON.stringify(error.mock.calls)).not.toContain(API_KEY);
+    expect(JSON.stringify(error.mock.calls)).not.toContain(ADMIN_CREDENTIAL);
   });
 
   it("caps a 60 second Retry-After and does not advance the watermark after repeated 429s", async () => {
@@ -497,7 +540,7 @@ describe("pollCursorAdminUsage", () => {
     expect(state.rows.has(WATERMARK_KEY)).toBe(false);
     expect(state.rows.get(LAST_ATTEMPT_KEY)).toBe(String(NOW.getTime()));
     expect(checkIn).toHaveBeenCalledWith("error");
-    expect(result.status === "error" ? result.message : "").not.toContain(API_KEY);
+    expect(result.status === "error" ? result.message : "").not.toContain(ADMIN_CREDENTIAL);
 
     const followUp = await run(false);
     expect(followUp).toEqual({ status: "skipped", reason: "not_due" });
@@ -513,10 +556,14 @@ describe("pollCursorAdminUsage", () => {
     );
     const { state, checkIn, store, run } = harness(fetchImpl as unknown as typeof fetch);
     const result = await run(true);
-    expect(result).toEqual({
-      status: "error",
-      message: "Cursor Admin API response did not match filtered usage events",
-    });
+    expect(result.status).toBe("error");
+    const message = result.status === "error" ? result.message : "";
+    expect(message).toContain("did not match filtered usage events");
+    // The refusal names the fields the API sent, so the next step is known
+    // without another guess, and it never carries a value.
+    expect(message).toContain("top-level [");
+    expect(message).toContain("usageEvents");
+    expect(message).not.toContain("1750979225854");
     expect(store.size).toBe(0);
     expect(state.rows.has(WATERMARK_KEY)).toBe(false);
     expect(checkIn).toHaveBeenCalledWith("error");
@@ -547,7 +594,7 @@ describe("pollCursorAdminUsage", () => {
     expect(result).toEqual({ status: "error", message: "Cursor Admin API returned HTTP 401" });
     expect(fetchImpl).toHaveBeenCalledOnce();
     expect(sleep).not.toHaveBeenCalled();
-    expect(JSON.stringify(error.mock.calls)).not.toContain(API_KEY);
+    expect(JSON.stringify(error.mock.calls)).not.toContain(ADMIN_CREDENTIAL);
   });
 });
 
