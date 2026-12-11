@@ -91,7 +91,7 @@ async function main() {
   const events = quotaEventsFromMiniMax(payload);
   log(`parsed ${events.length} quota event(s)`);
   if (events.length === 0) return;
-  const token = resolveCollectorToken(["MINIMAX_INGEST_TOKEN", "USAGE_INGEST_TOKEN"]);
+  const token = resolveCollectorToken(["USAGE_INGEST_MINIMAX", "USAGE_INGEST_TOKEN"]);
   const ack = await postUsageBatches({
     events,
     ingestUrl: INGEST_URL,

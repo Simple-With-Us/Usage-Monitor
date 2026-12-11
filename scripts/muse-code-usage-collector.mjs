@@ -23,7 +23,7 @@
 //   node scripts/muse-code-usage-collector.mjs [--dry-run] [--debug]
 //
 // Env:
-//   MUSE_CODE_INGEST_TOKEN  - per-producer scoped token, the value half of the
+//   USAGE_INGEST_MUSE_CODE  - per-producer scoped token, the value half of the
 //                             "muse-code:<token>" pair added to
 //                             USAGE_INGEST_PRODUCER_TOKENS.  Falls back to
 //                             USAGE_INGEST_TOKEN.
@@ -637,10 +637,10 @@ export async function collectMuseCode({
 }
 
 async function main() {
-  const token = await resolveCollectorToken(["MUSE_CODE_INGEST_TOKEN", "USAGE_INGEST_TOKEN"]);
+  const token = await resolveCollectorToken(["USAGE_INGEST_MUSE_CODE", "USAGE_INGEST_TOKEN"]);
   if (!token && !DRY_RUN) {
     log(
-      "Missing MUSE_CODE_INGEST_TOKEN or USAGE_INGEST_TOKEN. Ensure the token is injected or this collector's scoped Infisical token is available in the login Keychain.",
+      "Missing USAGE_INGEST_MUSE_CODE or USAGE_INGEST_TOKEN. Ensure the token is injected or this collector's scoped Infisical token is available in the login Keychain.",
     );
     process.exit(1);
   }

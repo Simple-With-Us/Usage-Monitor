@@ -32,7 +32,7 @@ import { flushCollectorSentry } from "./lib/collector-sentry-bridge.mjs";
 //   node scripts/opencode-usage-collector.mjs [--dry-run] [--debug] [--days N] [--since ISO]
 //
 // Env:
-//   OPENCODE_INGEST_TOKEN or USAGE_INGEST_TOKEN
+//   USAGE_INGEST_OPENCODE or USAGE_INGEST_TOKEN
 //   USAGE_MONITOR_INGEST_URL (default https://usage.jays.services/api/ingest/usage)
 //   OPENCODE_DB (default ~/.local/share/opencode/opencode.db)
 //   OPENCODE_ADDITIONAL_DBS_JSON (optional JSON array of up to eight explicit absolute database paths)
@@ -440,7 +440,7 @@ async function main() {
     }
     return;
   }
-  const token = await resolveCollectorToken(["OPENCODE_INGEST_TOKEN", "USAGE_INGEST_TOKEN"]);
+  const token = await resolveCollectorToken(["USAGE_INGEST_OPENCODE", "USAGE_INGEST_TOKEN"]);
   try {
     const ack = await postUsageBatches({
       events,

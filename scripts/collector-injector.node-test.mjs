@@ -10,7 +10,7 @@ import { resolveCollectorToken, configureCollectorSentryToken } from "./lib/run-
 
 const project = "86e35e51-91bc-4dfd-a045-4484726b9c40";
 const metadata = { workspace: project, permissions: ["read"], scopes: [{ environment: "prod", secretPath: "/telemetry" }], expiresAt: "2999-01-01T00:00:00Z" };
-const pairs = { kimi: ["KIMI_CODE_INGEST_TOKEN", "KIMI_CODE_TELEMETRY_HUB_TOKEN"], zcode: ["ZCODE_INGEST_TOKEN", "ZCODE_TELEMETRY_HUB_TOKEN"], "muse-code": ["MUSE_CODE_ACCESS_TOKEN", "MUSE_CODE_INGEST_TOKEN"], codex: ["CODEX_INGEST_TOKEN", "CODEX_TELEMETRY_HUB_TOKEN"] };
+const pairs = { kimi: ["KIMI_CODE_INGEST_TOKEN", "KIMI_CODE_TELEMETRY_HUB_TOKEN"], zcode: ["ZCODE_INGEST_TOKEN", "ZCODE_TELEMETRY_HUB_TOKEN"], "muse-code": ["MUSE_CODE_ACCESS_TOKEN", "USAGE_INGEST_MUSE_CODE"], codex: ["USAGE_INGEST_CODEX", "CODEX_TELEMETRY_HUB_TOKEN"] };
 function fixture(t, auth = { token: "st.sentinel" }) {
   const dir = mkdtempSync(join(tmpdir(), "collector-injector-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

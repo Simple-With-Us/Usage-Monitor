@@ -253,7 +253,7 @@ in `~/.cache/usage-monitor/collector-state/`.
 Required folder keys are `KIMI_CODE_INGEST_TOKEN` and
 `KIMI_CODE_TELEMETRY_HUB_TOKEN` for Kimi; `ZCODE_INGEST_TOKEN` and
 `ZCODE_TELEMETRY_HUB_TOKEN` for ZCode; and `MUSE_CODE_ACCESS_TOKEN` and
-`MUSE_CODE_INGEST_TOKEN` for Muse Code.  The launcher fails before starting a
+`USAGE_INGEST_MUSE_CODE` for Muse Code.  The launcher fails before starting a
 collector if any required value is missing or remains a reference.  An inherited
 `INFISICAL_*` variable also fails the launch; remove it from the LaunchAgent
 environment rather than relying on it for authentication.

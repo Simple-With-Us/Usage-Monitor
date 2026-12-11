@@ -9,11 +9,11 @@ const PROJECT = "86e35e51-91bc-4dfd-a045-4484726b9c40";
 const PROFILES = Object.freeze({
   kimi: ["kimi-usage-collector.mjs", "KIMI_CODE_INGEST_TOKEN", "KIMI_CODE_TELEMETRY_HUB_TOKEN"],
   zcode: ["zcode-usage-collector.mjs", "ZCODE_INGEST_TOKEN", "ZCODE_TELEMETRY_HUB_TOKEN"],
-  "muse-code": ["muse-code-usage-collector.mjs", "MUSE_CODE_ACCESS_TOKEN", "MUSE_CODE_INGEST_TOKEN"],
+  "muse-code": ["muse-code-usage-collector.mjs", "MUSE_CODE_ACCESS_TOKEN", "USAGE_INGEST_MUSE_CODE"],
   // The codex collector gets its own grant instead of a key in the shared hub
   // token map (UM-1692): one ingest token for producer openai-codex and one hub
   // bearer, both named so the injector can hand them over on their own.
-  codex: ["codex-usage-collector.mjs", "CODEX_INGEST_TOKEN", "CODEX_TELEMETRY_HUB_TOKEN"],
+  codex: ["codex-usage-collector.mjs", "USAGE_INGEST_CODEX", "CODEX_TELEMETRY_HUB_TOKEN"],
 });
 const SETTINGS = ["HOME", "PATH", "TMPDIR", "LANG", "TZ", "USAGE_MACHINE_ID", "USAGE_MONITOR_INGEST_URL", "COLLECTOR_SENTRY_ENABLED", "COLLECTOR_TELEMETRY_HUB_ENDPOINT", "COLLECTOR_SENTRY_STATE_DIR"];
 const PROFILE_SETTINGS = { kimi: ["KIMI_CODE_HOME"], zcode: ["ZCODE_DB", "ZCODE_DATA_BASE_DIR"], "muse-code": [], codex: [] };

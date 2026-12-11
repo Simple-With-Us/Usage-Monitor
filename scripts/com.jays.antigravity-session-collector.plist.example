@@ -11,7 +11,7 @@
   </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>ANTIGRAVITY_STATUSLINE_INGEST_TOKEN</key>
+    <key>USAGE_INGEST_ANTIGRAVITY_STATUSLINE</key>
     <string></string>
   </dict>
   <key>RunAtLoad</key>

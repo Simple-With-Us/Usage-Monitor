@@ -5,7 +5,7 @@
   collector runtime after replacing every absolute-path and hub-host placeholder.
 
   The collector's own credentials arrive through the injector: it reads the
-  named secrets CODEX_INGEST_TOKEN and CODEX_TELEMETRY_HUB_TOKEN from the
+  named secrets USAGE_INGEST_CODEX and CODEX_TELEMETRY_HUB_TOKEN from the
   telemetry path with a scoped service token and hands them to the collector on
   their own (UM-1692).  The shared hub token map does not belong in this plist
   any more: the codex consumer has its own grant, and the map would give it

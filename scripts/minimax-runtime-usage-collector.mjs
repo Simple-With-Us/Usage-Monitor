@@ -26,7 +26,7 @@ import { flushCollectorSentry } from "./lib/collector-sentry-bridge.mjs";
 //   node scripts/minimax-runtime-usage-collector.mjs [--dry-run] [--debug] [--days N] [--since ISO]
 //
 // Env:
-//   MINIMAX_INGEST_TOKEN or USAGE_INGEST_TOKEN
+//   USAGE_INGEST_MINIMAX or USAGE_INGEST_TOKEN
 //   USAGE_MONITOR_INGEST_URL (required; the deployment's ingest endpoint)
 //   MINIMAX_RUNTIME_DB (default ~/.minimax/v2/sqlite/runtime-state.sqlite)
 
@@ -244,7 +244,7 @@ async function main() {
     }
     return;
   }
-  const token = await resolveCollectorToken(["MINIMAX_INGEST_TOKEN", "USAGE_INGEST_TOKEN"]);
+  const token = await resolveCollectorToken(["USAGE_INGEST_MINIMAX", "USAGE_INGEST_TOKEN"]);
   let ingestUrl;
   try {
     ingestUrl = resolveIngestUrl();

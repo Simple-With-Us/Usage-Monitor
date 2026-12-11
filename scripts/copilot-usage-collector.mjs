@@ -10,7 +10,7 @@
 //   node scripts/copilot-usage-collector.mjs [--dry-run] [--debug] [--days N] [--since ISO]
 //
 // Env:
-//   USAGE_INGEST_TOKEN or COPILOT_INGEST_TOKEN
+//   USAGE_INGEST_TOKEN or USAGE_INGEST_COPILOT
 //   USAGE_MONITOR_INGEST_URL (default https://usage.jays.services/api/ingest/usage)
 //   COPILOT_HOME (default ~/.copilot)
 
@@ -98,7 +98,7 @@ async function main() {
     return;
   }
   const token = resolveCollectorToken([
-    "COPILOT_INGEST_TOKEN",
+    "USAGE_INGEST_COPILOT",
     "USAGE_INGEST_TOKEN",
   ]);
   try {

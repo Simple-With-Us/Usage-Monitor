@@ -16,7 +16,7 @@
 //   service user. It is never an automatic fallback for the existing job.
 //
 // Required env (see docs/rollouts/2026-08-11-antigravity-usage-collector.md):
-//   ANTIGRAVITY_INGEST_TOKEN   - the token half of the "antigravity-cli:<token>"
+//   USAGE_INGEST_ANTIGRAVITY   - the token half of the "antigravity-cli:<token>"
 //                                pair added to this app's USAGE_INGEST_PRODUCER_TOKENS
 //                                Infisical secret. Fetch it locally with the
 //                                Infisical CLI, e.g.:
@@ -609,12 +609,12 @@ async function postBatch(events, ingestToken) {
 
 async function main() {
   const ingestToken = DRY_RUN ? null : await resolveCollectorToken([
-    "ANTIGRAVITY_INGEST_TOKEN",
+    "USAGE_INGEST_ANTIGRAVITY",
     "USAGE_INGEST_TOKEN",
   ]);
   if (!ingestToken && !DRY_RUN) {
     fail(
-      "Missing ANTIGRAVITY_INGEST_TOKEN or USAGE_INGEST_TOKEN.\u00A0 Check this consumer's Infisical-synced value or qualified scoped binding."
+      "Missing USAGE_INGEST_ANTIGRAVITY or USAGE_INGEST_TOKEN.\u00A0 Check this consumer's Infisical-synced value or qualified scoped binding."
     );
   }
 

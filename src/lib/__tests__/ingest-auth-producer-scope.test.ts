@@ -148,7 +148,7 @@ describe("resolveUsageIngestCredential named producer tokens (AFC-667)", () => {
       "USAGE_INGEST_PRODUCER_TOKENS",
       `claude-code:${orphanMapToken},openai-codex:tok-codex`
     );
-    vi.stubEnv("CLAUDE_CODE_INGEST_TOKEN", "");
+    vi.stubEnv("USAGE_INGEST_CLAUDE_CODE", "");
   });
 
   afterEach(() => {
@@ -159,39 +159,39 @@ describe("resolveUsageIngestCredential named producer tokens (AFC-667)", () => {
     expect(resolveUsageIngestCredential(req(collectorToken))).toBeNull();
   });
 
-  it("accepts CLAUDE_CODE_INGEST_TOKEN for claude-code when the map entry has drifted", () => {
-    vi.stubEnv("CLAUDE_CODE_INGEST_TOKEN", collectorToken);
+  it("accepts USAGE_INGEST_CLAUDE_CODE for claude-code when the map entry has drifted", () => {
+    vi.stubEnv("USAGE_INGEST_CLAUDE_CODE", collectorToken);
     const cred = resolveUsageIngestCredential(req(collectorToken));
     expect(cred?.credentialId).toBe("claude-code");
     expect(cred?.allowedSourceApps).toEqual(new Set(["claude-code"]));
   });
 
   it("still accepts the drifted map token for claude-code", () => {
-    vi.stubEnv("CLAUDE_CODE_INGEST_TOKEN", collectorToken);
+    vi.stubEnv("USAGE_INGEST_CLAUDE_CODE", collectorToken);
     const cred = resolveUsageIngestCredential(req(orphanMapToken));
     expect(cred?.credentialId).toBe("claude-code");
   });
 
   it("keeps the named claude token scoped when unscoped ingest is denied", () => {
     vi.stubEnv("USAGE_INGEST_REQUIRE_SCOPED_TOKENS", "true");
-    vi.stubEnv("CLAUDE_CODE_INGEST_TOKEN", collectorToken);
+    vi.stubEnv("USAGE_INGEST_CLAUDE_CODE", collectorToken);
     expect(resolveUsageIngestCredential(req("shared-legacy-ingest-token"))).toBeNull();
     expect(resolveUsageIngestCredential(req(collectorToken))?.credentialId).toBe("claude-code");
   });
 
   it("does not treat the unscoped or receipt token as a named producer credential", () => {
-    vi.stubEnv("CLAUDE_CODE_INGEST_TOKEN", "shared-legacy-ingest-token");
+    vi.stubEnv("USAGE_INGEST_CLAUDE_CODE", "shared-legacy-ingest-token");
     expect(resolveUsageIngestCredential(req("shared-legacy-ingest-token"))?.credentialId).toBe(
       "unscoped"
     );
-    vi.stubEnv("CLAUDE_CODE_INGEST_TOKEN", "receipt-token-distinct");
+    vi.stubEnv("USAGE_INGEST_CLAUDE_CODE", "receipt-token-distinct");
     vi.stubEnv("USAGE_INGEST_REQUIRE_SCOPED_TOKENS", "true");
     expect(resolveUsageIngestCredential(req("receipt-token-distinct"))).toBeNull();
   });
 
   it("refuses a token that two named producer vars share", () => {
-    vi.stubEnv("CLAUDE_CODE_INGEST_TOKEN", collectorToken);
-    vi.stubEnv("CODEX_INGEST_TOKEN", collectorToken);
+    vi.stubEnv("USAGE_INGEST_CLAUDE_CODE", collectorToken);
+    vi.stubEnv("USAGE_INGEST_CODEX", collectorToken);
     vi.stubEnv("USAGE_INGEST_REQUIRE_SCOPED_TOKENS", "true");
     expect(resolveUsageIngestCredential(req(collectorToken))).toBeNull();
   });

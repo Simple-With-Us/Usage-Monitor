@@ -9,7 +9,7 @@
 //   node scripts/grok-usage-collector.mjs [--dry-run] [--debug] [--days N] [--since ISO]
 //
 // Env:
-//   USAGE_INGEST_TOKEN or GROK_INGEST_TOKEN
+//   USAGE_INGEST_TOKEN or USAGE_INGEST_GROK
 //   USAGE_MONITOR_INGEST_URL (default https://usage.jays.services/api/ingest/usage)
 //   GROK_HOME (default ~/.grok)
 
@@ -104,7 +104,7 @@ async function main() {
     return;
   }
   const token = await resolveCollectorToken([
-    "GROK_INGEST_TOKEN",
+    "USAGE_INGEST_GROK",
     "USAGE_INGEST_TOKEN",
   ]);
   try {
