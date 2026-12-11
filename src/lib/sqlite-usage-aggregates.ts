@@ -10,7 +10,12 @@ const MAX_ACTIVE_READERS = 2;
 const MAX_PENDING_READERS = 8;
 const POOL_SYMBOL = Symbol.for("usage-monitor.sqlite-usage-aggregate-readers.v1");
 
-export type SqliteUsageAggregateMode = "summary" | "daily" | "derived" | "mtd";
+export type SqliteUsageAggregateMode =
+  | "summary"
+  | "daily"
+  | "derived"
+  | "mtd"
+  | "analytics-tokens";
 
 type ReaderPool = {
   active: number;

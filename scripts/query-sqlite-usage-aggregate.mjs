@@ -5,8 +5,28 @@ const require = createRequire(import.meta.url);
 const Database = require("better-sqlite3");
 
 const [mode, databasePath, since, until, ...extraArgs] = process.argv.slice(2);
-const MODES = new Set(["summary", "daily", "derived", "mtd"]);
+const MODES = new Set(["summary", "daily", "derived", "mtd", "analytics-tokens"]);
 const MAX_GROUP_ROWS = 10_000;
+
+/**
+ * The seat-token source apps whose quantity is priced as an API-equivalent
+ * estimate instead of cash.  This list is the child-side mirror of
+ * DERIVED_ANALYTICS_TOKEN_SOURCE_APPS in src/lib/subscription-analytics.ts;
+ * src/lib/__tests__/analytics-token-aggregate.test.ts fails when the two
+ * drift apart, so the child and the parent can never disagree about which
+ * seats are priced.
+ */
+const ANALYTICS_TOKEN_SOURCE_APPS = [
+  "grok-build",
+  "openai-codex",
+  "antigravity-statusline",
+  "github-copilot",
+  "deepseek-dsh",
+  "opencode",
+  "fx",
+  "kimi-code",
+  "zcode",
+];
 const validDate = (value) =>
   typeof value === "string" &&
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}\+00:00$/.test(value) &&
@@ -87,6 +107,23 @@ const queries = {
       AND "metricType" NOT IN ('quota_sync', 'credit_balance')
       AND ${receiptExclusion}
     GROUP BY "provider", "sourceApp", "service", "label", "projectId", "metricType"
+    LIMIT ${MAX_GROUP_ROWS + 1}
+  `,
+  // The seat-token totals the parent used to pull row by row.  The parent
+  // only ever consumed the SUM per group, so aggregating here keeps the
+  // result identical while moving 100k+ rows of work off the Node main
+  // thread: Prisma 7 drives SQLite synchronously, so an in-process scan of
+  // this size blocks HTTP and the scheduler for many seconds.
+  "analytics-tokens": `
+    SELECT
+      "sourceApp", "provider", "service", "keyRef", "label",
+      COALESCE(SUM("quantity"), 0) AS "quantity"
+    FROM "ExternalUsageEvent"
+    WHERE "occurredAt" >= ? AND "occurredAt" <= ?
+      AND "metricType" = 'usage'
+      AND "unit" = 'token'
+      AND "sourceApp" IN (${ANALYTICS_TOKEN_SOURCE_APPS.map((app) => `'${app}'`).join(", ")})
+    GROUP BY "sourceApp", "provider", "service", "keyRef", "label"
     LIMIT ${MAX_GROUP_ROWS + 1}
   `,
 };

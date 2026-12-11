@@ -34,10 +34,10 @@ describe("slow-scan timing wiring", () => {
   it("logs MTD cold scan aggregates only when the scan path is slow", async () => {
     const info = vi.spyOn(console, "info").mockImplementation(() => {});
     const clock = vi.spyOn(performance, "now");
-    // The MTD raw scan is a chunked $queryRaw walk, not a groupBy (see
-    // RAW_EVENT_SCAN_CHUNK_ROWS in external-usage-events.ts); spy on the
-    // query path it actually takes. The test DB is empty, so the real scan
-    // returns no rows and the payload stays zero-shaped.
+    // The MTD raw scan runs in the read-only child, and the seat-token scan
+    // moved there too, so the parent must not issue the paged $queryRaw walk
+    // any more: Prisma drives SQLite synchronously and that walk blocked
+    // /api/health long enough for the host watchdog to restart the app.
     const rawQuery = vi.spyOn(prisma, "$queryRaw");
 
     const { sumMonthToDateExternalCostByProvider } = await import(
@@ -57,7 +57,7 @@ describe("slow-scan timing wiring", () => {
     const result = await sumMonthToDateExternalCostByProvider(monthStart, rawCutoff, now);
 
     expect(result).toBeInstanceOf(Map);
-    expect(rawQuery).toHaveBeenCalled();
+    expect(rawQuery).not.toHaveBeenCalled();
     const mtdLog = info.mock.calls.find((call) => call[0] === "[external-events-mtd-scan]");
     expect(mtdLog).toBeDefined();
     const payload = JSON.parse(String(mtdLog![1]));
