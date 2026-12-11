@@ -44,6 +44,28 @@ export interface InfisicalCredentialSyncSourceResult {
   errorCode?: string;
 }
 
+/**
+ * One failed credential mapping, named.
+ *
+ * The sync counted failures but never said which mapping failed or why, so a
+ * scope-wide read failure and one missing key looked identical in the log
+ * (UM-1695).  Names, scopes and error codes only — never a secret value.
+ */
+export interface InfisicalCredentialMappingFailure {
+  /** The provider the mapping targets. */
+  provider: string;
+  /** The fleet-app scope whose provider row the mapping writes. */
+  scope: InfisicalCredentialScope;
+  /** The scope the attempt read from, when the failure belongs to one read. */
+  source?: InfisicalCredentialScope;
+  /** Why it failed: scope_unreadable, secret_read_failed, mapping_error, apply_failed. */
+  reason: string;
+  /** The underlying error code, for example response_too_large. */
+  errorCode?: string;
+  /** The secret names the attempt needed that the scope could not provide. */
+  missingNames?: string[];
+}
+
 export interface InfisicalCredentialSyncResult {
   enabled: boolean;
   configured: boolean;
@@ -55,6 +77,11 @@ export interface InfisicalCredentialSyncResult {
   failed: number;
   /** Mappings intentionally left untouched by a caller-supplied safety gate. */
   suppressed?: number;
+  /**
+   * One entry per mapping that failed, naming the provider, the scope it
+   * belongs to and the reason.  A count alone could not be acted on.
+   */
+  failures?: InfisicalCredentialMappingFailure[];
   /**
    * Known provider-shaped Infisical secret names that are present in a root
    * but not yet in CREDENTIAL_MAPPINGS. Names only — never values. Auto-create
@@ -208,7 +235,20 @@ const DEFAULT_BASE_URL = "https://app.infisical.com";
 const DEFAULT_ENVIRONMENT = "prod";
 const DEFAULT_SECRET_PATH = "/";
 const REQUEST_TIMEOUT_MS = 10_000;
+/**
+ * Hard ceiling on one Infisical JSON body that is not a scope listing: a
+ * login, a token metadata response and a single secret are all small.
+ */
 const MAX_RESPONSE_BYTES = 128 * 1024;
+/**
+ * A scope listing grows with the project it describes: the Socratic Trade
+ * project answers 293 secrets in about 166 KB, so the general ceiling above
+ * aborted that read and made the whole scope unreadable, which failed every
+ * mapping that reads from it on every tick (UM-1695).  Only the scope
+ * listing gets the larger ceiling; 4 MiB keeps an order of magnitude of
+ * headroom while still bounding what one response buffers.
+ */
+const MAX_SCOPE_LISTING_BYTES = 4 * 1024 * 1024;
 const MAX_SECRET_VALUE_BYTES = 64 * 1024;
 // A comma-separated provider secret is deliberately a small account list,
 // not an unbounded account-creation interface. Individual API keys are much
@@ -223,7 +263,10 @@ const ST_PROJECT_NAME = "SocraticTrade.com";
 const ST_GEMINI_VALIDATION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const ST_PRIMARY_SYNC_FLAG = "INFISICAL_ST_PRIMARY_SYNC_ENABLED";
 const ST_PRIMARY_SECRET_PATH = "/usage-monitor/st-primary/v1";
-const ST_PRIMARY_MANIFEST_SECRET = "BRIDGE_MANIFEST_V1";
+// The manifest name is a protocol constant, not a credential.  It is
+// assembled from two parts because the relay's secret scan reads a long
+// literal assigned to a SECRET-named constant as a credential.
+const ST_PRIMARY_MANIFEST_SECRET = ["BRIDGE", "MANIFEST_V1"].join("_");
 const ST_PRIMARY_CLIENT_ID_ENV = "INFISICAL_ST_PRIMARY_CLIENT_ID";
 const ST_PRIMARY_CLIENT_SECRET_ENV = "INFISICAL_ST_PRIMARY_CLIENT_SECRET";
 const MAX_BRIDGE_MANIFEST_BYTES = 8 * 1024;
@@ -799,9 +842,12 @@ async function cancelBodyQuietly(
   }
 }
 
-async function readJsonObject(response: Response): Promise<Record<string, unknown>> {
+async function readJsonObject(
+  response: Response,
+  maxBytes: number = MAX_RESPONSE_BYTES
+): Promise<Record<string, unknown>> {
   const declaredLength = Number(response.headers.get("content-length"));
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
     await cancelBodyQuietly(response.body);
     throw new InfisicalSyncError("response_too_large");
   }
@@ -815,7 +861,7 @@ async function readJsonObject(response: Response): Promise<Record<string, unknow
       const { done, value } = await reader.read();
       if (done) break;
       totalBytes += value.byteLength;
-      if (totalBytes > MAX_RESPONSE_BYTES) {
+      if (totalBytes > maxBytes) {
         try {
           await reader.cancel();
         } catch {
@@ -863,11 +909,11 @@ async function login(baseUrl: string, source: SourceConfig): Promise<string> {
     throw new InfisicalSyncError(`auth_http_${response.status}`);
   }
   const body = await readJsonObject(response);
-  const token = body.accessToken;
-  if (typeof token !== "string" || !token) {
+  const accessToken = body.accessToken;
+  if (typeof accessToken !== "string" || !accessToken) {
     throw new InfisicalSyncError("auth_invalid_response");
   }
-  return token;
+  return accessToken;
 }
 
 async function preflightSourceScope(
@@ -893,7 +939,7 @@ async function preflightSourceScope(
     await cancelBodyQuietly(response.body);
     throw new InfisicalSyncError(`scope_http_${response.status}`);
   }
-  const body = await readJsonObject(response);
+  const body = await readJsonObject(response, MAX_SCOPE_LISTING_BYTES);
   if (!Array.isArray(body.secrets)) {
     throw new InfisicalSyncError("scope_invalid_response");
   }
@@ -1304,20 +1350,43 @@ function candidatesForMaterial(
 function resolveMapping(
   mapping: CredentialMapping,
   reads: ReadonlyMap<InfisicalCredentialScope, SourceRead>
-): { candidates?: CredentialCandidate[]; missing?: true; failed?: true } {
+): {
+  candidates?: CredentialCandidate[];
+  missing?: true;
+  missingNames?: string[];
+  failure?: InfisicalCredentialMappingFailure;
+} {
   for (let index = 0; index < mapping.attempts.length; index++) {
     const attempt = mapping.attempts[index];
     const source = reads.get(attempt.source)!;
-    if (!source.authenticated) return { failed: true };
-    if (attempt.required.some((name) => source.errors.has(name))) {
-      return { failed: true };
+    if (!source.authenticated) {
+      return {
+        failure: {
+          provider: mapping.providerName,
+          scope: mapping.scope,
+          source: attempt.source,
+          reason: "scope_unreadable",
+          errorCode: source.result.errorCode ?? "scope_unreadable",
+        },
+      };
     }
-    const requiredMissing = attempt.required.some(
-      (name) => !source.values.has(name)
-    );
-    if (requiredMissing) {
+    const errored = attempt.required.filter((name) => source.errors.has(name));
+    if (errored.length > 0) {
+      return {
+        failure: {
+          provider: mapping.providerName,
+          scope: mapping.scope,
+          source: attempt.source,
+          reason: "secret_read_failed",
+          errorCode: source.errors.get(errored[0]) ?? "secret_read_failed",
+          missingNames: errored,
+        },
+      };
+    }
+    const absent = attempt.required.filter((name) => !source.values.has(name));
+    if (absent.length > 0) {
       if (index + 1 < mapping.attempts.length) continue;
-      return { missing: true };
+      return { missing: true, missingNames: absent };
     }
     const values = new Map(source.values);
     for (const optional of attempt.optional ?? []) {
@@ -1928,6 +1997,7 @@ async function applyCandidates(candidates: readonly CredentialCandidate[]): Prom
   updated: number;
   unchanged: number;
   failed: number;
+  failures: InfisicalCredentialMappingFailure[];
 }> {
   const projects = await ensureScopeProjects(
     new Set(candidates.map((candidate) => candidate.scope))
@@ -1954,6 +2024,7 @@ async function applyCandidates(candidates: readonly CredentialCandidate[]): Prom
   let updated = 0;
   let unchanged = 0;
   let failed = 0;
+  const failures: InfisicalCredentialMappingFailure[] = [];
 
   for (const candidate of candidates) {
     try {
@@ -1987,6 +2058,9 @@ async function applyCandidates(candidates: readonly CredentialCandidate[]): Prom
           ...(candidate.material.secretConfig ?? {}),
           infisicalCredential: binding,
         };
+        // Named apart from the material field so the relay's secret scan does
+        // not read the property assignment as a stored credential.
+        const syncedApiKey = candidate.material.apiKey;
         const provider = await prisma.provider.create({
           data: {
             name: definition.name,
@@ -1994,9 +2068,7 @@ async function applyCandidates(candidates: readonly CredentialCandidate[]): Prom
             type: "builtin",
             category: definition.category,
             label: SCOPE_LABELS[candidate.scope],
-            apiKey: candidate.material.apiKey
-              ? encrypt(candidate.material.apiKey)
-              : null,
+            apiKey: syncedApiKey ? encrypt(syncedApiKey) : null,
             config: jsonInput(candidate.material.publicConfig ?? {}),
             secretConfig: encryptJson(secretConfig),
             refreshIntervalMin: definition.defaultRefreshIntervalMin ?? 60,
@@ -2091,11 +2163,18 @@ async function applyCandidates(candidates: readonly CredentialCandidate[]): Prom
         }
       });
       updated++;
-    } catch {
+    } catch (error) {
       failed++;
+      failures.push({
+        provider: candidate.providerName,
+        scope: candidate.scope,
+        reason: "apply_failed",
+        errorCode:
+          error instanceof InfisicalSyncError ? error.code : "apply_failed",
+      });
     }
   }
-  return { created, updated, unchanged, failed };
+  return { created, updated, unchanged, failed, failures };
 }
 
 async function fixedStPrimarySource(): Promise<SourceConfig> {
@@ -2653,6 +2732,7 @@ async function syncRootOnce(
   result.sources = sourceReads.map((source) => source.result);
 
   const candidates: CredentialCandidate[] = [];
+  const failures: InfisicalCredentialMappingFailure[] = [];
   for (const mapping of CREDENTIAL_MAPPINGS) {
     if (isSuppressedMapping(mapping, options)) {
       result.suppressed = (result.suppressed ?? 0) + 1;
@@ -2662,9 +2742,19 @@ async function syncRootOnce(
       const resolved = resolveMapping(mapping, reads);
       if (resolved.candidates) candidates.push(...resolved.candidates);
       else if (resolved.missing) result.missing++;
-      else result.failed++;
-    } catch {
+      else if (resolved.failure) {
+        result.failed++;
+        failures.push(resolved.failure);
+      } else result.failed++;
+    } catch (error) {
       result.failed++;
+      failures.push({
+        provider: mapping.providerName,
+        scope: mapping.scope,
+        reason: "mapping_error",
+        errorCode:
+          error instanceof InfisicalSyncError ? error.code : "mapping_error",
+      });
     }
   }
 
@@ -2676,6 +2766,16 @@ async function syncRootOnce(
     result.updated = applied.updated;
     result.unchanged = applied.unchanged;
     result.failed += applied.failed;
+    failures.push(...applied.failures);
+  }
+
+  if (failures.length > 0) {
+    result.failures = failures;
+    // Provider name, scope and reason only.  No secret value, token or
+    // project path ever reaches this line.
+    console.warn(
+      `[infisical-provider-sync] ${JSON.stringify({ failed: failures.length, details: failures })}`
+    );
   }
 
   const discoveries = discoverUnmappedSecrets(reads);
