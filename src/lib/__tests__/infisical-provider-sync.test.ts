@@ -24,10 +24,10 @@ const ST_INFISICAL_PROJECT_ID = "test-project-st";
 const SOURCE_ENV: Record<
   Scope,
   {
-    clientId: string;
-    clientSecret: string;
-    clientIdEnv: string;
-    clientSecretEnv: string;
+    token: string;
+    writeToken: string;
+    tokenEnv: string;
+    writeTokenEnv: string;
     projectIdEnv: string;
     pathEnv: string;
     projectId: string;
@@ -35,50 +35,50 @@ const SOURCE_ENV: Record<
   }
 > = {
   st: {
-    clientId: "test-client-st",
-    clientSecret: "test-bootstrap-st",
-    clientIdEnv: "INFISICAL_ST_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_ST_CLIENT_SECRET",
+    token: "st.mock-st-read-token",
+    writeToken: "st.mock-st-write-token",
+    tokenEnv: "INFISICAL_ST_READ_TOKEN",
+    writeTokenEnv: "INFISICAL_ST_WRITE_TOKEN",
     projectIdEnv: "INFISICAL_ST_PROJECT_ID",
     pathEnv: "INFISICAL_ST_SECRET_PATH",
     projectId: ST_INFISICAL_PROJECT_ID,
     secretPath: "/st-scope",
   },
   ct: {
-    clientId: "test-client-ct",
-    clientSecret: "test-bootstrap-ct",
-    clientIdEnv: "INFISICAL_CT_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_CT_CLIENT_SECRET",
+    token: "st.mock-ct-read-token",
+    writeToken: "st.mock-ct-write-token",
+    tokenEnv: "INFISICAL_CT_READ_TOKEN",
+    writeTokenEnv: "INFISICAL_CT_WRITE_TOKEN",
     projectIdEnv: "INFISICAL_CT_PROJECT_ID",
     pathEnv: "INFISICAL_CT_SECRET_PATH",
     projectId: "test-project-ct",
     secretPath: "/ct-scope",
   },
   shared: {
-    clientId: "test-client-shared",
-    clientSecret: "test-bootstrap-shared",
-    clientIdEnv: "INFISICAL_SHARED_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_SHARED_CLIENT_SECRET",
+    token: "st.mock-shared-read-token",
+    writeToken: "st.mock-shared-write-token",
+    tokenEnv: "INFISICAL_SHARED_READ_TOKEN",
+    writeTokenEnv: "INFISICAL_SHARED_WRITE_TOKEN",
     projectIdEnv: "INFISICAL_SHARED_PROJECT_ID",
     pathEnv: "INFISICAL_SHARED_SECRET_PATH",
     projectId: "test-project-shared",
     secretPath: "/shared-scope",
   },
   "st-primary": {
-    clientId: "test-client-st-primary",
-    clientSecret: "test-bootstrap-st-primary",
-    clientIdEnv: "INFISICAL_ST_PRIMARY_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_ST_PRIMARY_CLIENT_SECRET",
+    token: "st.mock-st-primary-read-token",
+    writeToken: "st.mock-st-primary-write-token",
+    tokenEnv: "INFISICAL_ST_PRIMARY_READ_TOKEN",
+    writeTokenEnv: "INFISICAL_ST_PRIMARY_WRITE_TOKEN",
     projectIdEnv: "INFISICAL_ST_PROJECT_ID",
     pathEnv: "INFISICAL_ST_PRIMARY_UNUSED_PATH",
     projectId: ST_INFISICAL_PROJECT_ID,
     secretPath: "/usage-monitor/st-primary/v1",
   },
   um: {
-    clientId: "test-client-um",
-    clientSecret: "test-bootstrap-um",
-    clientIdEnv: "INFISICAL_UM_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_UM_CLIENT_SECRET",
+    token: "st.mock-um-read-token",
+    writeToken: "st.mock-um-write-token",
+    tokenEnv: "INFISICAL_UM_READ_TOKEN",
+    writeTokenEnv: "INFISICAL_UM_WRITE_TOKEN",
     projectIdEnv: "INFISICAL_UM_PROJECT_ID",
     pathEnv: "INFISICAL_UM_SECRET_PATH",
     projectId: "test-project-um",
@@ -212,12 +212,12 @@ let syncProviderCredentialsFromInfisical: typeof import("@/lib/infisical-provide
 
 function clearSyncEnvironment(): void {
   for (const config of Object.values(SOURCE_ENV)) {
-    delete process.env[config.clientIdEnv];
-    delete process.env[config.clientSecretEnv];
+    delete process.env[config.tokenEnv];
+    delete process.env[config.writeTokenEnv];
     delete process.env[config.projectIdEnv];
     delete process.env[config.pathEnv];
-    const prefix = config.clientIdEnv.replace(/_CLIENT_ID$/, "");
-    for (const suffix of ["READ_PATHS", "WRITE_PATHS", "READ_TOKEN", "WRITE_TOKEN"]) delete process.env[`${prefix}_${suffix}`];
+    const prefix = config.tokenEnv.replace(/_READ_TOKEN$/, "");
+    for (const suffix of ["READ_PATHS", "WRITE_PATHS"]) delete process.env[`${prefix}_${suffix}`];
   }
   delete process.env.INFISICAL_BASE_URL;
   delete process.env.INFISICAL_ENV;
@@ -229,9 +229,7 @@ function clearSyncEnvironment(): void {
 function configureStPrimary(): void {
   process.env.INFISICAL_PROVIDER_SYNC_ENABLED = "false";
   process.env.INFISICAL_ST_PRIMARY_SYNC_ENABLED = "true";
-  process.env.INFISICAL_ST_PRIMARY_CLIENT_ID = SOURCE_ENV["st-primary"].clientId;
-  process.env.INFISICAL_ST_PRIMARY_CLIENT_SECRET =
-    SOURCE_ENV["st-primary"].clientSecret;
+  process.env.INFISICAL_ST_PRIMARY_READ_TOKEN = SOURCE_ENV["st-primary"].token;
   process.env.INFISICAL_ST_PROJECT_ID = SOURCE_ENV["st-primary"].projectId;
 }
 
@@ -279,8 +277,8 @@ function configureSources(...sources: Scope[]): void {
   process.env.INFISICAL_ENV = "prod";
   for (const source of sources) {
     const config = SOURCE_ENV[source];
-    process.env[config.clientIdEnv] = config.clientId;
-    process.env[config.clientSecretEnv] = config.clientSecret;
+    process.env[config.tokenEnv] = config.token;
+    process.env[config.writeTokenEnv] = config.writeToken;
     process.env[config.projectIdEnv] = config.projectId;
     process.env[config.pathEnv] = config.secretPath;
   }
@@ -288,12 +286,22 @@ function configureSources(...sources: Scope[]): void {
 
 function enableStGeminiBootstrap(): void {
   configureSources("st");
+  // The bootstrap writes to the fixed root folder, so the "st" service token
+  // must declare exactly that folder.
+  process.env.INFISICAL_ST_SECRET_PATH = "/";
+  process.env.INFISICAL_ST_READ_PATHS = "/";
   process.env.INFISICAL_ST_GEMINI_BOOTSTRAP_ENABLED = "true";
 }
 
-function sourceForClientId(clientId: unknown): Scope | undefined {
-  return (Object.entries(SOURCE_ENV) as [Scope, (typeof SOURCE_ENV)[Scope]][])
-    .find(([, config]) => config.clientId === clientId)?.[0];
+
+
+/** The folders a scope's service token declares, mirroring the env resolver. */
+function readPathsFor(scope: Scope): string[] {
+  const config = SOURCE_ENV[scope];
+  const prefix = config.tokenEnv.replace(/_READ_TOKEN$/, "");
+  const raw = process.env[`${prefix}_READ_PATHS`]?.trim();
+  const paths = raw ? raw.split(",").map((path) => path.trim()).filter(Boolean) : [];
+  return paths.length ? paths : [config.secretPath];
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -309,7 +317,7 @@ function installInfisicalMock(
     authStatus?: Partial<Record<Scope, number>>;
     scopeStatus?: Partial<Record<Scope, number>>;
     rejectedSecrets?: Partial<Record<Scope, readonly string[]>>;
-    oversizedLogin?: Scope;
+    oversizedMetadata?: Scope;
     secretStatus?: Partial<Record<Scope, Partial<Record<string, number>>>>;
     createStatus?: number;
     oversizedCreate?: boolean;
@@ -319,7 +327,7 @@ function installInfisicalMock(
     afterFirstMissingStGeminiRead?: () => void | Promise<void>;
   } = {}
 ): {
-  loginSources: Scope[];
+  authorizedScopes: Scope[];
   scopeReads: ScopeRead[];
   secretReads: SecretRead[];
   secretCreates: SecretCreate[];
@@ -328,7 +336,7 @@ function installInfisicalMock(
   readonly oversizedBodyCanceled: boolean;
   readonly oversizedCreateBodyCanceled: boolean;
 } {
-  const loginSources: Scope[] = [];
+  const authorizedScopes: Scope[] = [];
   const scopeReads: ScopeRead[] = [];
   const secretReads: SecretRead[] = [];
   const secretCreates: SecretCreate[] = [];
@@ -337,6 +345,11 @@ function installInfisicalMock(
   let oversizedBodyCanceled = false;
   let oversizedCreateBodyCanceled = false;
   let missingReadHookUsed = false;
+  const tokens = new Map<string, { scope: Scope; permissions: "read" | "write" }>();
+  for (const scope of Object.keys(SOURCE_ENV) as Scope[]) {
+    tokens.set(SOURCE_ENV[scope].token, { scope, permissions: "read" });
+    tokens.set(SOURCE_ENV[scope].writeToken, { scope, permissions: "write" });
+  }
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
@@ -346,19 +359,17 @@ function installInfisicalMock(
       );
       const method = (init?.method ?? "GET").toUpperCase();
       events.push(`${method} ${url.pathname}`);
-      if (url.pathname === "/api/v1/auth/universal-auth/login") {
-        const body = JSON.parse(String(init?.body ?? "{}")) as {
-          clientId?: unknown;
-          clientSecret?: unknown;
-        };
-        const source = sourceForClientId(body.clientId);
-        if (!source || body.clientSecret !== SOURCE_ENV[source].clientSecret) {
-          return jsonResponse({ error: "unauthorized" }, 401);
-        }
-        loginSources.push(source);
+      const bearer = new Headers(init?.headers).get("authorization")?.split(" ")[1] ?? "";
+      const identified = tokens.get(bearer);
+      if (!identified) {
+        return jsonResponse({ error: "unexpected request" }, 404);
+      }
+      const source = identified.scope;
+      if (url.pathname === "/api/v2/service-token") {
+        authorizedScopes.push(source);
         const failureStatus = options.authStatus?.[source];
         if (failureStatus) return jsonResponse({ error: "auth failed" }, failureStatus);
-        if (options.oversizedLogin === source) {
+        if (options.oversizedMetadata === source) {
           return new Response(
             new ReadableStream<Uint8Array>({
               start(controller) {
@@ -371,25 +382,24 @@ function installInfisicalMock(
             { status: 200, headers: { "content-type": "application/json" } }
           );
         }
-        return jsonResponse({ accessToken: `test-token-${source}` });
+        return jsonResponse({
+          workspace: SOURCE_ENV[source].projectId,
+          permissions: [identified.permissions],
+          scopes: readPathsFor(source).map((secretPath) => ({ environment: "prod", secretPath })),
+          expiresAt: null,
+        });
       }
-
-      const authorization = new Headers(init?.headers).get("authorization");
-      const source = authorization?.replace("Bearer test-token-", "") as Scope;
-      if (!(source in SOURCE_ENV)) {
-        return jsonResponse({ error: "unexpected request" }, 404);
-      }
-      if (url.pathname === "/api/v4/secrets") {
+      if (url.pathname === "/api/v3/secrets/raw") {
         scopeReads.push({
           source,
-          projectId: url.searchParams.get("projectId"),
+          projectId: url.searchParams.get("workspaceId"),
           environment: url.searchParams.get("environment"),
           secretPath: url.searchParams.get("secretPath"),
           viewSecretValue: url.searchParams.get("viewSecretValue"),
           expandSecretReferences: url.searchParams.get("expandSecretReferences"),
           recursive: url.searchParams.get("recursive"),
           includePersonalOverrides: url.searchParams.get("includePersonalOverrides"),
-          includeImports: url.searchParams.get("includeImports"),
+          includeImports: url.searchParams.get("include_imports"),
         });
         const failureStatus = options.scopeStatus?.[source];
         return failureStatus
@@ -397,18 +407,22 @@ function installInfisicalMock(
           : jsonResponse({
               secrets: Object.keys(secrets[source] ?? {}).map((secretKey) => ({
                 secretKey,
+                type: "shared",
+                workspace: SOURCE_ENV[source].projectId,
+                environment: "prod",
+                secretPath: SOURCE_ENV[source].secretPath,
               })),
             });
       }
 
-      const prefix = "/api/v4/secrets/";
+      const prefix = "/api/v3/secrets/raw/";
       if (!url.pathname.startsWith(prefix)) {
         return jsonResponse({ error: "unexpected request" }, 404);
       }
       const name = decodeURIComponent(url.pathname.slice(prefix.length));
       if (method === "POST") {
         const body = JSON.parse(String(init?.body ?? "{}")) as {
-          projectId?: unknown;
+          workspaceId?: unknown;
           environment?: unknown;
           secretPath?: unknown;
           type?: unknown;
@@ -419,7 +433,7 @@ function installInfisicalMock(
         secretCreates.push({
           source,
           name,
-          projectId: typeof body.projectId === "string" ? body.projectId : null,
+          projectId: typeof body.workspaceId === "string" ? body.workspaceId : null,
           environment:
             typeof body.environment === "string" ? body.environment : null,
           secretPath:
@@ -453,7 +467,7 @@ function installInfisicalMock(
             secretKey: name,
             secretValue,
             type: "shared",
-            workspace: body.projectId,
+            workspace: body.workspaceId,
             environment: body.environment,
             ...options.createResponseOverrides,
           },
@@ -462,11 +476,11 @@ function installInfisicalMock(
       secretReads.push({
         source,
         name,
-        projectId: url.searchParams.get("projectId"),
+        projectId: url.searchParams.get("workspaceId"),
         environment: url.searchParams.get("environment"),
         secretPath: url.searchParams.get("secretPath"),
         expandSecretReferences: url.searchParams.get("expandSecretReferences"),
-        includeImports: url.searchParams.get("includeImports"),
+        includeImports: url.searchParams.get("include_imports"),
       });
       if (options.rejectedSecrets?.[source]?.includes(name)) {
         throw new Error("simulated network failure");
@@ -493,7 +507,7 @@ function installInfisicalMock(
               secretKey: name,
               secretValue: value,
               type: "shared",
-              workspace: url.searchParams.get("projectId"),
+              workspace: url.searchParams.get("workspaceId"),
               environment: url.searchParams.get("environment"),
               secretPath: url.searchParams.get("secretPath"),
               ...options.exactReadResponseOverrides,
@@ -502,7 +516,7 @@ function installInfisicalMock(
     })
   );
   return {
-    loginSources,
+    authorizedScopes,
     scopeReads,
     secretReads,
     secretCreates,
@@ -630,17 +644,15 @@ describe("Socratic primary-account bridge reader", () => {
     };
   }
 
-  it("is independently default-off even when its identity is present", async () => {
+  it("is independently default-off even when its service token is present", async () => {
     process.env.INFISICAL_PROVIDER_SYNC_ENABLED = "false";
-    process.env.INFISICAL_ST_PRIMARY_CLIENT_ID = SOURCE_ENV["st-primary"].clientId;
-    process.env.INFISICAL_ST_PRIMARY_CLIENT_SECRET =
-      SOURCE_ENV["st-primary"].clientSecret;
+    process.env.INFISICAL_ST_PRIMARY_READ_TOKEN = SOURCE_ENV["st-primary"].token;
     const capture = installInfisicalMock({ "st-primary": bridgeSecrets() });
 
     const result = await syncProviderCredentialsFromInfisical();
 
     expect(result.enabled).toBe(false);
-    expect(capture.loginSources).not.toContain("st-primary");
+    expect(capture.authorizedScopes).not.toContain("st-primary");
     expect(await prisma.provider.count()).toBe(0);
   });
 
@@ -831,11 +843,10 @@ describe("Socratic primary-account bridge reader", () => {
     });
 
     delete process.env.INFISICAL_ST_PRIMARY_SYNC_ENABLED;
-    delete process.env.INFISICAL_ST_PRIMARY_CLIENT_ID;
-    delete process.env.INFISICAL_ST_PRIMARY_CLIENT_SECRET;
+    delete process.env.INFISICAL_ST_PRIMARY_READ_TOKEN;
     configureSources("st");
     const rootSecrets = valuesFor("st");
-    rootSecrets.DEEPSEEK_API_KEY = "different-root-deepseek-key";
+    rootSecrets.DEEPSEEK_API_KEY = "mock-different-root-deepseek-key";
     installInfisicalMock({ st: rootSecrets });
     await syncProviderCredentialsFromInfisical();
 
@@ -850,7 +861,7 @@ describe("Socratic primary-account bridge reader", () => {
     const root = await prisma.provider.findFirstOrThrow({
       where: { name: "deepseek", label: "SocraticTrade.com", id: { not: primary.id } },
     });
-    expect(decrypt(root.apiKey!)).toBe("different-root-deepseek-key");
+    expect(decrypt(root.apiKey!)).toBe("mock-different-root-deepseek-key");
   });
 
   it("persists revoked-first tombstones and blocks older resurrection", async () => {
@@ -908,12 +919,12 @@ describe("Socratic primary-account bridge reader", () => {
     clearSyncEnvironment();
     process.env.INFISICAL_PROVIDER_SYNC_ENABLED = "false";
     process.env.INFISICAL_ST_PRIMARY_SYNC_ENABLED = "true";
-    process.env.INFISICAL_ST_PRIMARY_CLIENT_ID = SOURCE_ENV["st-primary"].clientId;
     const capture = installInfisicalMock({ "st-primary": bridgeSecrets() });
     const incomplete = await syncProviderCredentialsFromInfisical();
+    // A scope without a scoped service token is never contacted.
     expect(incomplete.sources.find((source) => source.source === "st-primary"))
-      .toMatchObject({ status: "incomplete", errorCode: "incomplete_credentials" });
-    expect(capture.loginSources).not.toContain("st-primary");
+      .toMatchObject({ status: "unconfigured" });
+    expect(capture.authorizedScopes).not.toContain("st-primary");
     expect(await prisma.provider.count()).toBe(0);
   });
 
@@ -964,7 +975,7 @@ describe("Infisical provider credential sync", () => {
 
     const result = await syncProviderCredentialsFromInfisical();
 
-    expect(capture.loginSources.sort()).toEqual(["ct", "shared", "st", "um"]);
+    expect(capture.authorizedScopes.sort()).toEqual(["ct", "shared", "st", "um"]);
     expect(new Set(capture.redirects)).toEqual(new Set(["error"]));
     for (const source of ["st", "ct", "shared", "um"] as const) {
       expect(capture.scopeReads.filter((read) => read.source === source)).toEqual([
@@ -988,7 +999,7 @@ describe("Infisical provider credential sync", () => {
         expect(read.projectId).toBe(SOURCE_ENV[source].projectId);
         expect(read.environment).toBe("prod");
         expect(read.secretPath).toBe(SOURCE_ENV[source].secretPath);
-        expect(read.expandSecretReferences).toBe("true");
+        expect(read.expandSecretReferences).toBe("false");
         expect(read.includeImports).toBe("false");
       }
     }
@@ -1101,8 +1112,7 @@ describe("Infisical provider credential sync", () => {
   });
   it("syncs a metadata-verified service-token source without machine-identity fallback and retains the key on scope mismatch", async () => {
     configureSources("ct");
-    delete process.env.INFISICAL_CT_CLIENT_ID;
-    delete process.env.INFISICAL_CT_CLIENT_SECRET;
+    delete process.env.INFISICAL_CT_READ_TOKEN;
     process.env.INFISICAL_CT_READ_TOKEN = "st.test-ct-read";
     let wrongProject = false;
     const calls: string[] = [];
@@ -1145,7 +1155,7 @@ describe("Infisical provider credential sync", () => {
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const response = await original(input, init);
       const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
-      if (url.pathname !== "/api/v4/secrets") return response;
+      if (url.pathname !== "/api/v3/secrets/raw") return response;
       const body = await response.json();
       const wanted = url.searchParams.get("secretPath") === "/extra" ? "OPENROUTER_API_KEY" : "GEMINI_API_KEY";
       return jsonResponse({ secrets: body.secrets.filter((secret: { secretKey: string }) => secret.secretKey === wanted) });
@@ -1153,7 +1163,7 @@ describe("Infisical provider credential sync", () => {
     const result = await syncProviderCredentialsFromInfisical();
     expect(result.sources.find((source) => source.source === "ct")).toMatchObject({ status: "synced", available: 2, failed: 0 });
     expect(capture.scopeReads.map((read) => read.secretPath)).toEqual([SOURCE_ENV.ct.secretPath, "/extra"]);
-    expect(capture.loginSources).toEqual(["ct"]);
+    expect(capture.authorizedScopes).toEqual(["ct", "ct"]);
     expect(capture.secretReads.find((read) => read.name === "OPENROUTER_API_KEY")?.secretPath).toBe("/extra");
     expect(capture.secretReads.find((read) => read.name === "GEMINI_API_KEY")?.secretPath).toBe(SOURCE_ENV.ct.secretPath);
     expect((await prisma.provider.findMany()).map((provider) => provider.name).sort()).toEqual(["google-ai", "openrouter"]);
@@ -1314,7 +1324,7 @@ describe("Infisical provider credential sync", () => {
     const result = await syncProviderCredentialsFromInfisical();
 
     expect(result.failed).toBeGreaterThan(0);
-    expectRedacted(result, [original, rotated, SOURCE_ENV.st.clientSecret]);
+    expectRedacted(result, [original, rotated, SOURCE_ENV.st.token]);
     const preserved = await prisma.provider.findUniqueOrThrow({
       where: { id: stDeepseek.id },
     });
@@ -1409,7 +1419,7 @@ describe("Infisical provider credential sync", () => {
     configureSources("st");
     const capture = installInfisicalMock(
       { st: valuesFor("st") },
-      { oversizedLogin: "st" }
+      { oversizedMetadata: "st" }
     );
 
     const result = await syncProviderCredentialsFromInfisical();
@@ -1673,8 +1683,6 @@ describe("Infisical provider credential sync", () => {
       { st: { DEEPSEEK_API_KEY: deepseekKey } },
       {
         exactReadResponseOverrides: {
-          secretKey: undefined,
-          type: undefined,
           workspace: undefined,
           environment: undefined,
           secretPath: undefined,
@@ -1758,14 +1766,14 @@ describe("one-time ST Gemini Infisical bootstrap", () => {
       includeImports: "false",
     });
     expect(new Set(capture.redirects)).toEqual(new Set(["error"]));
-    expectRedacted(bootstrap, [key!, SOURCE_ENV.st.clientSecret]);
+    expectRedacted(bootstrap, [key!, SOURCE_ENV.st.token]);
     expect(JSON.stringify(vi.mocked(console.info).mock.calls)).not.toContain(key);
 
     const createIndex = capture.events.indexOf(
-      "POST /api/v4/secrets/GEMINI_API_KEY"
+      "POST /api/v3/secrets/raw/GEMINI_API_KEY"
     );
     expect(capture.events[createIndex + 1]).toBe(
-      "GET /api/v4/secrets/GEMINI_API_KEY"
+      "GET /api/v3/secrets/raw/GEMINI_API_KEY"
     );
     const pullStart = capture.events.length;
     const sync = await syncProviderCredentialsFromInfisical();
@@ -1773,7 +1781,7 @@ describe("one-time ST Gemini Infisical bootstrap", () => {
     expect(
       capture.events
         .slice(pullStart)
-        .includes("GET /api/v4/secrets/GEMINI_API_KEY")
+        .includes("GET /api/v3/secrets/raw/GEMINI_API_KEY")
     ).toBe(true);
     expect(sync.updated).toBe(1);
     const bound = await prisma.provider.findUniqueOrThrow({
@@ -1791,7 +1799,7 @@ describe("one-time ST Gemini Infisical bootstrap", () => {
     expect(await prisma.provider.count({ where: { name: "google-ai" } })).toBe(1);
   });
 
-  it("requires the ST identity when explicitly enabled", async () => {
+  it("requires the ST service token when explicitly enabled", async () => {
     process.env.INFISICAL_ST_GEMINI_BOOTSTRAP_ENABLED = "true";
     await seedStGeminiProvider();
     const fetchSpy = vi.fn();
@@ -1803,7 +1811,7 @@ describe("one-time ST Gemini Infisical bootstrap", () => {
       enabled: true,
       attempted: false,
       status: "unconfigured",
-      errorCode: "st_identity_unconfigured",
+      errorCode: "st_service_token_unconfigured",
     });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
@@ -1860,7 +1868,7 @@ describe("one-time ST Gemini Infisical bootstrap", () => {
       status: "ineligible",
       errorCode,
     });
-    expect(capture.loginSources).toHaveLength(0);
+    expect(capture.authorizedScopes).toHaveLength(0);
     expect(capture.secretCreates).toHaveLength(0);
   });
 
@@ -1997,13 +2005,13 @@ describe("one-time ST Gemini Infisical bootstrap", () => {
       },
     });
 
-    secrets.st.GEMINI_API_KEY = "rotated-after-binding";
+    secrets.st.GEMINI_API_KEY = "mock-rotated-after-binding";
     const rotationPull = await syncProviderCredentialsFromInfisical();
     expect(rotationPull.updated).toBe(1);
     stored = await prisma.provider.findUniqueOrThrow({
       where: { id: provider.id },
     });
-    expect(decrypt(stored.apiKey!)).toBe("rotated-after-binding");
+    expect(decrypt(stored.apiKey!)).toBe("mock-rotated-after-binding");
     expect(stored.alertConfigGeneration).toBe(9);
   });
 
@@ -2115,7 +2123,7 @@ describe("one-time ST Gemini Infisical bootstrap", () => {
     expect(capture.secretCreates).toHaveLength(1);
     expect(
       capture.events.filter(
-        (event) => event === "POST /api/v4/secrets/GEMINI_API_KEY"
+        (event) => event === "POST /api/v3/secrets/raw/GEMINI_API_KEY"
       )
     ).toHaveLength(1);
     expect(capture.events.some((event) => event.startsWith("PATCH "))).toBe(false);
@@ -2143,7 +2151,7 @@ describe("one-time ST Gemini Infisical bootstrap", () => {
       expect(capture.secretCreates).toHaveLength(1);
       expect(
         capture.events.filter(
-          (event) => event === "GET /api/v4/secrets/GEMINI_API_KEY"
+          (event) => event === "GET /api/v3/secrets/raw/GEMINI_API_KEY"
         )
       ).toHaveLength(1);
       const sameCyclePull = await syncProviderCredentialsFromInfisical({
@@ -2155,7 +2163,7 @@ describe("one-time ST Gemini Infisical bootstrap", () => {
       });
       expect(decrypt(preserved.apiKey!)).toBe(key);
       expect(preserved.secretConfig).toBeNull();
-      expectRedacted(result, [key!, SOURCE_ENV.st.clientSecret]);
+      expectRedacted(result, [key!, SOURCE_ENV.st.token]);
       expect(JSON.stringify(vi.mocked(console.info).mock.calls)).not.toContain(
         key
       );
@@ -2182,7 +2190,7 @@ describe("one-time ST Gemini Infisical bootstrap", () => {
       expect(capture.secretCreates).toHaveLength(1);
       expect(
         capture.events.filter(
-          (event) => event === "GET /api/v4/secrets/GEMINI_API_KEY"
+          (event) => event === "GET /api/v3/secrets/raw/GEMINI_API_KEY"
         )
       ).toHaveLength(2);
 
@@ -2195,7 +2203,7 @@ describe("one-time ST Gemini Infisical bootstrap", () => {
       });
       expect(decrypt(preserved.apiKey!)).toBe(key);
       expect(preserved.secretConfig).toBeNull();
-      expectRedacted(result, [key!, SOURCE_ENV.st.clientSecret]);
+      expectRedacted(result, [key!, SOURCE_ENV.st.token]);
       expect(JSON.stringify(vi.mocked(console.info).mock.calls)).not.toContain(
         key
       );
@@ -2220,7 +2228,7 @@ describe("one-time ST Gemini Infisical bootstrap", () => {
     expect(capture.secretCreates).toHaveLength(1);
     expect(
       capture.events.filter(
-        (event) => event === "GET /api/v4/secrets/GEMINI_API_KEY"
+        (event) => event === "GET /api/v3/secrets/raw/GEMINI_API_KEY"
       )
     ).toHaveLength(2);
 
@@ -2252,14 +2260,14 @@ describe("one-time ST Gemini Infisical bootstrap", () => {
       errorCode: "response_too_large",
     });
     expect(capture.oversizedCreateBodyCanceled).toBe(true);
-    expectRedacted(result, [key!, SOURCE_ENV.st.clientSecret]);
+    expectRedacted(result, [key!, SOURCE_ENV.st.token]);
     expect(JSON.stringify(vi.mocked(console.info).mock.calls)).not.toContain(key);
   });
 
-  it("does not borrow the fleet Automation identity for the um scope", async () => {
+  it("does not borrow a fleet Automation credential for the um scope", async () => {
     vi.stubEnv("INFISICAL_PROVIDER_SYNC_ENABLED", "true");
-    vi.stubEnv("INFISICAL_AUTOMATION_CLIENT_ID", SOURCE_ENV.um.clientId);
-    vi.stubEnv("INFISICAL_AUTOMATION_CLIENT_SECRET", SOURCE_ENV.um.clientSecret);
+    vi.stubEnv("INFISICAL_AUTOMATION_CLIENT_ID", "automation-client-id-placeholder");
+    vi.stubEnv("INFISICAL_AUTOMATION_CLIENT_SECRET", "automation-client-secret-placeholder");
     vi.stubEnv("INFISICAL_UM_PROJECT_ID", SOURCE_ENV.um.projectId);
 
     const capture = installInfisicalMock({ um: {} });
@@ -2270,6 +2278,6 @@ describe("one-time ST Gemini Infisical bootstrap", () => {
     const umSource = result.sources.find((s) => s.source === "um");
     expect(umSource).toBeDefined();
     expect(umSource?.configured).toBe(false);
-    expect(capture.loginSources).not.toContain("um");
+    expect(capture.authorizedScopes).not.toContain("um");
   });
 });

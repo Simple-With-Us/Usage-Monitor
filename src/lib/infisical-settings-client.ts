@@ -10,19 +10,17 @@ export function createRoutedInfisicalSettings(connection: InfisicalConnection, o
   async function refresh() {
     const next = new Map<string, string>();
     const paths = new Map<string, string>();
-    let identityToken: string | undefined;
     for (const path of connection.readPaths) {
-      const token = identityToken ?? await authorizeInfisical(connection, path, "read", options);
-      if (connection.mode === "machine-identity") identityToken = token;
-      const body = await infisicalJson(`${infisicalSecretApi(connection)}?${infisicalSecretParams(connection, path, true)}`, { headers: { authorization: `Bearer ${token}` } }, options);
+      const token = await authorizeInfisical(connection, path, "read", options);
+      const body = await infisicalJson(`${infisicalSecretApi()}?${infisicalSecretParams(connection, path, true)}`, { headers: { authorization: `Bearer ${token}` } }, options);
       if (!Array.isArray(body.secrets)) throw new InfisicalAuthError("invalid_response");
       for (const record of body.secrets) {
         if (!record || typeof record !== "object") throw new InfisicalAuthError("invalid_response");
         const entry = record as Record<string, unknown>;
         if (typeof entry.secretKey !== "string" || typeof entry.secretValue !== "string") throw new InfisicalAuthError("invalid_response");
-        if (connection.mode === "service-tokens") requireInfisicalSecretIdentity(connection, path, entry);
+        requireInfisicalSecretIdentity(connection, path, entry);
         if (next.has(entry.secretKey)) throw new InfisicalAuthError("ambiguous_secret_folder");
-        next.set(entry.secretKey, connection.mode === "service-tokens" ? requireConcreteInfisicalValue(entry.secretValue) : entry.secretValue);
+        next.set(entry.secretKey, requireConcreteInfisicalValue(entry.secretValue));
         paths.set(entry.secretKey, path);
       }
     }
@@ -48,8 +46,8 @@ export function createRoutedInfisicalSettings(connection: InfisicalConnection, o
       try {
         const path = locations.get(key) ?? connection.secretPath;
         const token = await authorizeInfisical(connection, path, "write", options);
-        const api = `${infisicalSecretApi(connection)}/${encodeURIComponent(key)}`;
-        const body = JSON.stringify({ [connection.mode === "service-tokens" ? "workspaceId" : "projectId"]: connection.projectId, environment: "prod", secretPath: path, type: "shared", secretValue: value });
+        const api = `${infisicalSecretApi()}/${encodeURIComponent(key)}`;
+        const body = JSON.stringify({ workspaceId: connection.projectId, environment: "prod", secretPath: path, type: "shared", secretValue: value });
         const init = { headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body };
         try { await infisicalJson(api, { ...init, method: "PATCH" }, options); }
         catch (error) {

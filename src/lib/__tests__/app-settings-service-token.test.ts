@@ -20,14 +20,12 @@ describe("resolveCredentials (service-token pass-through)", () => {
     expect(creds.serviceToken).toBe(FAKE_SERVICE_TOKEN);
   });
 
-  it("leaves serviceToken unset without a token, keeping the pair path", () => {
+  it("resolves no credential without a service token", () => {
     const creds = resolveCredentials({
-      INFISICAL_CLIENT_ID: "generic-client-id",
-      INFISICAL_CLIENT_SECRET: "generic-client-secret",
+      INFISICAL_UM_PROJECT_ID: "synthetic-project",
     } as unknown as NodeJS.ProcessEnv);
     expect(creds.serviceToken).toBeUndefined();
-    expect(creds.clientId).toBe("generic-client-id");
-    expect(creds.clientSecret).toBe("generic-client-secret");
+    expect(Object.keys(creds)).toEqual(["serviceToken"]);
   });
 
   it("does not treat a non-service-token INFISICAL_TOKEN as a service token", () => {

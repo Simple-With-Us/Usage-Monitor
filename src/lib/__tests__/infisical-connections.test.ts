@@ -31,10 +31,10 @@ function mockFetch(config = connection()) {
     const url = new URL(String(input));
     const bearer = new Headers(init?.headers).get("authorization")?.replace("Bearer ", "") ?? "";
     calls.push({ url: url.pathname, method: init?.method ?? "GET", token: bearer });
-    if (url.pathname.endsWith("/universal-auth/login")) return json({ accessToken: "machine-access" });
+    if (url.pathname.includes("universal-auth")) throw new Error("universal auth must never be called");
     if (url.pathname === "/api/v2/service-token") {
-      const token = config.tokens.find((item) => item.token === bearer);
-      return json({ workspace: config.projectId, scopes: token?.paths.map((secretPath) => ({ environment: "prod", secretPath })), permissions: token?.permissions, expiresAt: null });
+      const scoped = config.tokens.find((item) => item.token === bearer);
+      return json({ workspace: config.projectId, scopes: scoped?.paths.map((secretPath) => ({ environment: "prod", secretPath })), permissions: scoped?.permissions, expiresAt: null });
     }
     if (init?.method === "PATCH" || init?.method === "POST") return json({});
     const path = url.searchParams.get("secretPath");
@@ -44,8 +44,8 @@ function mockFetch(config = connection()) {
 }
 beforeEach(() => {
   database.clear();
-  for (const prefix of ["ST", "CT", "SHARED", "UM", "ST_PRIMARY"]) for (const suffix of ["CLIENT_ID", "CLIENT_SECRET", "PROJECT_ID", "SECRET_PATH", "READ_TOKEN", "WRITE_TOKEN", "READ_PATHS", "WRITE_PATHS"]) vi.stubEnv(`INFISICAL_${prefix}_${suffix}`, "");
-  for (const name of ["INFISICAL_CLIENT_ID", "INFISICAL_CLIENT_SECRET", "INFISICAL_TOKEN", "INFISICAL_PROJECT_ID", "INFISICAL_APP_PROJECT_ID", "INFISICAL_PATH"]) vi.stubEnv(name, "");
+  for (const prefix of ["ST", "CT", "SHARED", "UM", "ST_PRIMARY"]) for (const suffix of ["PROJECT_ID", "SECRET_PATH", "READ_TOKEN", "WRITE_TOKEN", "READ_PATHS", "WRITE_PATHS"]) vi.stubEnv(`INFISICAL_${prefix}_${suffix}`, "");
+  for (const name of ["INFISICAL_TOKEN", "INFISICAL_PROJECT_ID", "INFISICAL_APP_PROJECT_ID", "INFISICAL_PATH"]) vi.stubEnv(name, "");
   vi.stubEnv("ENCRYPTION_KEY", "57".repeat(32)); vi.stubEnv("SESSION_SECRET", "test-session-secret-value-32-chars!!");
 });
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
@@ -89,10 +89,11 @@ describe("Infisical scope routing", () => {
     expect(InfisicalConnectionSchema.safeParse({ ...connection(), readPaths: ["/**"] }).success).toBe(false);
   });
   it.each(["http://app.infisical.com", "https://app.infisical.com.evil.test", "https://user:password@app.infisical.com", "https://app.infisical.com/path", "https://app.infisical.com:444", "https://app.infisical.com?secret=value"])("refuses credential egress to %s", (url) => { expect(() => infisicalOrigin(url)).toThrow("invalid_base_url"); });
-  it("does not borrow the Automation identity or combine two credential pairs", () => {
+  it("resolves a connection only from a scoped service token", () => {
     expect(infisicalConnectionFromEnv("ct", { NODE_ENV: "test", INFISICAL_AUTOMATION_CLIENT_ID: "automation", INFISICAL_AUTOMATION_CLIENT_SECRET: "must-not-use" })).toBeNull();
-    const c = infisicalConnectionFromEnv("um", { NODE_ENV: "test", INFISICAL_UM_PROJECT_ID: "project-test", INFISICAL_UM_CLIENT_ID: "own-id", INFISICAL_CLIENT_SECRET: "different-pair" });
-    expect(c?.clientId).toBe("own-id"); expect(c?.clientSecret).toBeUndefined();
+    expect(infisicalConnectionFromEnv("um", { NODE_ENV: "test", INFISICAL_UM_PROJECT_ID: "project-test", INFISICAL_UM_CLIENT_ID: "own-id", INFISICAL_CLIENT_SECRET: "different-pair" })).toBeNull();
+    const c = infisicalConnectionFromEnv("um", { NODE_ENV: "test", INFISICAL_UM_PROJECT_ID: "project-test", INFISICAL_UM_READ_TOKEN: "st.own-read" });
+    expect(c?.mode).toBe("service-tokens"); expect(c?.tokens[0].token).toBe("st.own-read");
   });
 });
 
@@ -112,9 +113,14 @@ describe("Encrypted connection persistence", () => {
     const changed = structuredClone(blank); changed.tokens[0].paths = ["/different"];
     expect(() => mergeConnectionCredentials(changed, c)).toThrow();
   });
-  it("does not borrow a previous machine secret for a different client id", () => {
-    const c: InfisicalConnection = { ...connection(), mode: "machine-identity", tokens: [], clientId: "first", clientSecret: "hidden" };
-    expect(() => mergeConnectionCredentials({ ...c, clientId: "second", clientSecret: "" }, c)).toThrow();
+  it("fails closed on a stored connection that still uses the retired mode", async () => {
+    database.set("infisical.connection.v1.ct", encryptJson({ source: "ct", projectId: "project-test", mode: "machine-identity", secretPath: "/read", readPaths: ["/read"], writePaths: [], clientId: "retired-id", clientSecret: "retired-secret", tokens: [] }));
+    const snapshot = await loadInfisicalConnectionSnapshot("ct");
+    expect(snapshot.retired).toBe(true); expect(snapshot.connection).toBeNull(); expect(snapshot.unreadable).toBe(false);
+    await expect(loadInfisicalConnection("ct")).rejects.toThrow("machine_identity_retired");
+    await expect(resolveInfisicalConnection("ct")).rejects.toThrow("machine_identity_retired");
+    // The owner's stored row is left exactly as it is; nothing is deleted.
+    expect(database.has("infisical.connection.v1.ct")).toBe(true);
   });
   it("rejects a concurrent edit rather than overwriting verified replacement credentials", async () => {
     const previous = connection(); await saveInfisicalConnection(previous);
@@ -154,14 +160,17 @@ describe("Encrypted connection persistence", () => {
     await expect(saveInfisicalConnection(connection())).rejects.toThrow("infisical_project_token_limit");
     expect(database.has("infisical.connection.v1.ct")).toBe(false);
   });
-  it("fails closed on unknown encrypted token inventory but permits a machine identity save", async () => {
+  it("fails closed on unknown encrypted token inventory", async () => {
     database.set("infisical.connection.v1.shared", "corrupt-ciphertext-secret-canary");
     await expect(saveInfisicalConnection(connection())).rejects.toThrow("infisical_project_token_inventory_unreadable");
-    const mi = { ...connection(), mode: "machine-identity" as const, tokens: [], clientId: "own-id", clientSecret: "own-secret" };
-    await expect(saveInfisicalConnection(mi)).resolves.toBeUndefined();
   });
-  it("marks declared machine-identity write permissions as unverified", () => {
-    expect(connectionMetadata({ ...connection(), mode: "machine-identity", tokens: [], clientId: "custom", clientSecret: "secret" })).toMatchObject({ writePermissionsVerified: false });
+  it("refuses a connection that still carries the retired mode or a credential pair", () => {
+    expect(InfisicalConnectionSchema.safeParse({ ...connection(), mode: "machine-identity", tokens: [] }).success).toBe(false);
+    expect(InfisicalConnectionSchema.safeParse({ ...connection(), clientId: "retired-id" }).success).toBe(false);
+    expect(InfisicalConnectionSchema.safeParse({ ...connection(), clientSecret: "retired-secret" }).success).toBe(false);
+  });
+  it("reports service-token write permissions as verified", () => {
+    expect(connectionMetadata(connection())).toMatchObject({ writePermissionsVerified: true });
   });
 });
 
@@ -179,17 +188,23 @@ describe("Routed runtime settings", () => {
     expect(isInfisicalConnectionDisabled("st")).toBe(true);
     service.stop();
   });
-  it("logs in once per machine-identity refresh while keeping folder queries separate", async () => {
-    const c = { ...connection(), mode: "machine-identity" as const, tokens: [], clientId: "custom", clientSecret: "secret", readPaths: ["/read", "/other"] };
-    let logins = 0;
-    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+  it("verifies the service token once per folder on every refresh", async () => {
+    const c = connection(); c.readPaths.push("/other"); c.tokens[0].paths.push("/other");
+    let metadataChecks = 0;
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
-      if (url.pathname.endsWith("/login")) { logins++; return json({ accessToken: "fake-access" }); }
-      return json({ secrets: [{ secretKey: url.searchParams.get("secretPath") === "/read" ? "FIRST" : "SECOND", secretValue: "fake-value" }] });
+      if (url.pathname === "/api/v2/service-token") {
+        metadataChecks += 1;
+        const bearer = new Headers(init?.headers).get("authorization")?.split(" ")[1] ?? "";
+        const token = c.tokens.find((item) => item.token === bearer);
+        return json({ workspace: c.projectId, permissions: token?.permissions, scopes: token?.paths.map((secretPath) => ({ environment: "prod", secretPath })), expiresAt: null });
+      }
+      const path = url.searchParams.get("secretPath");
+      return json({ secrets: [{ secretKey: path === "/read" ? "FIRST" : "SECOND", secretValue: "fake-value", workspace: c.projectId, environment: "prod", secretPath: path }] });
     });
     const client = createRoutedInfisicalSettings(c, { fetchImpl, refreshIntervalMs: 0 });
-    await client.init(); expect(logins).toBe(1); expect(client.has("FIRST") && client.has("SECOND")).toBe(true);
-    await client.refresh(); expect(logins).toBe(2); client.stop();
+    await client.init(); expect(metadataChecks).toBe(2); expect(client.has("FIRST") && client.has("SECOND")).toBe(true);
+    await client.refresh(); expect(metadataChecks).toBe(4); client.stop();
   });
   it("rejects malformed external values before replacing last-known-good settings", async () => {
     const c = connection(); const mock = mockFetch(c);
@@ -220,33 +235,34 @@ describe("Routed runtime settings", () => {
     const client = createRoutedInfisicalSettings(c, { ...mockFetch(c), refreshIntervalMs: 0 });
     await expect(client.init()).rejects.toThrow("ambiguous_secret_folder");
   });
-  it("activates a changed credential mode only after verification and persistence succeed", async () => {
+  it("activates a replacement connection only after verification and persistence succeed", async () => {
     const service = new AppSettingsService(); const c = { ...connection(), source: "um" as const };
     vi.stubGlobal("fetch", mockFetch(c).fetchImpl);
     await configureInfisicalRuntimeSettings(service, c, async () => {}, { refreshIntervalMs: 0 });
     expect(service.get("ADAPTER_HTTP_TIMEOUT_MS")).toBe("10000");
-    const mi = { ...c, mode: "machine-identity" as const, tokens: [], clientId: "custom-id", clientSecret: "custom-secret" };
-    const mock = mockFetch(mi); vi.stubGlobal("fetch", mock.fetchImpl);
-    await expect(configureInfisicalRuntimeSettings(service, mi, async () => { throw new Error("save failed"); }, { refreshIntervalMs: 0 })).rejects.toThrow("save failed");
+    const replacement = { ...c, readPaths: ["/read"], writePaths: [], tokens: [{ id: "read", token: "st.mock-replacement-read", paths: ["/read"], permissions: ["read" as const] }] };
+    const mock = mockFetch(replacement); vi.stubGlobal("fetch", mock.fetchImpl);
+    await expect(configureInfisicalRuntimeSettings(service, replacement, async () => { throw new Error("save failed"); }, { refreshIntervalMs: 0 })).rejects.toThrow("save failed");
     expect(service.get("ADAPTER_HTTP_TIMEOUT_MS")).toBe("10000");
-    const persisted = vi.fn(async () => {}); await configureInfisicalRuntimeSettings(service, mi, persisted, { refreshIntervalMs: 0 });
-    expect(persisted).toHaveBeenCalledOnce(); expect(mock.calls.some((call) => call.url.endsWith("/universal-auth/login"))).toBe(true);
+    const persisted = vi.fn(async () => {}); await configureInfisicalRuntimeSettings(service, replacement, persisted, { refreshIntervalMs: 0 });
+    expect(persisted).toHaveBeenCalledOnce();
+    expect(mock.calls.some((call) => call.url.includes("universal-auth"))).toBe(false);
     service.stop();
   });
-  it("initializes from the saved service-token connection instead of an ambient machine identity", async () => {
+  it("initializes from the saved service-token connection instead of an ambient token", async () => {
     const c = { ...connection(), source: "um" as const };
     await saveInfisicalConnection(c);
-    vi.stubEnv("INFISICAL_CLIENT_ID", "ambient-id"); vi.stubEnv("INFISICAL_CLIENT_SECRET", "ambient-secret");
+    vi.stubEnv("INFISICAL_TOKEN", "st.ambient-token");
     const mock = mockFetch(c); vi.stubGlobal("fetch", mock.fetchImpl);
     const service = new AppSettingsService();
     await initializeInfisicalRuntimeSettings(service);
     expect(service.get("ADAPTER_HTTP_TIMEOUT_MS")).toBe("10000");
-    expect(mock.calls.some((call) => call.url.endsWith("/universal-auth/login"))).toBe(false);
+    expect(mock.calls.some((call) => call.token === "st.ambient-token")).toBe(false);
+    expect(mock.calls.some((call) => call.url.includes("universal-auth"))).toBe(false);
     service.stop();
   });
-  it("keeps a persisted disable across server initialization without an ambient login", async () => {
+  it("keeps a persisted disable across server initialization", async () => {
     expect((await DELETE(request("DELETE", { source: "um" }))).status).toBe(200);
-    vi.stubEnv("INFISICAL_CLIENT_ID", "ambient-id"); vi.stubEnv("INFISICAL_CLIENT_SECRET", "ambient-secret");
     const mock = mockFetch(); vi.stubGlobal("fetch", mock.fetchImpl);
     const service = new AppSettingsService();
     await initializeInfisicalRuntimeSettings(service);
@@ -383,10 +399,10 @@ describe("Admin connection API", () => {
     const { appSettings } = await import("../app-settings"); expect(appSettings.isInfisicalMode).toBe(false);
   });
   it("shows effective environment connection metadata without returning credentials", async () => {
-    vi.stubEnv("INFISICAL_CT_PROJECT_ID", "project-test"); vi.stubEnv("INFISICAL_CT_CLIENT_ID", "ambient-id"); vi.stubEnv("INFISICAL_CT_CLIENT_SECRET", "ambient-secret");
+    vi.stubEnv("INFISICAL_CT_PROJECT_ID", "project-test"); vi.stubEnv("INFISICAL_CT_READ_TOKEN", "st.ambient-read");
     const response = await GET(request("GET")); const body = await response.text();
-    expect(body).toContain('"clientSecretConfigured":true'); expect(body).toContain('"projectId":"project-test"');
-    expect(body).not.toContain("ambient-id"); expect(body).not.toContain("ambient-secret");
+    expect(body).toContain('"configured":true'); expect(body).toContain('"projectId":"project-test"');
+    expect(body).not.toContain("st.ambient-read");
   });
   it("requires a dashboard session for read, write and delete", async () => {
     expect((await GET(request("GET", undefined, false))).status).toBe(403);
@@ -411,8 +427,8 @@ describe("Admin connection API", () => {
     const response = await PUT(request("PUT", connection())); expect(response.status).toBe(400);
     expect(await response.text()).not.toContain("st.test-read"); expect(database.size).toBe(0);
   });
-  it("checks machine-identity read access for every declared folder before saving", async () => {
-    const c: InfisicalConnection = { ...connection(), mode: "machine-identity", tokens: [], clientId: "dedicated", clientSecret: "hidden", readPaths: ["/read", "/blocked"] };
+  it("checks service-token read access for every declared folder before saving", async () => {
+    const c = connection(); c.readPaths.push("/blocked"); c.tokens[0].paths.push("/blocked");
     const mock = mockFetch(c);
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => new URL(String(input)).searchParams.get("secretPath") === "/blocked" ? json({ secretValue: "must-not-leak" }, 403) : mock.fetchImpl(input, init)));
     const response = await PUT(request("PUT", c));
@@ -429,29 +445,34 @@ describe("Admin connection API", () => {
     expect(mock.calls.filter(({ url }) => url === "/api/v2/service-token")).toHaveLength(4);
     expect(mock.calls.filter(({ url }) => url === "/api/v3/secrets/raw")).toHaveLength(2);
   });
-  it("uses one machine-identity login per verification pass while keeping reads per folder", async () => {
-    const c: InfisicalConnection = { ...connection(), mode: "machine-identity", tokens: [], clientId: "dedicated", clientSecret: "hidden", readPaths: ["/read", "/other"], writePaths: ["/write", "/write-other"] };
+  it("verifies every declared service-token route while keeping reads per folder", async () => {
+    const c = connection(); c.readPaths.push("/other"); c.writePaths.push("/write-other");
+    c.tokens[0].paths.push("/other"); c.tokens[1].paths.push("/write-other");
     const calls: { path: string; method: string }[] = [];
     const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input));
       calls.push({ path: url.pathname, method: init?.method ?? "GET" });
-      if (url.pathname.endsWith("/login")) return json({ accessToken: "machine-access" });
-      if (url.pathname === "/api/v4/secrets") return json({ secrets: [] });
+      if (url.pathname === "/api/v2/service-token") {
+        const bearer = new Headers(init?.headers).get("authorization")?.split(" ")[1] ?? "";
+        const token = c.tokens.find((item) => item.token === bearer);
+        return json({ workspace: c.projectId, permissions: token?.permissions, scopes: token?.paths.map((secretPath) => ({ environment: "prod", secretPath })), expiresAt: null });
+      }
+      if (url.pathname === "/api/v3/secrets/raw") return json({ secrets: [] });
       return json({});
     });
     vi.stubGlobal("fetch", fetchImpl);
 
     const first = await PUT(request("PUT", c));
     expect(first.status).toBe(200);
-    expect(calls.filter(({ path }) => path.endsWith("/login"))).toHaveLength(1);
-    expect(calls.filter(({ path }) => path === "/api/v4/secrets")).toHaveLength(2);
-    expect(calls.filter(({ path }) => path === "/api/v4/secrets").every(({ method }) => method === "GET")).toBe(true);
-    expect(await first.json()).toMatchObject({ connection: { writePermissionsVerified: false } });
+    expect(calls.filter(({ path }) => path === "/api/v2/service-token")).toHaveLength(4);
+    expect(calls.filter(({ path }) => path === "/api/v3/secrets/raw")).toHaveLength(2);
+    expect(calls.filter(({ path }) => path === "/api/v3/secrets/raw").every(({ method }) => method === "GET")).toBe(true);
+    expect(await first.json()).toMatchObject({ connection: { writePermissionsVerified: true } });
 
     calls.length = 0;
     const second = await PUT(request("PUT", c));
     expect(second.status).toBe(200);
-    expect(calls.filter(({ path }) => path.endsWith("/login"))).toHaveLength(1);
-    expect(calls.filter(({ path }) => path === "/api/v4/secrets")).toHaveLength(2);
+    expect(calls.filter(({ path }) => path === "/api/v2/service-token")).toHaveLength(4);
+    expect(calls.filter(({ path }) => path === "/api/v3/secrets/raw")).toHaveLength(2);
   });
 });
