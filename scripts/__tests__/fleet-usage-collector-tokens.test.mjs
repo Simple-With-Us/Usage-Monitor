@@ -25,8 +25,8 @@ describe("fleet collector scoped tokens", () => {
       expect(names.length).toBeGreaterThan(1);
       expect(names.at(-1)).toBe("USAGE_INGEST_TOKEN");
     }
-    expect(fleetTokenEnvNames("openai-codex")[0]).toBe("CODEX_INGEST_TOKEN");
-    expect(fleetTokenEnvNames("claude-code")[0]).toBe("CLAUDE_CODE_INGEST_TOKEN");
+    expect(fleetTokenEnvNames("openai-codex")[0]).toBe("USAGE_INGEST_CODEX");
+    expect(fleetTokenEnvNames("claude-code")[0]).toBe("USAGE_INGEST_CLAUDE_CODE");
   });
 
   it("gives distinct producers distinct first-choice token names", () => {
@@ -45,14 +45,14 @@ describe("fleet collector scoped tokens", () => {
 
   it("pins the status-line token in the checked-in plist template under the name the collector reads", () => {
     const plist = readFileSync(new URL("../com.jays.antigravity-session-collector.plist.example", import.meta.url), "utf8");
-    expect(plist).toContain("<key>ANTIGRAVITY_STATUSLINE_INGEST_TOKEN</key>");
-    expect(plist).not.toContain("<key>ANTIGRAVITY_INGEST_TOKEN</key>");
+    expect(plist).toContain("<key>USAGE_INGEST_ANTIGRAVITY_STATUSLINE</key>");
+    expect(plist).not.toContain("<key>USAGE_INGEST_ANTIGRAVITY</key>");
     expect(plist).not.toContain("REPLACE_WITH_SCOPED_STATUSLINE_TOKEN");
     expect(plist).toContain("<string></string>");
   });
 
   it("never offers the antigravity-cli token to the status-line collector", () => {
-    expect(STATUSLINE_TOKEN_ENV_NAMES).toEqual(["ANTIGRAVITY_STATUSLINE_INGEST_TOKEN", "USAGE_INGEST_TOKEN"]);
-    expect(fleetTokenEnvNames("antigravity-statusline")).not.toContain("ANTIGRAVITY_INGEST_TOKEN");
+    expect(STATUSLINE_TOKEN_ENV_NAMES).toEqual(["USAGE_INGEST_ANTIGRAVITY_STATUSLINE", "USAGE_INGEST_TOKEN"]);
+    expect(fleetTokenEnvNames("antigravity-statusline")).not.toContain("USAGE_INGEST_ANTIGRAVITY");
   });
 });

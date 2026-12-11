@@ -32,7 +32,7 @@
 //                            binary; supplied by the runtime environment (the
 //                            private operations inventory holds the value).
 //                            No default -- the script fails fast without it.
-//   MUSE_INGEST_TOKEN        Per-producer scoped ingest token
+//   USAGE_INGEST_MUSE        Per-producer scoped ingest token
 //                            (USAGE_INGEST_PRODUCER_TOKENS `muse:` entry).  Falls
 //                            back to USAGE_INGEST_TOKEN (unscoped; refused once
 //                            USAGE_INGEST_REQUIRE_SCOPED_TOKENS=true).
@@ -590,7 +590,7 @@ async function main() {
   summarise(measurementEvents, { redacted: args.redacted });
 
   // STAGE: ingest -- token resolution + postUsageBatches.
-  const token = resolveCollectorToken(["MUSE_INGEST_TOKEN", "USAGE_INGEST_TOKEN"]);
+  const token = resolveCollectorToken(["USAGE_INGEST_MUSE", "USAGE_INGEST_TOKEN"]);
   const ack = await runIngestStage(() =>
     postUsageBatches({
       events: [...measurementEvents, ...confirmations],

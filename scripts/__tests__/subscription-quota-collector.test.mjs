@@ -632,13 +632,13 @@ describe("shared-contract compliance", () => {
 describe("per-producer ingest tokens", () => {
   it("looks up each provider's scoped token before the collector-wide fallbacks", () => {
     expect(ingestTokenEnvNames(PROVIDERS.claude)).toEqual([
-      "CLAUDE_CODE_INGEST_TOKEN",
+      "USAGE_INGEST_CLAUDE_CODE",
       "SUBSCRIPTION_QUOTA_INGEST_TOKEN",
       "USAGE_INGEST_TOKEN",
     ]);
-    expect(ingestTokenEnvNames(PROVIDERS.codex)[0]).toBe("CODEX_INGEST_TOKEN");
-    expect(ingestTokenEnvNames(PROVIDERS.grok)[0]).toBe("GROK_INGEST_TOKEN");
-    expect(ingestTokenEnvNames(PROVIDERS.minimax)[0]).toBe("MINIMAX_INGEST_TOKEN");
+    expect(ingestTokenEnvNames(PROVIDERS.codex)[0]).toBe("USAGE_INGEST_CODEX");
+    expect(ingestTokenEnvNames(PROVIDERS.grok)[0]).toBe("USAGE_INGEST_GROK");
+    expect(ingestTokenEnvNames(PROVIDERS.minimax)[0]).toBe("USAGE_INGEST_MINIMAX");
   });
 
   it("gives every provider a distinct token name", () => {

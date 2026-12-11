@@ -12,7 +12,7 @@
 //   node scripts/deepseek-usage-collector.mjs [--dry-run] [--debug] [--days N] [--since ISO]
 
 // Env:
-//   USAGE_INGEST_TOKEN or DEEPSEEK_INGEST_TOKEN
+//   USAGE_INGEST_TOKEN or USAGE_INGEST_DEEPSEEK
 //   USAGE_MONITOR_INGEST_URL (default https://usage.jays.services/api/ingest/usage)
 //   DSH_HOME (default ~/.dsh)
 //   CLUTCH_DSH_HOME (default ~/.clutch/dsh)
@@ -178,7 +178,7 @@ async function main() {
   }
   // scan:allow(this reads the token from the owner's keychain at run time, it is not a literal)
   const token = resolveCollectorToken([
-    "DEEPSEEK_INGEST_TOKEN",
+    "USAGE_INGEST_DEEPSEEK",
     "USAGE_INGEST_TOKEN",
   ]);
   try {

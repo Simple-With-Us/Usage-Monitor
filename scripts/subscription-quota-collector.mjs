@@ -31,8 +31,8 @@
 //
 // Env:
 //   Per-producer scoped ingest tokens, one per provider batch:
-//     CLAUDE_CODE_INGEST_TOKEN (claude-code), CODEX_INGEST_TOKEN (openai-codex),
-//     GROK_INGEST_TOKEN (grok-build), MINIMAX_INGEST_TOKEN (minimax-code),
+//     USAGE_INGEST_CLAUDE_CODE (claude-code), USAGE_INGEST_CODEX (openai-codex),
+//     USAGE_INGEST_GROK (grok-build), USAGE_INGEST_MINIMAX (minimax-code),
 //     GBU_INGEST_TOKEN (gbu).
 //   Each falls back to SUBSCRIPTION_QUOTA_INGEST_TOKEN, then USAGE_INGEST_TOKEN
 //     (unscoped; refused once USAGE_INGEST_REQUIRE_SCOPED_TOKENS=true).  Every
@@ -312,7 +312,7 @@ const PROVIDERS = {
     service: "claude-code",
     producerId: CLAUDE_PRODUCER_ID,
     // Per-producer scoped ingest token (USAGE_INGEST_PRODUCER_TOKENS).
-    tokenEnv: "CLAUDE_CODE_INGEST_TOKEN",
+    tokenEnv: "USAGE_INGEST_CLAUDE_CODE",
     defaultSource: hostOf(CLAUDE_USAGE_URL),
     parse: (payload, context) => parseClaudeUsage(payload, context),
     async fetch() {
@@ -345,7 +345,7 @@ const PROVIDERS = {
     service: "codex-cli",
     producerId: CODEX_PRODUCER_ID,
     // Per-producer scoped ingest token (USAGE_INGEST_PRODUCER_TOKENS).
-    tokenEnv: "CODEX_INGEST_TOKEN",
+    tokenEnv: "USAGE_INGEST_CODEX",
     defaultSource: hostOf(CODEX_USAGE_URL),
     parse: (payload, context) => parseCodexUsage(payload, context),
     async fetch() {
@@ -371,7 +371,7 @@ const PROVIDERS = {
     service: "grok-cli",
     producerId: GROK_PRODUCER_ID,
     // Per-producer scoped ingest token (USAGE_INGEST_PRODUCER_TOKENS).
-    tokenEnv: "GROK_INGEST_TOKEN",
+    tokenEnv: "USAGE_INGEST_GROK",
     defaultSource: hostOf(GROK_BILLING_URL),
     parse: (payload) => parseGrokBilling(payload),
     async fetch({ debug }) {
@@ -408,7 +408,7 @@ const PROVIDERS = {
     service: "minimax-code",
     producerId: MINIMAX_PRODUCER_ID,
     // Per-producer scoped ingest token (USAGE_INGEST_PRODUCER_TOKENS).
-    tokenEnv: "MINIMAX_INGEST_TOKEN",
+    tokenEnv: "USAGE_INGEST_MINIMAX",
     defaultSource: hostOf(MINIMAX_URLS[0]),
     parse: (payload) => parseMinimaxRemains(payload),
     async fetch({ debug }) {

@@ -1205,8 +1205,8 @@ describe("POST /api/ingest/usage claude quota collector auth (AFC-667)", () => {
       "USAGE_INGEST_PRODUCER_TOKENS",
       `claude-code:${orphanMapToken},openai-codex:codex-scoped-token`
     );
-    vi.stubEnv("CLAUDE_CODE_INGEST_TOKEN", "");
-    vi.stubEnv("CODEX_INGEST_TOKEN", "");
+    vi.stubEnv("USAGE_INGEST_CLAUDE_CODE", "");
+    vi.stubEnv("USAGE_INGEST_CODEX", "");
   });
 
   it("returns 401 Unauthorized when the claude map entry has drifted and the named token is unset", async () => {
@@ -1224,8 +1224,8 @@ describe("POST /api/ingest/usage claude quota collector auth (AFC-667)", () => {
     expect(externalUsageMocks.persist).not.toHaveBeenCalled();
   });
 
-  it("accepts the named CLAUDE_CODE_INGEST_TOKEN for a claude-code quota batch", async () => {
-    vi.stubEnv("CLAUDE_CODE_INGEST_TOKEN", collectorToken);
+  it("accepts the named USAGE_INGEST_CLAUDE_CODE for a claude-code quota batch", async () => {
+    vi.stubEnv("USAGE_INGEST_CLAUDE_CODE", collectorToken);
     const response = await POST(claudeQuotaBatch(collectorToken));
     expect(response.status).toBe(202);
     expect(externalUsageMocks.persist.mock.calls[0][0][0]).toMatchObject({
@@ -1237,7 +1237,7 @@ describe("POST /api/ingest/usage claude quota collector auth (AFC-667)", () => {
   });
 
   it("does not let the named claude token write another producer", async () => {
-    vi.stubEnv("CLAUDE_CODE_INGEST_TOKEN", collectorToken);
+    vi.stubEnv("USAGE_INGEST_CLAUDE_CODE", collectorToken);
     const response = await POST(nextRequest(
       {
         schemaVersion: 2,

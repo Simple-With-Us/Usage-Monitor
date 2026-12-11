@@ -12,7 +12,7 @@ import { flushCollectorSentry } from "./lib/collector-sentry-bridge.mjs";
 //   node scripts/codex-usage-collector.mjs [--dry-run] [--debug] [--days N] [--since ISO]
 //
 // Env:
-//   USAGE_INGEST_TOKEN or CODEX_INGEST_TOKEN
+//   USAGE_INGEST_TOKEN or USAGE_INGEST_CODEX
 //   USAGE_MONITOR_INGEST_URL (default https://usage.jays.services/api/ingest/usage)
 //   CODEX_HOME (default ~/.codex)
 
@@ -160,7 +160,7 @@ async function main() {
     return;
   }
   const token = await resolveCollectorToken([
-    "CODEX_INGEST_TOKEN",
+    "USAGE_INGEST_CODEX",
     "USAGE_INGEST_TOKEN",
   ]);
   try {

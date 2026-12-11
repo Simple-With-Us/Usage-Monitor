@@ -27,7 +27,7 @@ import { flushCollectorSentry } from "./lib/collector-sentry-bridge.mjs";
 //   node scripts/claude-usage-collector.mjs [--dry-run] [--debug] [--days N] [--since ISO]
 //
 // Env:
-//   USAGE_INGEST_TOKEN or CLAUDE_INGEST_TOKEN
+//   USAGE_INGEST_TOKEN or USAGE_INGEST_CLAUDE_CODE
 //   USAGE_MONITOR_INGEST_URL (required; the deployment's ingest endpoint)
 //   CLAUDE_HOME (default ~/.claude)
 
@@ -251,7 +251,7 @@ async function main() {
     }
     return;
   }
-  const token = await resolveCollectorToken(["CLAUDE_INGEST_TOKEN", "USAGE_INGEST_TOKEN"]);
+  const token = await resolveCollectorToken(["USAGE_INGEST_CLAUDE_CODE", "USAGE_INGEST_TOKEN"]);
   let ingestUrl;
   try {
     ingestUrl = resolveIngestUrl();

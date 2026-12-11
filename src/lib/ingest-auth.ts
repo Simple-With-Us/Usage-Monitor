@@ -38,7 +38,7 @@ export const PRODUCER_SOURCE_APP_ALIASES: Readonly<Record<string, readonly strin
 /**
  * Named env vars that hold one producer's ingest token, beside the copy
  * inside USAGE_INGEST_PRODUCER_TOKENS. The Mac subscription-quota collector
- * sends CLAUDE_CODE_INGEST_TOKEN for the claude-code batch. When that named
+ * sends USAGE_INGEST_CLAUDE_CODE for the claude-code batch. When that named
  * secret drifts from the comma-map entry, the map match misses and the
  * route returns 401 even though the collector presented the token minted
  * for that producer. Each name is an additional credential for the same
@@ -46,21 +46,21 @@ export const PRODUCER_SOURCE_APP_ALIASES: Readonly<Record<string, readonly strin
  * token, is ignored so those credentials keep their existing meaning.
  */
 export const NAMED_PRODUCER_INGEST_TOKEN_ENV: Readonly<Record<string, string>> = {
-  CLAUDE_CODE_INGEST_TOKEN: "claude-code",
-  CODEX_INGEST_TOKEN: "openai-codex",
-  GROK_INGEST_TOKEN: "grok-build",
-  MINIMAX_INGEST_TOKEN: "minimax-code",
-  COPILOT_INGEST_TOKEN: "github-copilot",
-  DEEPSEEK_INGEST_TOKEN: "deepseek-dsh",
-  ANTIGRAVITY_INGEST_TOKEN: "antigravity-cli",
-  ANTIGRAVITY_STATUSLINE_INGEST_TOKEN: "antigravity-statusline",
+  USAGE_INGEST_CLAUDE_CODE: "claude-code",
+  USAGE_INGEST_CODEX: "openai-codex",
+  USAGE_INGEST_GROK: "grok-build",
+  USAGE_INGEST_MINIMAX: "minimax-code",
+  USAGE_INGEST_COPILOT: "github-copilot",
+  USAGE_INGEST_DEEPSEEK: "deepseek-dsh",
+  USAGE_INGEST_ANTIGRAVITY: "antigravity-cli",
+  USAGE_INGEST_ANTIGRAVITY_STATUSLINE: "antigravity-statusline",
   MAC_HEARTBEAT_INGEST_TOKEN: "mac-host",
   CODECAPS_INGEST_TOKEN: "codecaps",
-  BOTFLEET_INGEST_TOKEN: "botfleet",
+  USAGE_INGEST_BOTFLEET: "botfleet",
   CONGRESS_TRADE_INGEST_TOKEN: "congress-trade",
   SOCRATIC_TRADE_INGEST_TOKEN: "socratic-trade",
-  MUSE_INGEST_TOKEN: "muse",
-  MUSE_CODE_INGEST_TOKEN: "muse-code",
+  USAGE_INGEST_MUSE: "muse",
+  USAGE_INGEST_MUSE_CODE: "muse-code",
   GBU_INGEST_TOKEN: "gbu",
 };
 
