@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { SESSION_COOKIE_NAME, verifySessionToken } from "@/lib/auth";
 import { appSettings } from "@/lib/app-settings";
 import { configureInfisicalRuntimeSettings } from "@/lib/infisical-runtime-settings";
-import { authorizeInfisical, infisicalJson, infisicalSecretApi, infisicalSecretParams } from "@/lib/infisical-auth";
+import { authorizeInfisical, infisicalJson, infisicalSecretApi, infisicalSecretParams, InfisicalAuthError } from "@/lib/infisical-auth";
 import { connectionMetadata, deleteInfisicalConnection, InfisicalConnectionSchema, InfisicalSourceSchema, isInfisicalConnectionDisabled, loadInfisicalConnectionSnapshot, resolveInfisicalConnection, mergeConnectionCredentials, saveInfisicalConnection } from "@/lib/infisical-connections";
 import { withInternalUsageWriteAdmission } from "@/lib/ingest-admission";
 
@@ -19,8 +19,11 @@ export async function GET(request: NextRequest) {
       try {
         const connection = await resolveInfisicalConnection(source);
         return { source, connection: connection ? connectionMetadata(connection) : null, error: null };
-      } catch {
-        return { source, connection: null, error: "infisical_connection_unreadable" };
+      } catch (error) {
+        // A connection that still uses the retired mode is reported as such
+        // so the operator knows to replace it with a scoped service token.
+        const code = error instanceof InfisicalAuthError ? error.code : "";
+        return { source, connection: null, error: code === "machine_identity_retired" ? code : "infisical_connection_unreadable" };
       }
     }));
     return NextResponse.json({ connections: sources.flatMap(({ connection }) => connection ? [connection] : []), disabledSources: InfisicalSourceSchema.options.filter(isInfisicalConnectionDisabled), sourceErrors: sources.flatMap(({ source, error }) => error ? [{ source, error }] : []) });
@@ -44,13 +47,11 @@ export async function PUT(request: NextRequest) {
       connection = mergeConnectionCredentials(input, effective);
     }
     // Verify every declared route against token metadata, without a write probe.
-    let identityToken: string | undefined;
     for (const permission of ["read", "write"] as const) {
       for (const path of permission === "read" ? connection.readPaths : connection.writePaths) {
-        const token = identityToken ?? await authorizeInfisical(connection, path, permission);
-        if (connection.mode === "machine-identity") identityToken = token;
+        const token = await authorizeInfisical(connection, path, permission);
         if (permission === "read") {
-          const list = await infisicalJson(`${infisicalSecretApi(connection)}?${infisicalSecretParams(connection, path)}`, { headers: { authorization: `Bearer ${token}` } });
+          const list = await infisicalJson(`${infisicalSecretApi()}?${infisicalSecretParams(connection, path)}`, { headers: { authorization: `Bearer ${token}` } });
           if (!Array.isArray(list.secrets)) return failure();
         }
       }

@@ -121,8 +121,6 @@ export interface StGeminiInfisicalBootstrapResult {
 
 interface SourceDefinition {
   source: InfisicalCredentialScope;
-  clientIdEnv: string;
-  clientSecretEnv: string;
   projectIdEnv: string;
   pathEnv: string;
   defaultProjectId: string;
@@ -131,8 +129,6 @@ interface SourceDefinition {
 interface SourceConfig extends SourceDefinition {
   configurationError?: string;
   connection?: InfisicalConnection;
-  clientId?: string;
-  clientSecret?: string;
   projectId: string;
   environment: string;
   secretPath: string;
@@ -267,8 +263,6 @@ const ST_PRIMARY_SECRET_PATH = "/usage-monitor/st-primary/v1";
 // assembled from two parts because the relay's secret scan reads a long
 // literal assigned to a SECRET-named constant as a credential.
 const ST_PRIMARY_MANIFEST_SECRET = ["BRIDGE", "MANIFEST_V1"].join("_");
-const ST_PRIMARY_CLIENT_ID_ENV = "INFISICAL_ST_PRIMARY_CLIENT_ID";
-const ST_PRIMARY_CLIENT_SECRET_ENV = "INFISICAL_ST_PRIMARY_CLIENT_SECRET";
 const MAX_BRIDGE_MANIFEST_BYTES = 8 * 1024;
 const ST_PRIMARY_ENTRY_CONTRACT = {
   "gemini.apiKey": {
@@ -281,38 +275,30 @@ const ST_PRIMARY_ENTRY_CONTRACT = {
   },
 } as const;
 
-// Project IDs identify Infisical projects; they are not credentials. Verified
-// defaults keep the Render bootstrap to the three Universal Auth ID/secret
-// pairs while still allowing an operator to override an ID or path.
+// Project IDs identify Infisical projects; they are not credentials.  Verified
+// defaults keep the bootstrap on the four project scopes while still allowing
+// an operator to override a project id or path.
 const SOURCE_DEFINITIONS: readonly SourceDefinition[] = [
   {
     source: "st",
-    clientIdEnv: "INFISICAL_ST_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_ST_CLIENT_SECRET",
     projectIdEnv: "INFISICAL_ST_PROJECT_ID",
     pathEnv: "INFISICAL_ST_SECRET_PATH",
     defaultProjectId: process.env.INFISICAL_ST_PROJECT_ID || "",
   },
   {
     source: "ct",
-    clientIdEnv: "INFISICAL_CT_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_CT_CLIENT_SECRET",
     projectIdEnv: "INFISICAL_CT_PROJECT_ID",
     pathEnv: "INFISICAL_CT_SECRET_PATH",
     defaultProjectId: process.env.INFISICAL_CT_PROJECT_ID || "",
   },
   {
     source: "shared",
-    clientIdEnv: "INFISICAL_SHARED_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_SHARED_CLIENT_SECRET",
     projectIdEnv: "INFISICAL_SHARED_PROJECT_ID",
     pathEnv: "INFISICAL_SHARED_SECRET_PATH",
     defaultProjectId: process.env.INFISICAL_SHARED_PROJECT_ID || "",
   },
   {
     source: "um",
-    clientIdEnv: "INFISICAL_UM_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_UM_CLIENT_SECRET",
     projectIdEnv: "INFISICAL_UM_PROJECT_ID",
     pathEnv: "INFISICAL_UM_SECRET_PATH",
     defaultProjectId: process.env.INFISICAL_UM_PROJECT_ID || "",
@@ -739,14 +725,15 @@ async function configuredSources(): Promise<SourceConfig[]> {
     return {
     ...definition,
     connection: connection ?? undefined,
-    clientId: connection?.clientId ?? (isInfisicalConnectionDisabled(definition.source) ? undefined : cleanEnv(definition.clientIdEnv)),
-    clientSecret: connection?.clientSecret ?? (isInfisicalConnectionDisabled(definition.source) ? undefined : cleanEnv(definition.clientSecretEnv)),
     projectId: connection?.projectId ?? cleanEnv(definition.projectIdEnv) ?? definition.defaultProjectId,
     environment,
     secretPath: connection?.secretPath ?? cleanEnv(definition.pathEnv) ?? DEFAULT_SECRET_PATH,
   };
-    } catch {
-      return { ...definition, projectId: definition.defaultProjectId, environment, secretPath: DEFAULT_SECRET_PATH, configurationError: "source_configuration_unreadable" };
+    } catch (error) {
+      // A connection that still uses the retired mode is named as such so the
+      // operator knows to replace it with a scoped service token.
+      const retired = error instanceof InfisicalAuthError && error.code === "machine_identity_retired";
+      return { ...definition, projectId: definition.defaultProjectId, environment, secretPath: DEFAULT_SECRET_PATH, configurationError: retired ? "machine_identity_retired" : "source_configuration_unreadable" };
     }
   }));
 }
@@ -892,28 +879,8 @@ async function readJsonObject(
 }
 
 async function login(baseUrl: string, source: SourceConfig): Promise<string> {
-  if (source.connection?.mode === "service-tokens") return authorizeInfisical(source.connection, source.secretPath, "read", { baseUrl });
-  const response = await fetchBounded(
-    `${baseUrl}/api/v1/auth/universal-auth/login`,
-    {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        clientId: source.clientId,
-        clientSecret: source.clientSecret,
-      }),
-    }
-  );
-  if (!response.ok) {
-    await cancelBodyQuietly(response.body);
-    throw new InfisicalSyncError(`auth_http_${response.status}`);
-  }
-  const body = await readJsonObject(response);
-  const accessToken = body.accessToken;
-  if (typeof accessToken !== "string" || !accessToken) {
-    throw new InfisicalSyncError("auth_invalid_response");
-  }
-  return accessToken;
+  if (!source.connection) throw new InfisicalSyncError("missing_service_token");
+  return authorizeInfisical(source.connection, source.secretPath, "read", { baseUrl });
 }
 
 async function preflightSourceScope(
@@ -921,17 +888,9 @@ async function preflightSourceScope(
   source: SourceConfig,
   token: string
 ): Promise<Set<string>> {
-  const params = source.connection ? infisicalSecretParams(source.connection, source.secretPath) : new URLSearchParams({
-    projectId: source.projectId,
-    environment: source.environment,
-    secretPath: source.secretPath,
-    viewSecretValue: "false",
-    expandSecretReferences: "false",
-    recursive: "false",
-    includePersonalOverrides: "false",
-    includeImports: "false",
-  });
-  const api = source.connection ? infisicalSecretApi(source.connection) : "/api/v4/secrets";
+  if (!source.connection) throw new InfisicalSyncError("missing_service_token");
+  const params = infisicalSecretParams(source.connection, source.secretPath);
+  const api = infisicalSecretApi();
   const response = await fetchBounded(`${baseUrl}${api}?${params}`, {
     headers: { authorization: `Bearer ${token}` },
   });
@@ -1003,19 +962,12 @@ async function fetchSecretRecord(
   source: SourceConfig,
   token: string,
   secretName: string,
-  options: { expandSecretReferences?: boolean } = {}
+  options: { expandSecretReferences?: boolean; ownScopeIdentity?: boolean } = {}
 ): Promise<SecretRecordRead> {
-  const params = source.connection?.mode === "service-tokens" ? infisicalSecretParams(source.connection, source.secretPath, true) : new URLSearchParams({
-    projectId: source.projectId,
-    environment: source.environment,
-    secretPath: source.secretPath,
-    type: "shared",
-    viewSecretValue: "true",
-    expandSecretReferences: String(options.expandSecretReferences ?? true),
-    includeImports: "false",
-  });
+  if (!source.connection) throw new InfisicalSyncError("missing_service_token");
+  const params = infisicalSecretParams(source.connection, source.secretPath, true);
   const response = await fetchBounded(
-    `${baseUrl}${source.connection ? infisicalSecretApi(source.connection) : "/api/v4/secrets"}/${encodeURIComponent(secretName)}?${params}`,
+    `${baseUrl}${infisicalSecretApi()}/${encodeURIComponent(secretName)}?${params}`,
     { headers: { authorization: `Bearer ${token}` } }
   );
   if (response.status === 404) {
@@ -1031,7 +983,10 @@ async function fetchSecretRecord(
   if (!isRecord(secret)) {
     throw new InfisicalSyncError("secret_invalid_response");
   }
-  if (source.connection?.mode === "service-tokens") {
+  // The bootstrap and bridge readers verify the scope identity themselves,
+  // against their own fixed coordinates; every other read uses the generic
+  // service-token scope check.
+  if (!options.ownScopeIdentity) {
     requireInfisicalSecretIdentity(source.connection, source.secretPath, secret);
     if (secret.secretKey !== secretName) throw new InfisicalSyncError("secret_scope_mismatch");
   }
@@ -1039,7 +994,9 @@ async function fetchSecretRecord(
   if (typeof value !== "string") {
     throw new InfisicalSyncError("secret_invalid_response");
   }
-  if (source.connection?.mode === "service-tokens") requireConcreteInfisicalValue(value);
+  // A caller that reads a scope without expanding references may legitimately
+  // see a reference-like value; every other read must be a concrete secret.
+  if (!options.ownScopeIdentity) requireConcreteInfisicalValue(value);
   if (Buffer.byteLength(value, "utf8") > MAX_SECRET_VALUE_BYTES) {
     throw new InfisicalSyncError("secret_too_large");
   }
@@ -1054,7 +1011,7 @@ async function fetchBootstrapSecretRecord(
   scopeErrorCode: string,
   options: { expandSecretReferences?: boolean } = {}
 ): Promise<SecretRecordRead> {
-  const record = await fetchSecretRecord(baseUrl, source, token, secretName, options);
+  const record = await fetchSecretRecord(baseUrl, source, token, secretName, { ...options, ownScopeIdentity: true });
   if (record.found) {
     if (!record.secret) {
       throw new InfisicalSyncError(scopeErrorCode);
@@ -1086,9 +1043,10 @@ async function createSecret(
   secretName: string,
   secretValue: string
 ): Promise<void> {
-  if (source.connection) token = await authorizeInfisical(source.connection, source.secretPath, "write", { baseUrl });
+  if (!source.connection) throw new InfisicalSyncError("missing_service_token");
+  token = await authorizeInfisical(source.connection, source.secretPath, "write", { baseUrl });
   const response = await fetchBounded(
-    `${baseUrl}${source.connection ? infisicalSecretApi(source.connection) : "/api/v4/secrets"}/${encodeURIComponent(secretName)}`,
+    `${baseUrl}${infisicalSecretApi()}/${encodeURIComponent(secretName)}`,
     {
       method: "POST",
       headers: {
@@ -1096,7 +1054,7 @@ async function createSecret(
         "content-type": "application/json",
       },
       body: JSON.stringify({
-        [source.connection?.mode === "service-tokens" ? "workspaceId" : "projectId"]: source.projectId,
+        workspaceId: source.projectId,
         environment: source.environment,
         secretPath: source.secretPath,
         type: "shared",
@@ -1186,10 +1144,8 @@ async function readSource(
     errors: new Map(names.map((name) => [name, source.configurationError!])), allSecretNames: new Set(),
     result: { source: source.source, configured: true, status: "error", available: 0, missing: 0, failed: names.length, errorCode: source.configurationError },
   };
-  const hasId = Boolean(source.clientId);
-  const hasSecret = Boolean(source.clientSecret);
-  const serviceTokens = source.connection?.mode === "service-tokens";
-  if (!hasId && !hasSecret && !serviceTokens) {
+  const connection = source.connection;
+  if (!connection) {
     return {
       source: source.source,
       authenticated: false,
@@ -1207,34 +1163,12 @@ async function readSource(
       },
     };
   }
-  if ((!hasId || !hasSecret) && !serviceTokens) {
-    return {
-      source: source.source,
-      authenticated: false,
-      values: new Map(),
-      missing: new Set(),
-      errors: new Map(names.map((name) => [name, "incomplete_credentials"])),
-      allSecretNames: new Set(),
-      result: {
-        source: source.source,
-        configured: false,
-        status: "incomplete",
-        available: 0,
-        missing: 0,
-        failed: names.length,
-        errorCode: "incomplete_credentials",
-      },
-    };
-  }
-
   const scopeNames = new Set<string>();
   const scopes: Array<{ source: SourceConfig; token: string; names: Set<string> }> = [];
   try {
-    let identityToken: string | undefined;
-    for (const path of source.connection?.readPaths ?? [source.secretPath]) {
+    for (const path of connection.readPaths) {
       const scoped = { ...source, secretPath: path };
-      const token = identityToken ?? await login(baseUrl, scoped);
-      if (!serviceTokens) identityToken = token;
+      const token = await login(baseUrl, scoped);
       const listed = await preflightSourceScope(baseUrl, scoped, token);
       for (const name of listed) {
         if (scopeNames.has(name) && names.includes(name)) throw new InfisicalSyncError("ambiguous_secret_folder");
@@ -1567,12 +1501,10 @@ async function fixedStBootstrapSource(): Promise<SourceConfig> {
   const stored = await loadInfisicalConnection("st");
   const disabled = isInfisicalConnectionDisabled("st");
   const connection = stored ?? (disabled ? null : infisicalConnectionFromEnv("st"));
-  if ((stored || connection?.mode === "service-tokens") && (connection!.projectId !== (cleanEnv(definition.projectIdEnv) ?? definition.defaultProjectId) || !connection!.readPaths.includes(DEFAULT_SECRET_PATH))) throw new InfisicalSyncError("bootstrap_scope_mismatch");
+  if (connection && (connection.projectId !== (cleanEnv(definition.projectIdEnv) ?? definition.defaultProjectId) || !connection.readPaths.includes(DEFAULT_SECRET_PATH))) throw new InfisicalSyncError("bootstrap_scope_mismatch");
   return {
     ...definition,
-    connection: stored ?? (connection?.mode === "service-tokens" ? connection : undefined),
-    clientId: connection?.clientId ?? (disabled ? undefined : cleanEnv(definition.clientIdEnv)),
-    clientSecret: connection?.clientSecret ?? (disabled ? undefined : cleanEnv(definition.clientSecretEnv)),
+    connection: connection ?? undefined,
     projectId: cleanEnv(definition.projectIdEnv) ?? definition.defaultProjectId,
     environment: DEFAULT_ENVIRONMENT,
     secretPath: DEFAULT_SECRET_PATH,
@@ -1611,12 +1543,12 @@ export async function bootstrapStGeminiCredentialToInfisical(): Promise<StGemini
   let createAttempted = false;
   try {
   const source = await fixedStBootstrapSource();
-  if ((!source.clientId || !source.clientSecret) && source.connection?.mode !== "service-tokens") {
+  if (!source.connection) {
     return auditStGeminiBootstrap({
       ...disabled,
       enabled: true,
       status: "unconfigured",
-      errorCode: "st_identity_unconfigured",
+      errorCode: "st_service_token_unconfigured",
     });
   }
 
@@ -1716,7 +1648,9 @@ export async function bootstrapStGeminiCredentialToInfisical(): Promise<StGemini
       attempted: createAttempted,
       status: "error",
       errorCode:
-        error instanceof InfisicalSyncError ? error.code : "bootstrap_failed",
+        error instanceof InfisicalSyncError || error instanceof InfisicalAuthError
+          ? error.code
+          : "bootstrap_failed",
     });
   }
 }
@@ -2184,12 +2118,8 @@ async function fixedStPrimarySource(): Promise<SourceConfig> {
   return {
     ...st,
     source: "st-primary",
-    clientIdEnv: ST_PRIMARY_CLIENT_ID_ENV,
-    clientSecretEnv: ST_PRIMARY_CLIENT_SECRET_ENV,
     pathEnv: "",
     connection: connection ?? undefined,
-    clientId: connection?.clientId ?? (isInfisicalConnectionDisabled("st-primary") ? undefined : cleanEnv(ST_PRIMARY_CLIENT_ID_ENV)),
-    clientSecret: connection?.clientSecret ?? (isInfisicalConnectionDisabled("st-primary") ? undefined : cleanEnv(ST_PRIMARY_CLIENT_SECRET_ENV)),
     projectId: cleanEnv(st.projectIdEnv) ?? st.defaultProjectId,
     environment: DEFAULT_ENVIRONMENT,
     secretPath: ST_PRIMARY_SECRET_PATH,
@@ -2697,9 +2627,9 @@ async function syncRootOnce(
 
   const sources = await configuredSources();
   result.configured = sources.some(
-    (source) => Boolean(source.configurationError || source.clientId && source.clientSecret || source.connection?.mode === "service-tokens")
+    (source) => Boolean(source.configurationError || source.connection)
   );
-  if (!sources.some((source) => source.configurationError || source.clientId || source.clientSecret || source.connection?.mode === "service-tokens")) {
+  if (!sources.some((source) => source.configurationError || source.connection)) {
     return result;
   }
 
@@ -2711,12 +2641,12 @@ async function syncRootOnce(
       error instanceof InfisicalSyncError ? error.code : "invalid_base_url";
     result.sources = sources.map((source) => ({
       source: source.source,
-      configured: Boolean(source.clientId && source.clientSecret),
-      status: source.clientId || source.clientSecret ? "error" : "unconfigured",
+      configured: Boolean(source.connection),
+      status: source.connection ? "error" : "unconfigured",
       available: 0,
       missing: 0,
       failed: 0,
-      ...(source.clientId || source.clientSecret ? { errorCode } : {}),
+      ...(source.connection ? { errorCode } : {}),
     }));
     result.failed = CREDENTIAL_MAPPINGS.length;
     return result;
@@ -2801,7 +2731,7 @@ async function syncOnce(
     if (index >= 0) root.sources[index] = failure; else root.sources.push(failure);
     return root;
   }
-  const configured = Boolean(source.clientId && source.clientSecret || source.connection?.mode === "service-tokens");
+  const configured = Boolean(source.connection);
   const sourceIndex = root.sources.findIndex((item) => item.source === "st-primary");
   const setSource = (value: InfisicalCredentialSyncSourceResult) => {
     if (sourceIndex >= 0) root.sources[sourceIndex] = value;
@@ -2809,7 +2739,7 @@ async function syncOnce(
   };
   root.enabled = true;
   root.configured ||= configured;
-  if (!source.clientId && !source.clientSecret && source.connection?.mode !== "service-tokens") {
+  if (!source.connection) {
     setSource({
       source: "st-primary",
       configured: false,
@@ -2824,11 +2754,11 @@ async function syncOnce(
     setSource({
       source: "st-primary",
       configured: false,
-      status: "incomplete",
+      status: "unconfigured",
       available: 0,
       missing: 0,
       failed: 2,
-      errorCode: "incomplete_credentials",
+      errorCode: "missing_service_token",
     });
     root.failed += 2;
     return root;

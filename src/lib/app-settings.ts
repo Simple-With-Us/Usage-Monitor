@@ -15,16 +15,16 @@
 //
 // Runtime contract (fleet-wide canonical pattern):
 //   - init()        loads every secret for the project+environment into an
-//                   in-memory cache at startup.  When a scoped service token
-//                   is present (INFISICAL_TOKEN, the Coolify bootstrap name,
-//                   resolved by scripts/lib/infisical-app-auth-env.mjs) it
-//                   runs in service-token mode instead: the token is the
+//                   in-memory cache at startup.  A scoped service token is
+//                   the only credential (INFISICAL_TOKEN, the Coolify
+//                   bootstrap name, resolved by
+//                   scripts/lib/infisical-app-auth-env.mjs): the token is the
 //                   loader's only credential, the 5-minute refresh and the
 //                   admin write-through run on it unchanged, and a 401
-//                   surfaces instead of triggering a re-login.  When
-//                   universal-auth credentials are absent (local dev, CI,
-//                   build) it stays in
-//                   env-fallback mode and reads process.env live — no network.
+//                   surfaces instead of triggering a re-login.  When no
+//                   service token is present (local dev, CI, build) it stays
+//                   in env-fallback mode and reads process.env live — no
+//                   network.
 //                   When credentials ARE present but the Infisical load fails,
 //                   it logs LOUDLY and stays in env-fallback mode: the
 //                   deploy-time env sync already carries Infisical values, so
@@ -286,15 +286,13 @@ export function resolveInfisicalEnvironment(
 }
 
 export interface AppSettingsCredentials {
-  clientId?: string;
-  clientSecret?: string;
   /**
    * Scoped Infisical service token (read + write on the usage-monitor
    * project, prod, path /).  The adapter resolves it from INFISICAL_TOKEN
    * (the Coolify bootstrap name for this app) or INFISICAL_UM_READ_TOKEN,
-   * and only for values in service-token form (`st.` prefix).  When it is
-   * present the loader runs in service-token mode and the universal-auth
-   * pair is not used, even if it is also present.
+   * and only for values in service-token form (`st.` prefix).  A scoped
+   * service token is the only credential; the retired machine identity is
+   * never read.
    */
   serviceToken?: string;
 }
@@ -302,12 +300,7 @@ export interface AppSettingsCredentials {
 export function resolveCredentials(
   env: NodeJS.ProcessEnv = process.env
 ): AppSettingsCredentials {
-  const auth = resolveUmInfisicalEnv(env);
-  return {
-    clientId: auth.clientId,
-    clientSecret: auth.clientSecret,
-    serviceToken: auth.serviceToken,
-  };
+  return { serviceToken: resolveUmInfisicalEnv(env).serviceToken };
 }
 
 const TRUE_VALUES = new Set(["true", "1", "yes", "on"]);
@@ -407,8 +400,6 @@ export class AppSettingsService {
    * env sync already carries Infisical values.
    */
   init(options?: {
-    clientId?: string;
-    clientSecret?: string;
     serviceToken?: string;
     environment?: string;
     refreshIntervalMs?: number;
@@ -422,8 +413,6 @@ export class AppSettingsService {
   }
 
   private async doInit(options: {
-    clientId?: string;
-    clientSecret?: string;
     serviceToken?: string;
     environment?: string;
     refreshIntervalMs?: number;
@@ -432,15 +421,11 @@ export class AppSettingsService {
   }): Promise<void> {
     const envCreds = resolveCredentials();
     const serviceToken = options.serviceToken ?? envCreds.serviceToken;
-    const clientId = options.clientId ?? envCreds.clientId;
-    const clientSecret = options.clientSecret ?? envCreds.clientSecret;
     const projectId = resolveInfisicalProjectId();
-    if (!serviceToken && (!clientId || !clientSecret)) {
+    if (!serviceToken) {
       console.warn(
-        "[app-settings] No Infisical credentials " +
-          "(INFISICAL_TOKEN service token, or the universal-auth pair " +
-          "INFISICAL_CLIENT_ID/INFISICAL_CLIENT_SECRET or " +
-          "INFISICAL_UM_CLIENT_ID/INFISICAL_UM_CLIENT_SECRET); " +
+        "[app-settings] No Infisical service token " +
+          "(INFISICAL_TOKEN or INFISICAL_UM_READ_TOKEN); " +
           "running in env-fallback mode. Tunable knobs read process.env. See INFISICAL.md."
       );
       return;
@@ -477,9 +462,7 @@ export class AppSettingsService {
         // alerting without ever receiving secret values.
         console.error(`[app-settings] background refresh hook: ${error.message}`);
       },
-      ...(serviceToken
-        ? { serviceToken }
-        : { clientId, clientSecret }),
+      serviceToken,
     };
     let client: InfisicalSettings | null = null;
     try {
@@ -504,7 +487,7 @@ export class AppSettingsService {
     console.info(
       `[app-settings] Loaded settings from Infisical (usage-monitor project, ` +
         `environment "${environment}", refresh every ${refreshIntervalMs} ms, ` +
-        `auth ${serviceToken ? "service-token" : "universal-auth"}).`
+        "auth service-token)."
     );
   }
 

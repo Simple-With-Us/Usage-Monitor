@@ -16,18 +16,20 @@ import { setupPrismaSqliteTestDb } from "./setup-test-db";
  * Scope-level behaviour of the provider credential sync: a scope listing that
  * is larger than the general Infisical body ceiling must still be readable,
  * and a mapping that failed must name itself (UM-1695).
+ *
+ * Every scope is read with a scoped service token; the retired machine
+ * identity is never used.
  */
 
 const ENCRYPTION_KEY = "57".repeat(32);
 
 interface ScopeFixture {
   source: "st" | "ct" | "shared" | "um";
-  clientIdEnv: string;
-  clientSecretEnv: string;
+  /** Scoped service token env var for this project. */
+  tokenEnv: string;
   projectIdEnv: string;
   pathEnv: string;
-  clientId: string;
-  clientSecret: string;
+  token: string;
   projectId: string;
   secretPath: string;
 }
@@ -35,45 +37,37 @@ interface ScopeFixture {
 const SCOPES: readonly ScopeFixture[] = [
   {
     source: "st",
-    clientIdEnv: "INFISICAL_ST_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_ST_CLIENT_SECRET",
+    tokenEnv: "INFISICAL_ST_READ_TOKEN",
     projectIdEnv: "INFISICAL_ST_PROJECT_ID",
     pathEnv: "INFISICAL_ST_SECRET_PATH",
-    clientId: "client-st",
-    clientSecret: "bootstrap-st",
+    token: "st.mock-st-token",
     projectId: "project-st",
     secretPath: "/",
   },
   {
     source: "ct",
-    clientIdEnv: "INFISICAL_CT_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_CT_CLIENT_SECRET",
+    tokenEnv: "INFISICAL_CT_READ_TOKEN",
     projectIdEnv: "INFISICAL_CT_PROJECT_ID",
     pathEnv: "INFISICAL_CT_SECRET_PATH",
-    clientId: "client-ct",
-    clientSecret: "bootstrap-ct",
+    token: "st.mock-ct-token",
     projectId: "project-ct",
     secretPath: "/",
   },
   {
     source: "shared",
-    clientIdEnv: "INFISICAL_SHARED_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_SHARED_CLIENT_SECRET",
+    tokenEnv: "INFISICAL_SHARED_READ_TOKEN",
     projectIdEnv: "INFISICAL_SHARED_PROJECT_ID",
     pathEnv: "INFISICAL_SHARED_SECRET_PATH",
-    clientId: "client-shared",
-    clientSecret: "bootstrap-shared",
+    token: "st.mock-shared-token",
     projectId: "project-shared",
     secretPath: "/",
   },
   {
     source: "um",
-    clientIdEnv: "INFISICAL_UM_CLIENT_ID",
-    clientSecretEnv: "INFISICAL_UM_CLIENT_SECRET",
+    tokenEnv: "INFISICAL_UM_READ_TOKEN",
     projectIdEnv: "INFISICAL_UM_PROJECT_ID",
     pathEnv: "INFISICAL_UM_SECRET_PATH",
-    clientId: "client-um",
-    clientSecret: "bootstrap-um",
+    token: "st.mock-um-token",
     projectId: "project-um",
     secretPath: "/",
   },
@@ -142,6 +136,7 @@ function installMock(
 ): void {
   const byProject = new Map<string, Record<string, string>>();
   for (const scope of SCOPES) byProject.set(scope.projectId, values[scope.source] ?? {});
+  const scopeByToken = new Map(SCOPES.map((scope) => [scope.token, scope]));
 
   vi.stubGlobal(
     "fetch",
@@ -149,25 +144,38 @@ function installMock(
       const url = new URL(
         typeof input === "string" || input instanceof URL ? input : input.url
       );
-      const method = (init?.method ?? "GET").toUpperCase();
-      if (url.pathname === "/api/v1/auth/universal-auth/login") {
-        return jsonResponse({ accessToken: "scope-token" });
+      if (url.pathname === "/api/v2/service-token") {
+        const bearer = new Headers(init?.headers).get("authorization")?.split(" ")[1] ?? "";
+        const scope = scopeByToken.get(bearer);
+        if (!scope) return jsonResponse({ error: "unauthorized" }, 401);
+        return jsonResponse({
+          workspace: scope.projectId,
+          permissions: ["read"],
+          scopes: [{ environment: "prod", secretPath: scope.secretPath }],
+          expiresAt: null,
+        });
       }
-      if (url.pathname === "/api/v4/secrets") {
-        const projectId = url.searchParams.get("projectId") ?? "";
-        const scope = SCOPES.find((item) => item.projectId === projectId);
+      if (url.pathname === "/api/v3/secrets/raw") {
+        const workspaceId = url.searchParams.get("workspaceId") ?? "";
+        const scope = SCOPES.find((item) => item.projectId === workspaceId);
         if (scope && scope.source === options.failingScope) {
           return jsonResponse({ error: "scope inaccessible" }, 500);
         }
-        const rows = byProject.get(projectId) ?? {};
+        const rows = byProject.get(workspaceId) ?? {};
         return jsonResponse({
-          secrets: Object.keys(rows).map((secretKey) => ({ secretKey })),
+          secrets: Object.keys(rows).map((secretKey) => ({
+            secretKey,
+            type: "shared",
+            workspace: workspaceId,
+            environment: "prod",
+            secretPath: "/",
+          })),
         });
       }
-      if (url.pathname.startsWith("/api/v4/secrets/")) {
-        const name = decodeURIComponent(url.pathname.slice("/api/v4/secrets/".length));
-        const projectId = url.searchParams.get("projectId") ?? "";
-        const rows = byProject.get(projectId) ?? {};
+      if (url.pathname.startsWith("/api/v3/secrets/raw/")) {
+        const name = decodeURIComponent(url.pathname.slice("/api/v3/secrets/raw/".length));
+        const workspaceId = url.searchParams.get("workspaceId") ?? "";
+        const rows = byProject.get(workspaceId) ?? {};
         const value = rows[name];
         if (value === undefined) {
           return jsonResponse({ error: "not found" }, 404);
@@ -177,13 +185,12 @@ function installMock(
             secretKey: name,
             secretValue: value,
             type: "shared",
-            workspace: projectId,
+            workspace: workspaceId,
             environment: "prod",
             secretPath: "/",
           },
         });
       }
-      void method;
       return jsonResponse({ error: "unexpected request" }, 404);
     })
   );
@@ -214,8 +221,7 @@ beforeEach(async () => {
   process.env.INFISICAL_PROVIDER_SYNC_ENABLED = "true";
   process.env.INFISICAL_ENV = "prod";
   for (const scope of SCOPES) {
-    process.env[scope.clientIdEnv] = scope.clientId;
-    process.env[scope.clientSecretEnv] = scope.clientSecret;
+    process.env[scope.tokenEnv] = scope.token;
     process.env[scope.projectIdEnv] = scope.projectId;
     process.env[scope.pathEnv] = scope.secretPath;
   }

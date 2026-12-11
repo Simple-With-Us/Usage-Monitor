@@ -6,6 +6,7 @@ import {
   appSettings,
   resolveInfisicalEnvironment,
 } from "@/lib/app-settings";
+import { configureInfisicalRuntimeSettings } from "@/lib/infisical-runtime-settings";
 import { _resetInfisicalEnvironmentWarningsForTests } from "@/lib/infisical-environment";
 
 interface RecordedCall {
@@ -14,6 +15,10 @@ interface RecordedCall {
   body?: unknown;
 }
 
+const ROUTED_PROJECT_ID = "synthetic-test-infisical-project-id";
+const READ_TOKEN = ["st", "synthetic", "read", "token"].join(".");
+const WRITE_TOKEN = ["st", "synthetic", "write", "token"].join(".");
+
 function jsonResponse(obj: unknown, status = 200): Response {
   return new Response(JSON.stringify(obj), {
     status,
@@ -21,9 +26,25 @@ function jsonResponse(obj: unknown, status = 200): Response {
   });
 }
 
-/** Build a mock fetch with canned login + raw-secrets responses. */
+/** The scoped service-token connection the runtime settings client reads with. */
+function routedConnection() {
+  return {
+    source: "um" as const,
+    projectId: ROUTED_PROJECT_ID,
+    mode: "service-tokens" as const,
+    secretPath: "/",
+    readPaths: ["/"],
+    writePaths: ["/"],
+    tokens: [
+      { id: "read", paths: ["/"], permissions: ["read" as const], token: READ_TOKEN },
+      { id: "write", paths: ["/"], permissions: ["write" as const], token: WRITE_TOKEN },
+    ],
+  };
+}
+
+/** Build a mock fetch with canned service-token metadata + raw-secrets responses. */
 function makeMockFetch(overrides?: {
-  loginStatus?: number;
+  metadataStatus?: number;
   rawSecrets?: Array<{ secretKey: string; secretValue: string }>;
   rawStatus?: number;
   patchStatus?: number;
@@ -42,11 +63,18 @@ function makeMockFetch(overrides?: {
     const call = { url: urlStr, method, body };
     calls.push(call);
     overrides?.onCall?.(call);
-    if (urlStr.includes("/universal-auth/login")) {
-      if ((overrides?.loginStatus ?? 200) !== 200) {
-        return jsonResponse({ error: "bad auth" }, overrides?.loginStatus);
+    if (urlStr.includes("/api/v2/service-token")) {
+      if ((overrides?.metadataStatus ?? 200) !== 200) {
+        return jsonResponse({ error: "bad token" }, overrides?.metadataStatus);
       }
-      return jsonResponse({ accessToken: "test-access-token", expiresIn: 1800 });
+      const bearer = new Headers(init?.headers).get("authorization")?.split(" ")[1] ?? "";
+      const write = bearer === WRITE_TOKEN;
+      return jsonResponse({
+        workspace: ROUTED_PROJECT_ID,
+        permissions: [write ? "write" : "read"],
+        scopes: [{ environment: "prod", secretPath: "/" }],
+        expiresAt: null,
+      });
     }
     if (urlStr.includes("/api/v3/secrets/raw/")) {
       // Single-secret write path (PATCH, then POST-on-404).
@@ -69,32 +97,18 @@ function makeMockFetch(overrides?: {
   return { fetchImpl, calls };
 }
 
-function testInfisicalClientId(): string {
-  const value = process.env.TEST_INFISICAL_CLIENT_ID?.trim();
-  if (!value) {
-    throw new Error("TEST_INFISICAL_CLIENT_ID must be set (see vitest.setup.ts)");
-  }
-  return value;
-}
-
-function testInfisicalClientSecret(): string {
-  const value = process.env.TEST_INFISICAL_CLIENT_SECRET?.trim();
-  if (!value) {
-    throw new Error(
-      "TEST_INFISICAL_CLIENT_SECRET must be set (see vitest.setup.ts)"
-    );
-  }
-  return value;
-}
-
-function infisicalInitBase(fetchImpl: typeof fetch) {
-  return {
-    clientId: testInfisicalClientId(),
-    clientSecret: testInfisicalClientSecret(),
-    environment: "prod" as const,
+/**
+ * Install the routed service-token settings client.  This is the production
+ * path: a scoped service token is the only credential.
+ */
+async function installRouted(
+  service: AppSettingsService,
+  fetchImpl: typeof fetch
+) {
+  await configureInfisicalRuntimeSettings(service, routedConnection(), async () => {}, {
     refreshIntervalMs: 0,
-    fetchImpl: fetchImpl as typeof fetch,
-  };
+    fetchImpl,
+  });
 }
 
 function clearInfisicalCredEnv() {
@@ -140,10 +154,9 @@ describe("resolveInfisicalEnvironment (prod only)", () => {
     }
   });
 
-  it("init asks Infisical for the prod environment when none is passed", async () => {
+  it("asks Infisical for the prod environment when none is passed", async () => {
     const { fetchImpl, calls } = makeMockFetch();
-    const { environment: _omitted, ...base } = infisicalInitBase(fetchImpl as typeof fetch);
-    await appSettings.init(base);
+    await installRouted(appSettings, fetchImpl as typeof fetch);
     const loads = calls.filter((c) => /\/api\/v3\/secrets\/raw/.test(c.url));
     expect(loads.length).toBeGreaterThan(0);
     for (const call of loads) {
@@ -153,36 +166,22 @@ describe("resolveInfisicalEnvironment (prod only)", () => {
 });
 
 describe("app-settings (Infisical SOT tunable knobs)", () => {
-  it("prefers the complete UM machine-identity pair over a complete generic pair", async () => {
+  it("authenticates with the scoped service token and never with a machine identity", async () => {
     const { fetchImpl, calls } = makeMockFetch();
-    const savedProjectId = process.env.INFISICAL_UM_PROJECT_ID;
-    process.env.INFISICAL_UM_PROJECT_ID = "mock-um-project-id";
-    process.env.INFISICAL_UM_CLIENT_ID = "um-client-id";
-    process.env.INFISICAL_UM_CLIENT_SECRET = "um-client-secret";
-    process.env.INFISICAL_CLIENT_ID = "generic-client-id";
-    process.env.INFISICAL_CLIENT_SECRET = "generic-client-secret";
+    await installRouted(appSettings, fetchImpl as typeof fetch);
 
-    try {
-      await appSettings.init({ fetchImpl: fetchImpl as typeof fetch, refreshIntervalMs: 0 });
-
-      const login = calls.find((call) => call.url.includes("/universal-auth/login"));
-      expect(login?.body).toMatchObject({ clientId: "um-client-id", clientSecret: "um-client-secret" });
-    } finally {
-      if (savedProjectId === undefined) delete process.env.INFISICAL_UM_PROJECT_ID;
-      else process.env.INFISICAL_UM_PROJECT_ID = savedProjectId;
-    }
+    expect(calls.some((call) => call.url.includes("universal-auth"))).toBe(false);
+    const metadata = calls.filter((call) => call.url.includes("/api/v2/service-token"));
+    expect(metadata.length).toBeGreaterThan(0);
   });
 
-  it("does not fall back to or mix generic credentials when a UM pair is partial", async () => {
+  it("stays in env-fallback mode when no service token is configured", async () => {
     const fetchImpl = vi.fn(async () => {
-      throw new Error("network must not be touched with an incomplete UM pair");
+      throw new Error("network must not be touched without a service token");
     });
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const savedProjectId = process.env.INFISICAL_UM_PROJECT_ID;
     process.env.INFISICAL_UM_PROJECT_ID = "mock-um-project-id";
-    process.env.INFISICAL_UM_CLIENT_ID = "um-client-id";
-    process.env.INFISICAL_CLIENT_ID = "generic-client-id";
-    process.env.INFISICAL_CLIENT_SECRET = "generic-client-secret";
 
     try {
       await appSettings.init({ fetchImpl: fetchImpl as typeof fetch, refreshIntervalMs: 0 });
@@ -196,23 +195,23 @@ describe("app-settings (Infisical SOT tunable knobs)", () => {
     }
   });
 
-  it("init loads the full secret set into the in-memory cache", async () => {
+  it("loads the full secret set into the in-memory cache", async () => {
     const { fetchImpl, calls } = makeMockFetch();
-    await appSettings.init(infisicalInitBase(fetchImpl as typeof fetch));
+    await installRouted(appSettings, fetchImpl as typeof fetch);
 
     expect(appSettings.isInfisicalMode).toBe(true);
     expect(appSettings.get("ADAPTER_HTTP_TIMEOUT_MS")).toBe("10000");
     expect(appSettings.get("ALERT_MIN_SEVERITY")).toBe("critical");
     expect(appSettings.has("USAGE_SCHEDULER_ENABLED")).toBe(true);
     expect(appSettings.getAll()["ADAPTER_HTTP_TIMEOUT_MS"]).toBe("10000");
-    // Login + one raw-secrets GET.
-    expect(calls.filter((c) => c.url.includes("/universal-auth/login"))).toHaveLength(1);
+    // Token metadata + one raw-secrets GET; never a universal-auth login.
+    expect(calls.filter((c) => c.url.includes("universal-auth"))).toHaveLength(0);
     expect(calls.filter((c) => c.url.includes("/secrets/raw"))).toHaveLength(1);
   });
 
   it("runtime reads make zero network calls after init", async () => {
     const { fetchImpl, calls } = makeMockFetch();
-    await appSettings.init(infisicalInitBase(fetchImpl as typeof fetch));
+    await installRouted(appSettings, fetchImpl as typeof fetch);
     const baseline = calls.length;
     expect(baseline).toBeGreaterThan(0);
 
@@ -241,7 +240,7 @@ describe("app-settings (Infisical SOT tunable knobs)", () => {
         }
       },
     });
-    await appSettings.init(infisicalInitBase(fetchImpl as typeof fetch));
+    await installRouted(appSettings, fetchImpl as typeof fetch);
 
     const normalized = await appSettings.set("ADAPTER_HTTP_TIMEOUT_MS", "20000");
     expect(normalized).toBe("20000");
@@ -251,11 +250,11 @@ describe("app-settings (Infisical SOT tunable knobs)", () => {
 
   it("failed write-through rejects and leaves the cache untouched", async () => {
     const { fetchImpl, calls } = makeMockFetch({ patchStatus: 500 });
-    await appSettings.init(infisicalInitBase(fetchImpl as typeof fetch));
+    await installRouted(appSettings, fetchImpl as typeof fetch);
 
     await expect(
       appSettings.set("ADAPTER_HTTP_TIMEOUT_MS", "20000")
-    ).rejects.toThrow(/write-through failed/);
+    ).rejects.toThrow(/save rejected/);
     expect(appSettings.get("ADAPTER_HTTP_TIMEOUT_MS")).toBe("10000");
     expect(calls.some((c) => c.method === "PATCH")).toBe(true);
   });
@@ -270,10 +269,7 @@ describe("app-settings (Infisical SOT tunable knobs)", () => {
       return fetchImpl(url, init);
     }) as typeof fetch;
 
-    await appSettings.init({
-      ...infisicalInitBase(flakyFetch),
-      fetchImpl: flakyFetch,
-    });
+    await installRouted(appSettings, flakyFetch);
     expect(appSettings.get("ADAPTER_HTTP_TIMEOUT_MS")).toBe("10000");
 
     failRaw = true;
@@ -283,7 +279,7 @@ describe("app-settings (Infisical SOT tunable knobs)", () => {
     expect(appSettings.isInfisicalMode).toBe(true);
   });
 
-  it("init without a project id stays in env-fallback mode with zero network calls", async () => {
+  it("stays in env-fallback mode with zero network calls when no project id is set", async () => {
     const fetchImpl = vi.fn(async () => {
       throw new Error("network must not be touched without a project id");
     });
@@ -291,15 +287,13 @@ describe("app-settings (Infisical SOT tunable knobs)", () => {
     delete process.env.INFISICAL_UM_PROJECT_ID;
     delete process.env.INFISICAL_PROJECT_ID;
     delete process.env.INFISICAL_APP_PROJECT_ID;
-    process.env.INFISICAL_CLIENT_ID = testInfisicalClientId();
-    process.env.INFISICAL_CLIENT_SECRET = testInfisicalClientSecret();
+    process.env.INFISICAL_TOKEN = READ_TOKEN;
 
     await appSettings.init({ fetchImpl: fetchImpl as typeof fetch });
     expect(appSettings.isInfisicalMode).toBe(false);
     expect(fetchImpl).not.toHaveBeenCalled();
 
-    delete process.env.INFISICAL_CLIENT_ID;
-    delete process.env.INFISICAL_CLIENT_SECRET;
+    delete process.env.INFISICAL_TOKEN;
     if (savedProjectId !== undefined) {
       process.env.INFISICAL_UM_PROJECT_ID = savedProjectId;
     }
@@ -320,19 +314,14 @@ describe("app-settings (Infisical SOT tunable knobs)", () => {
     delete process.env.ADAPTER_HTTP_TIMEOUT_MS;
   });
 
-  it("init degrades to env-fallback mode (loudly) when the Infisical load fails", async () => {
-    const { fetchImpl } = makeMockFetch({ loginStatus: 401 });
+  it("degrades to env-fallback mode (loudly) when the Infisical load fails", async () => {
+    const { fetchImpl } = makeMockFetch({ metadataStatus: 401 });
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
     process.env.ALERT_MIN_SEVERITY = "info";
 
-    await appSettings.init({
-      ...infisicalInitBase(fetchImpl as typeof fetch),
-      fetchImpl: fetchImpl as typeof fetch,
-    });
-
+    await expect(installRouted(appSettings, fetchImpl as typeof fetch)).rejects.toThrow();
     expect(appSettings.isInfisicalMode).toBe(false);
     expect(appSettings.get("ALERT_MIN_SEVERITY")).toBe("info");
-    expect(consoleError).toHaveBeenCalled();
     consoleError.mockRestore();
     delete process.env.ALERT_MIN_SEVERITY;
   });
@@ -404,7 +393,7 @@ describe("app-settings (Infisical SOT tunable knobs)", () => {
         { secretKey: "DATABASE_URL", secretValue: "file:not-real.db" },
       ],
     });
-    await appSettings.init(infisicalInitBase(fetchImpl as typeof fetch));
+    await installRouted(appSettings, fetchImpl as typeof fetch);
 
     expect(appSettings.isInfisicalMode).toBe(true);
     const all = appSettings.getAll();
@@ -422,7 +411,7 @@ describe("app-settings (Infisical SOT tunable knobs)", () => {
         { secretKey: "ADAPTER_HTTP_TIMEOUT_MS", secretValue: "10000" },
       ],
     });
-    await appSettings.init(infisicalInitBase(fetchImpl as typeof fetch));
+    await installRouted(appSettings, fetchImpl as typeof fetch);
 
     expect(appSettings.isInfisicalMode).toBe(true);
     process.env.ADAPTER_PROVIDER_TIMEOUT_MS = "45000";
@@ -447,7 +436,7 @@ describe("app-settings (Infisical SOT tunable knobs)", () => {
         { secretKey: "ADAPTER_HTTP_TIMEOUT_MS", secretValue: "" },
       ],
     });
-    await appSettings.init(infisicalInitBase(fetchImpl as typeof fetch));
+    await installRouted(appSettings, fetchImpl as typeof fetch);
 
     expect(appSettings.isInfisicalMode).toBe(true);
     process.env.ADAPTER_HTTP_TIMEOUT_MS = "45000";

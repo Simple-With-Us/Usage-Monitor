@@ -1,11 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const disabledSources = vi.hoisted(() => new Set<string>());
 
-// The probe reaches upstream only through `requestJson`, which wraps this
-// module's `fetchJson`.  Mocking it here keeps the suite entirely offline.
-vi.mock("@/lib/adapters/helpers", () => ({
-  fetchJson: vi.fn(),
-}));
+// The probe reaches upstream through the scoped service-token client, which
+// uses the global fetch.  Mocking that here keeps the suite entirely offline.
 vi.mock("@/lib/infisical-connections", async (original) => ({
   ...await original<typeof import("@/lib/infisical-connections")>(),
   loadInfisicalConnection: vi.fn(async () => null),
@@ -17,60 +14,75 @@ vi.mock("@/lib/infisical-connections", async (original) => ({
   }),
 }));
 
-import { fetchJson } from "@/lib/adapters/helpers";
 import { SECRETS_PROBES } from "../platform-status/probes/secrets";
 
-const fetchJsonMock = vi.mocked(fetchJson);
+const SCOPES = ["st", "ct", "shared", "um"] as const;
+type Scope = (typeof SCOPES)[number];
+
+/** Synthetic scoped service tokens, assembled so a secret scanner stays quiet. */
+const TOKENS: Record<Scope, string> = {
+  st: ["st", "mock", "st", "token"].join("."),
+  ct: ["st", "mock", "ct", "token"].join("."),
+  shared: ["st", "mock", "shared", "token"].join("."),
+  um: ["st", "mock", "um", "token"].join("."),
+};
 
 const INFISICAL_ENV_VARS = [
   "INFISICAL_BASE_URL",
   "INFISICAL_ENV",
-  "INFISICAL_AUTOMATION_CLIENT_ID",
-  "INFISICAL_AUTOMATION_CLIENT_SECRET",
-  "INFISICAL_ST_CLIENT_ID",
-  "INFISICAL_ST_CLIENT_SECRET",
   "INFISICAL_ST_PROJECT_ID",
   "INFISICAL_ST_SECRET_PATH",
-  "INFISICAL_CT_CLIENT_ID",
-  "INFISICAL_CT_CLIENT_SECRET",
   "INFISICAL_CT_PROJECT_ID",
   "INFISICAL_CT_SECRET_PATH",
-  "INFISICAL_SHARED_CLIENT_ID",
-  "INFISICAL_SHARED_CLIENT_SECRET",
   "INFISICAL_SHARED_PROJECT_ID",
   "INFISICAL_SHARED_SECRET_PATH",
-  "INFISICAL_UM_CLIENT_ID",
-  "INFISICAL_UM_CLIENT_SECRET",
   "INFISICAL_UM_PROJECT_ID",
   "INFISICAL_UM_SECRET_PATH",
+  "INFISICAL_UM_READ_TOKEN",
+  "INFISICAL_TOKEN",
 ] as const;
 
-const CLIENT_SECRET = "st.machine-identity.client-secret-value";
-const ACCESS_TOKEN = "infisical-access-token-value";
-
-function response(status: number, data: unknown) {
-  return {
-    ok: status >= 200 && status < 300,
+function jsonResponse(status: number, body: unknown) {
+  return new Response(JSON.stringify(body), {
     status,
-    data,
-    headers: new Headers({ "content-type": "application/json" }),
+    headers: { "content-type": "application/json" },
+  });
+}
+
+/** The service-token metadata endpoint: permissions and folders, never values. */
+function metadataFor(scope: Scope) {
+  const secretPath = process.env[`INFISICAL_${scope.toUpperCase()}_SECRET_PATH`]?.trim() || "/";
+  return {
+    workspace: `mock-${scope}-project-id`,
+    permissions: ["read"],
+    scopes: [{ environment: "prod", secretPath }],
+    expiresAt: null,
   };
 }
 
-/** A realistic v4 list payload — names only, never values. */
-function secretList(count: number, prefix = "SECRET") {
-  return {
-    secrets: Array.from({ length: count }, (_, index) => ({
-      id: `secret-${index}`,
-      secretKey: `${prefix}_${index}`,
-      version: 3,
-      type: "shared",
-      workspace: "mock-um-project-id",
-      environment: "prod",
-      secretPath: "/",
-    })),
-    imports: [],
-  };
+interface MockOptions {
+  /** Scopes whose token is rejected with HTTP 401. */
+  rejected?: Scope[];
+  /** Every request answers with this status instead of the metadata payload. */
+  status?: number;
+}
+
+function installMock(options: MockOptions = {}) {
+  const requestedUrls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+      requestedUrls.push(url.pathname);
+      if (options.status) return jsonResponse(options.status, { error: "upstream failure" });
+      const bearer = new Headers(init?.headers).get("authorization")?.split(" ")[1] ?? "";
+      const scope = SCOPES.find((entry) => TOKENS[entry] === bearer);
+      if (!scope) return jsonResponse(401, { error: "unauthorized" });
+      if (options.rejected?.includes(scope)) return jsonResponse(401, { statusCode: 401, message: "Unauthorized" });
+      return jsonResponse(200, metadataFor(scope));
+    })
+  );
+  return { requestedUrls };
 }
 
 const infisical = SECRETS_PROBES.find((entry) => entry.id === "infisical")!;
@@ -80,17 +92,15 @@ describe("platform-status secrets probes", () => {
     vi.unstubAllEnvs();
     disabledSources.clear();
     for (const name of INFISICAL_ENV_VARS) vi.stubEnv(name, "");
-    for (const source of ["ST", "CT", "SHARED", "UM"]) vi.stubEnv(`INFISICAL_${source}_PROJECT_ID`, `mock-${source.toLowerCase()}-project-id`);
-    for (const source of ["ST", "CT", "SHARED", "UM"]) for (const suffix of ["READ_TOKEN", "WRITE_TOKEN"]) vi.stubEnv(`INFISICAL_${source}_${suffix}`, "");
-    fetchJsonMock.mockReset();
-    fetchJsonMock.mockImplementation(async () => {
-      throw new Error("unexpected upstream call");
-    });
+    for (const scope of SCOPES) {
+      vi.stubEnv(`INFISICAL_${scope.toUpperCase()}_PROJECT_ID`, `mock-${scope}-project-id`);
+      vi.stubEnv(`INFISICAL_${scope.toUpperCase()}_READ_TOKEN`, TOKENS[scope]);
+    }
   });
 
   afterEach(() => {
     vi.unstubAllEnvs();
-    fetchJsonMock.mockReset();
+    vi.unstubAllGlobals();
   });
 
   it("exposes exactly the Infisical probe in the secrets category", () => {
@@ -100,198 +110,69 @@ describe("platform-status secrets probes", () => {
     expect(infisical.requiredEnv).toEqual([]);
   });
 
-  it("reports unconfigured, without any request, when no machine identity is set", async () => {
+  it("reports unconfigured, without any request, when no service token is set", async () => {
+    for (const scope of SCOPES) vi.stubEnv(`INFISICAL_${scope.toUpperCase()}_READ_TOKEN`, "");
+    vi.stubEnv("INFISICAL_UM_READ_TOKEN", "");
+    vi.stubEnv("INFISICAL_TOKEN", "");
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => { calls.push(String(input)); throw new Error("unexpected upstream call"); }));
     expect(infisical.isConfigured()).toBe(false);
-    expect(fetchJsonMock).not.toHaveBeenCalled();
+    expect(await infisical.probe()).toEqual({ state: "unconfigured", headline: null, metrics: [] });
+    expect(calls).toEqual([]);
   });
 
-  it("does not borrow the automation pair for any project scope", () => {
-    vi.stubEnv("INFISICAL_AUTOMATION_CLIENT_ID", "automation-client-id");
-    vi.stubEnv("INFISICAL_AUTOMATION_CLIENT_SECRET", CLIENT_SECRET);
-    expect(infisical.isConfigured()).toBe(false);
-  });
-
-  it("ignores a half-configured identity for the purpose of being configured", () => {
-    vi.stubEnv("INFISICAL_ST_CLIENT_ID", "st-client-id");
-    expect(infisical.isConfigured()).toBe(false);
-  });
-  it.each(["UM", "CT"])("reports intentionally disabled %s ambient MI pairs, partial pairs and tokens as unconfigured", async (source) => {
-    disabledSources.add(source.toLowerCase());
-    vi.stubEnv(`INFISICAL_${source}_CLIENT_ID`, "disabled-client");
-    vi.stubEnv(`INFISICAL_${source}_CLIENT_SECRET`, CLIENT_SECRET);
-    for (const [secret, token] of [[CLIENT_SECRET, ""], ["", ""], ["", "st.disabled-read"]]) {
-      vi.stubEnv(`INFISICAL_${source}_CLIENT_SECRET`, secret);
-      vi.stubEnv(`INFISICAL_${source}_READ_TOKEN`, token);
-      expect(infisical.isConfigured()).toBe(false);
-      expect(await infisical.probe()).toEqual({ state: "unconfigured", headline: null, metrics: [] });
-    }
-    expect(fetchJsonMock).not.toHaveBeenCalled();
-  });
-  it("keeps genuine incomplete credentials degraded while excluding a disabled sibling", async () => {
-    disabledSources.add("ct");
-    vi.stubEnv("INFISICAL_CT_CLIENT_ID", "disabled-half");
-    vi.stubEnv("INFISICAL_UM_CLIENT_ID", "real-incomplete-half");
-    expect(await infisical.probe()).toMatchObject({ state: "degraded", error: "incomplete_credentials" });
-    expect(fetchJsonMock).not.toHaveBeenCalled();
-  });
-  it("does not count a disabled partial sibling against a healthy connection", async () => {
-    disabledSources.add("ct"); vi.stubEnv("INFISICAL_CT_CLIENT_ID", "disabled-half");
-    vi.stubEnv("INFISICAL_UM_CLIENT_ID", "um-client-id"); vi.stubEnv("INFISICAL_UM_CLIENT_SECRET", CLIENT_SECRET);
-    fetchJsonMock.mockImplementation(async (url: string) => url.includes("/login") ? response(200, { accessToken: ACCESS_TOKEN }) : response(200, secretList(4)));
-    const result = await infisical.probe();
-    expect(result.state).toBe("healthy"); expect(result.error).toBeUndefined();
-    expect(result.metrics.some((entry) => entry.label === "Incomplete Identities")).toBe(false);
-    expect(fetchJsonMock).toHaveBeenCalledTimes(2);
-  });
-
-  it("reports healthy with the visible secret count for each authenticated scope", async () => {
-    vi.stubEnv("INFISICAL_UM_CLIENT_ID", "um-client-id");
-    vi.stubEnv("INFISICAL_UM_CLIENT_SECRET", CLIENT_SECRET);
-    vi.stubEnv("INFISICAL_UM_PROJECT_ID", "mock-um-project-id");
-    expect(infisical.isConfigured()).toBe(true);
-
-    const requestedUrls: string[] = [];
-    fetchJsonMock.mockImplementation(async (url: string) => {
-      requestedUrls.push(url);
-      if (url.includes("/api/v1/auth/universal-auth/login")) {
-        return response(200, {
-          accessToken: ACCESS_TOKEN,
-          expiresIn: 7200,
-          tokenType: "Bearer",
-        });
-      }
-      return response(200, secretList(12));
-    });
+  it("reports healthy once every configured scope verifies", async () => {
+    const { requestedUrls } = installMock();
 
     const result = await infisical.probe();
 
     expect(result.state).toBe("healthy");
     expect(result.error).toBeUndefined();
-    expect(result.headline).toBe(
-      "1 machine identity authenticated.  12 secrets visible in prod."
-    );
-    // Fleet copy rule: two spaces between sentences in human-readable prose.
-    expect(result.headline).toContain(".  ");
+    expect(result.headline).toBe("4 connections verified for prod.");
     expect(result.metrics).toEqual([
-      { label: "Usage-Monitor", value: "12 secrets" },
+      { label: "SocraticTrade.com", value: "Scope verified" },
+      { label: "Congress.Trade", value: "Scope verified" },
+      { label: "Shared", value: "Scope verified" },
+      { label: "Usage-Monitor", value: "Scope verified" },
       { label: "Environment", value: "prod" },
     ]);
-
-    // Login, then list — and the list must never ask for secret values.
-    expect(requestedUrls).toHaveLength(2);
-    expect(requestedUrls[0]).toBe(
-      "https://app.infisical.com/api/v1/auth/universal-auth/login"
-    );
-    expect(requestedUrls[1]).toContain("/api/v4/secrets?");
-    expect(requestedUrls[1]).toContain("viewSecretValue=false");
-    expect(requestedUrls[1]).toContain(
-      "projectId=mock-um-project-id"
-    );
-
-    // No credential or token material may reach the rendered card.
+    // Only the token metadata endpoint is ever touched; no universal auth.
+    expect(requestedUrls.every((path) => path === "/api/v2/service-token")).toBe(true);
+    expect(requestedUrls.some((path) => path.includes("universal-auth"))).toBe(false);
     const rendered = JSON.stringify(result);
-    expect(rendered).not.toContain(CLIENT_SECRET);
-    expect(rendered).not.toContain(ACCESS_TOKEN);
-    expect(rendered).not.toContain("um-client-id");
+    for (const token of Object.values(TOKENS)) expect(rendered).not.toContain(token);
   });
 
-  it("ignores a non-prod INFISICAL_ENV and flags a half-configured sibling identity", async () => {
-    vi.stubEnv("INFISICAL_UM_CLIENT_ID", "um-client-id");
-    vi.stubEnv("INFISICAL_UM_CLIENT_SECRET", CLIENT_SECRET);
-    vi.stubEnv("INFISICAL_ST_CLIENT_ID", "st-client-id-without-a-secret");
-    vi.stubEnv("INFISICAL_ENV", "staging");
-
-    fetchJsonMock.mockImplementation(async (url: string) =>
-      url.includes("/login")
-        ? response(200, { accessToken: ACCESS_TOKEN })
-        : response(200, secretList(4))
-    );
+  it("degrades and names the scope when one token is rejected among working ones", async () => {
+    installMock({ rejected: ["st"] });
 
     const result = await infisical.probe();
 
     expect(result.state).toBe("degraded");
-    expect(result.error).toBe("incomplete_credentials");
+    expect(result.error).toBe("token_rejected");
     expect(result.headline).toBe(
-      "Authenticated.  Half a credential pair is set for 1 identity."
+      "3 of 4 connections verified.  The SocraticTrade.com connection could not be verified, so that scope's credential sync is stalled."
     );
-    expect(result.metrics).toEqual([
-      { label: "Usage-Monitor", value: "4 secrets" },
-      {
-        label: "Incomplete Identities",
-        value: "1 identity",
-        hint: "client id and secret must both be set",
-      },
-      { label: "Environment", value: "prod" },
-    ]);
+    expect(result.metrics).toContainEqual({ label: "SocraticTrade.com", value: "Rejected", hint: "HTTP 401" });
   });
 
-  it("degrades and names the scope when ONE identity is rejected among working ones", async () => {
-    // Regression for the live production incident: the stored Socratic Trade
-    // client secret was stale while CT, Shared and Automation all worked, and
-    // this card claimed Infisical had "rejected the machine identity
-    // credentials" wholesale.  One dead identity must not erase three live
-    // ones — the operator needs to know exactly which secret to rotate.
-    vi.stubEnv("INFISICAL_UM_CLIENT_ID", "um-client-id");
-    vi.stubEnv("INFISICAL_UM_CLIENT_SECRET", CLIENT_SECRET);
-    vi.stubEnv("INFISICAL_ST_CLIENT_ID", "st-client-id");
-    vi.stubEnv("INFISICAL_ST_CLIENT_SECRET", "st-stale-secret");
-    vi.stubEnv("INFISICAL_ST_PROJECT_ID", "39d93bb7-76f9-498c-8b50-a7def52e072f");
-
-    fetchJsonMock.mockImplementation(async (url: string, init?: RequestInit) => {
-      if (url.includes("/api/v1/auth/universal-auth/login")) {
-        const body = String(init?.body ?? "");
-        return body.includes("st-client-id")
-          ? response(401, { statusCode: 401, message: "Unauthorized" })
-          : response(200, { accessToken: ACCESS_TOKEN });
-      }
-      return response(200, secretList(12));
-    });
-
-    const result = await infisical.probe();
-
-    expect(result.state).toBe("degraded");
-    expect(result.error).toBe("identity_rejected");
-    expect(result.headline).toBe(
-      "1 of 2 machine identities authenticated.  The stored client secret for SocraticTrade.com was rejected, so that scope's credential sync is stalled."
-    );
-    expect(result.headline).toContain(".  ");
-    expect(result.metrics).toEqual([
-      { label: "Usage-Monitor", value: "12 secrets" },
-      { label: "SocraticTrade.com", value: "Rejected", hint: "HTTP 401" },
-    ]);
-
-    const rendered = JSON.stringify(result);
-    expect(rendered).not.toContain("st-stale-secret");
-    expect(rendered).not.toContain(CLIENT_SECRET);
-  });
-
-  it("renders unavailable when the machine identity is rejected", async () => {
-    vi.stubEnv("INFISICAL_UM_CLIENT_ID", "um-client-id");
-    vi.stubEnv("INFISICAL_UM_CLIENT_SECRET", CLIENT_SECRET);
-
-    fetchJsonMock.mockResolvedValue(
-      response(401, { statusCode: 401, message: "Unauthorized", error: "Unauthorized" })
-    );
+  it("renders unavailable when the only scope's token is rejected", async () => {
+    for (const scope of SCOPES) if (scope !== "um") vi.stubEnv(`INFISICAL_${scope.toUpperCase()}_READ_TOKEN`, "");
+    installMock({ rejected: ["um"] });
 
     const result = await infisical.probe();
 
     expect(result.state).toBe("unavailable");
     expect(result.error).toBe("unauthorized");
     expect(result.headline).toBe(
-      "Infisical rejected the machine identity credentials.  Provider credential sync cannot refresh secrets."
+      "Infisical rejected the service token.  Provider credential sync cannot refresh secrets."
     );
     expect(result.metrics).toEqual([]);
   });
 
   it("renders degraded on a server-side upstream failure", async () => {
-    vi.stubEnv("INFISICAL_UM_CLIENT_ID", "um-client-id");
-    vi.stubEnv("INFISICAL_UM_CLIENT_SECRET", CLIENT_SECRET);
-
-    fetchJsonMock.mockImplementation(async (url: string) =>
-      url.includes("/login")
-        ? response(200, { accessToken: ACCESS_TOKEN })
-        : response(503, { message: "Service Unavailable" })
-    );
+    for (const scope of SCOPES) if (scope !== "um") vi.stubEnv(`INFISICAL_${scope.toUpperCase()}_READ_TOKEN`, "");
+    installMock({ status: 503 });
 
     const result = await infisical.probe();
 
@@ -303,10 +184,8 @@ describe("platform-status secrets probes", () => {
   });
 
   it("renders unreachable when the request never completes", async () => {
-    vi.stubEnv("INFISICAL_UM_CLIENT_ID", "um-client-id");
-    vi.stubEnv("INFISICAL_UM_CLIENT_SECRET", CLIENT_SECRET);
-
-    fetchJsonMock.mockRejectedValue(new Error("Request to https://app.infisical.com failed"));
+    for (const scope of SCOPES) if (scope !== "um") vi.stubEnv(`INFISICAL_${scope.toUpperCase()}_READ_TOKEN`, "");
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new Error("Request to https://app.infisical.com failed"); }));
 
     const result = await infisical.probe();
 
@@ -317,35 +196,44 @@ describe("platform-status secrets probes", () => {
     );
   });
 
-  it("flags a scope that authenticates but shows no secrets", async () => {
-    vi.stubEnv("INFISICAL_UM_CLIENT_ID", "um-client-id");
-    vi.stubEnv("INFISICAL_UM_CLIENT_SECRET", CLIENT_SECRET);
-
-    fetchJsonMock.mockImplementation(async (url: string) =>
-      url.includes("/login")
-        ? response(200, { accessToken: ACCESS_TOKEN })
-        : response(200, secretList(0))
-    );
-
-    const result = await infisical.probe();
-
-    expect(result.state).toBe("degraded");
-    expect(result.error).toBe("no_secrets_visible");
-    expect(result.headline).toBe(
-      "No secrets are visible in 1 project.  Provider credential sync has nothing to read there."
-    );
-    expect(result.metrics[0]).toEqual({ label: "Usage-Monitor", value: "0 secrets" });
-  });
-
   it("refuses a base URL that is not an allowed Infisical host", async () => {
-    vi.stubEnv("INFISICAL_UM_CLIENT_ID", "um-client-id");
-    vi.stubEnv("INFISICAL_UM_CLIENT_SECRET", CLIENT_SECRET);
     vi.stubEnv("INFISICAL_BASE_URL", "https://infisical.attacker.example");
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => { calls.push(String(input)); throw new Error("unexpected upstream call"); }));
 
     const result = await infisical.probe();
 
     expect(result.state).toBe("degraded");
     expect(result.error).toBe("invalid_base_url");
-    expect(fetchJsonMock).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+  });
+
+  it("reports a stored connection that still uses the retired mode", async () => {
+    const { InfisicalAuthError } = await import("../infisical-auth");
+    const connections = await import("../infisical-connections");
+    const mocked = vi.mocked(connections.resolveInfisicalConnection);
+    const original = mocked.getMockImplementation();
+    mocked.mockRejectedValue(new InfisicalAuthError("machine_identity_retired"));
+
+    try {
+      const result = await infisical.probe();
+
+      expect(result.state).toBe("degraded");
+      expect(result.error).toBe("machine_identity_retired");
+      expect(result.headline).toContain("retired machine identity");
+    } finally {
+      mocked.mockImplementation(original!);
+    }
+  });
+
+  it("does not count a disabled scope", async () => {
+    disabledSources.add("ct");
+    installMock();
+
+    const result = await infisical.probe();
+
+    expect(result.state).toBe("healthy");
+    expect(result.metrics.some((entry) => entry.label === "Congress.Trade")).toBe(false);
+    expect(result.metrics.filter((entry) => entry.value === "Scope verified")).toHaveLength(3);
   });
 });
