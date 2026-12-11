@@ -797,28 +797,16 @@ interface AnalyticsTokenRow {
 }
 
 // --- Raw event scans and isolated aggregates --------------------------------
-// Prisma 7 uses the synchronous better-sqlite3 adapter on the Node main
-// thread.  The raw token-detail scan below stays in bounded keyset pages; the
-// larger summary, daily, derived-metadata, and MTD aggregates run in a
-// short-lived read-only child so SQLite work does not block HTTP or scheduler
-// health checks.
-const RAW_EVENT_SCAN_CHUNK_ROWS = 2_000;
-
-function yieldEventLoopTurn(): Promise<void> {
-  return new Promise((resolve) => setImmediate(resolve));
-}
+// Prisma 7 drives SQLite synchronously on the Node main thread, so every
+// in-process query blocks HTTP requests and the scheduler for as long as it
+// runs.  All of the large reads therefore run in a short-lived read-only
+// child process: the summary, daily, derived-metadata, MTD and seat-token
+// aggregates.  The parent only ever receives grouped rows, so a month of raw
+// events never crosses the event loop.
 
 interface RawEventScanCursor {
   occurredAt: Date;
   id: string;
-}
-
-function rawEventScanStartClause(since: Date, cursor: RawEventScanCursor | null): Prisma.Sql {
-  if (!cursor) return Prisma.sql`"occurredAt" >= ${since}`;
-  // The cursor already bounds the window after its first page.  Repeating
-  // the earlier date bound makes SQLite rescan that prefix on every page
-  // instead of seeking directly into the (occurredAt, id) covering index.
-  return Prisma.sql`("occurredAt", "id") > (${cursor.occurredAt}, ${cursor.id})`;
 }
 
 function rawEventScanCursorFromRow(row: {
@@ -860,75 +848,35 @@ async function loadAnalyticsTokenRows(
   since: Date,
   until: Date
 ): Promise<AnalyticsTokenRow[]> {
-  if (typeof prisma.$queryRaw !== "function") return [];
   try {
-    const totals = new Map<string, AnalyticsTokenRow>();
-    let cursor: RawEventScanCursor | null = null;
-    for (;;) {
-      const rows = await prisma.$queryRaw<
-        Array<{
-          id: string;
-          occurredAt: Date | string;
-          sourceApp: string;
-          provider: string;
-          service: string | null;
-          keyRef: string | null;
-          label: string | null;
-          quantity: unknown;
-        }>
-      >(Prisma.sql`
-        SELECT
-          "id",
-          "occurredAt",
-          "sourceApp",
-          "provider",
-          "service",
-          "keyRef",
-          "label",
-          "quantity"
-        FROM "ExternalUsageEvent"
-        WHERE ${rawEventScanStartClause(since, cursor)}
-          AND "occurredAt" <= ${until}
-          AND "metricType" = 'usage'
-          AND "unit" = 'token'
-          AND "sourceApp" IN (${Prisma.join(DERIVED_ANALYTICS_TOKEN_SOURCE_APPS)})
-        ORDER BY "occurredAt" ASC, "id" ASC
-        LIMIT ${RAW_EVENT_SCAN_CHUNK_ROWS}
-      `);
-      if (!Array.isArray(rows) || rows.length === 0) break;
-      for (const row of rows) {
-        if (
-          typeof row?.sourceApp !== "string" ||
-          typeof row.provider !== "string"
-        ) {
-          continue;
-        }
-        const key = JSON.stringify([
-          row.sourceApp,
-          row.provider,
-          row.service,
-          row.keyRef,
-          row.label,
-        ]);
-        const existing = totals.get(key);
-        if (existing) {
-          existing.quantity += Number(row.quantity ?? 0);
-        } else {
-          totals.set(key, {
-            sourceApp: row.sourceApp,
-            provider: row.provider,
-            service: row.service,
-            keyRef: row.keyRef,
-            label: row.label,
-            quantity: Number(row.quantity ?? 0),
-          });
-        }
+    const rows = await querySqliteUsageAggregate<
+      Array<{
+        sourceApp: string;
+        provider: string;
+        service: string | null;
+        keyRef: string | null;
+        label: string | null;
+        quantity: number | null;
+      }>
+    >("analytics-tokens", since, until);
+    const totals: AnalyticsTokenRow[] = [];
+    for (const row of rows) {
+      if (
+        typeof row?.sourceApp !== "string" ||
+        typeof row.provider !== "string"
+      ) {
+        continue;
       }
-      if (rows.length < RAW_EVENT_SCAN_CHUNK_ROWS) break;
-      cursor = rawEventScanCursorFromRow(rows[rows.length - 1]);
-      await yieldEventLoopTurn();
+      totals.push({
+        sourceApp: row.sourceApp,
+        provider: row.provider,
+        service: row.service ?? null,
+        keyRef: row.keyRef ?? null,
+        label: row.label ?? null,
+        quantity: Number(row.quantity ?? 0),
+      });
     }
-    return Array.from(totals.values());
+    return totals;
   } catch {
     return [];
   }

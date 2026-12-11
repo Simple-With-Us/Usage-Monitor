@@ -59,10 +59,10 @@ function expandMtdGroups(groups: MtdGroupFixture[]) {
   return rows;
 }
 
-// Route $queryRaw by statement shape: the analytics-token scan (selects
-// "keyRef") gets tokenRows, the MTD cost scan (selects "costUsd") shifts
-// the next queued row set per cursor-less first chunk and answers [] to
-// cursor follow-ups, anything else gets [].
+// Route the read-only child by mode: the seat-token aggregate returns
+// tokenRows (the rows the parent used to page through in process), the MTD
+// cost scan shifts the next queued row set per call, and anything else gets
+// [].
 function stubRawScanQueries(opts: {
   mtdRowSets?: Array<Array<Record<string, unknown>>>;
   tokenRows?: Array<Record<string, unknown>>;
@@ -118,18 +118,12 @@ function stubRawScanQueries(opts: {
     if (mode === "derived") {
       return prismaMock.$queryRaw({ sql: "SELECT json_extract(metadata, '$._derivedCostUsd')" });
     }
-    return Promise.resolve([]);
-  });
-  prismaMock.$queryRaw.mockImplementation((arg: unknown) => {
-    const text =
-      typeof (arg as { sql?: unknown })?.sql === "string"
-        ? ((arg as { sql: string }).sql as string)
-        : "";
-    if (text.includes('"keyRef"')) {
+    if (mode === "analytics-tokens") {
       return Promise.resolve(opts.tokenRows ?? []);
     }
     return Promise.resolve([]);
   });
+  prismaMock.$queryRaw.mockImplementation(() => Promise.resolve([]));
 }
 
 describe("summarizeExternalUsageEvents", () => {

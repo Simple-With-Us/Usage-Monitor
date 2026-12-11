@@ -4,13 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { setupPrismaSqliteTestDb } from "./setup-test-db";
 
-// Behavioral coverage for the chunked MTD raw scan (see
-// RAW_EVENT_SCAN_CHUNK_ROWS in ../external-usage-events): the scan must
-// return exactly what the old single groupBy returned — rollups folded,
-// status metrics excluded, valid receipt-cash excluded, invalid receipt
-// candidates folded back as ordinary cost — while walking the window in
-// bounded (occurredAt, id) cursor chunks with real event-loop turns in
-// between, so /api/health stays answerable mid-scan.
+// Behavioral coverage for the MTD raw scan: it must return exactly what the
+// old single groupBy returned — rollups folded, status metrics excluded,
+// valid receipt-cash excluded, invalid receipt candidates folded back as
+// ordinary cost.  The scan itself runs in the read-only aggregate child, so
+// /api/health stays answerable while it runs.
 
 let dbPath: string;
 let prisma: typeof import("@/lib/prisma").prisma;
