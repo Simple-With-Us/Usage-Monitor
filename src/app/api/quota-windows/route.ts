@@ -59,6 +59,29 @@ export async function GET(request: NextRequest) {
   // Every subscription provider posts `metricType: "quota"` with credits =
   // percent remaining, so no per-provider filter is needed here.
   const projected = projectQuotaWindows(events, new Date(), manifest);
+  // CC-237 TEMPORARY read-path diagnostic (allowlisted flags only;
+  // companion to logQuotaReadPathDiagnostics in quota-events-loader.ts).
+  // projected = the series is in windows[]; emitted = it is also in
+  // quotaGroups[], the surface clients consume.  Remove with the loader
+  // line once the CC-237 step is named.
+  for (const [series, windowName, groupKey] of [
+    ["extra", "balance", "balance"],
+    ["weekly", "weekly", "7d"],
+  ] as const) {
+    const inWindows = projected.windows.some(
+      (w) => w.provider === "muse" && w.window === windowName,
+    );
+    const inGroups = (projected.quotaGroups ?? []).some(
+      (g) =>
+        g.provider === "muse" &&
+        g.windows.some((w) => w.windowKey === groupKey),
+    );
+    console.log(
+      `readpath diagnostics: series=${series}` +
+        ` projected=${inWindows ? "yes" : "no"}` +
+        ` emitted=${inGroups ? "yes" : "no"}`,
+    );
+  }
   const now = new Date();
   const alertsSince = new Date(now.getTime() - CODECAPS_PUSH_MAX_ALERT_AGE_MS);
   const alerts = await prisma.codeCapsPushAlert.findMany({
