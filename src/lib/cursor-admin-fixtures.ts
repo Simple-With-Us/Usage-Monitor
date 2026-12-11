@@ -105,6 +105,52 @@ export const CURSOR_SERVICE_ACCOUNT_USAGE_EVENT_FIXTURE = {
   cursorTokenFee: 1.18,
 } as const;
 
+/**
+ * Live response shape captured 2026-12-11 from
+ * POST /teams/filtered-usage-events.  The API publishes two fields the
+ * October docs did not show: a stable `usageEventId` on every event and a
+ * `product` label.  The strict page schema refused every response from
+ * 2026-11-03 because of them, so the live shape is the regression fixture.
+ */
+export const CURSOR_LIVE_USAGE_EVENTS_FIXTURE = {
+  totalUsageEventsCount: 113,
+  pagination: {
+    numPages: 5,
+    currentPage: 1,
+    pageSize: 25,
+    hasNextPage: true,
+    hasPreviousPage: false,
+  },
+  usageEvents: [
+    {
+      timestamp: "1750979225854",
+      model: "grok-4.6",
+      kind: "plus",
+      maxMode: false,
+      requestsCosts: 1,
+      isTokenBasedCall: true,
+      tokenUsage: {
+        inputTokens: 126,
+        outputTokens: 450,
+        cacheWriteTokens: 0,
+        cacheReadTokens: 0,
+        totalCents: 20.18232,
+      },
+      userEmail: "developer@company.com",
+      isChargeable: true,
+      isHeadless: false,
+      chargedCents: 21.36232,
+      conversationId: "8f2e4a1b-6c3d-4e5f-9a7b-2d1c8e6f4a3b",
+      usageEventId: "evt_live_0001",
+      product: "grok-bot",
+    },
+  ],
+  period: {
+    startDate: 1748411762359,
+    endDate: 1751003762359,
+  },
+} as const;
+
 /** 429 body documented for the Admin API (`Retry-After: 60` is the header). */
 export const CURSOR_ADMIN_RATE_LIMIT_BODY = {
   code: "error",
