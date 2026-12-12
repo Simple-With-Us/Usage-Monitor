@@ -28,7 +28,11 @@
  * --launch-agents dir) or in any other file inside the tree.
  *
  * One verdict line per file:
- *   CURRENT                 content is the ref's current blob for its path
+ *   CURRENT                 content is the ref's current blob at the SAME
+ *                           repo path (the installer copies path-for-path;
+ *                           a byte match at a different path is a renamed
+ *                           copy and falls under the historical rule, with
+ *                           an also-current-at marker naming the real path)
  *   STALE-BACKUP            content matches an older commit, nothing names it
  *   REFERENCED              content is stale, but something live names it
  *                           (a reference overrides the stale verdict)
@@ -44,7 +48,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -65,6 +69,46 @@ export function blobIdFor(buffer) {
   hash.update(`blob ${buffer.length}\0`);
   hash.update(buffer);
   return hash.digest("hex");
+}
+
+/**
+ * Read one file through a single open descriptor (O_NOFOLLOW + fstat on the
+ * fd), so the bytes judged are the bytes of the file that was checked --
+ * no check-then-read race on the path.  Throws an Error whose message is
+ * the custody reason ("symlink", "not a regular file", the size cap, or
+ * the OS error message).
+ */
+export function readFileBounded(full) {
+  let fd;
+  try {
+    fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    if (error.code === "ELOOP") throw new Error("symlink");
+    throw error;
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new Error("not a regular file");
+    if (info.size > MAX_FILE_BYTES) throw new Error(`file exceeds ${MAX_FILE_BYTES} bytes`);
+    const bytes = Buffer.alloc(info.size);
+    let offset = 0;
+    while (offset < info.size) {
+      const count = readSync(fd, bytes, offset, info.size - offset, offset);
+      if (!count) throw new Error("file changed while reading");
+      offset += count;
+    }
+    return bytes;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function isDirectory(path) {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 function git(repo, args, { maxBuffer = 256 * 1024 * 1024 } = {}) {
@@ -171,10 +215,7 @@ function readReferenceSources(tree, relPaths, launchAgentsDir) {
   const sources = [];
   const addSource = (name, full) => {
     try {
-      const info = lstatSync(full);
-      if (info.isFile() && info.size <= MAX_FILE_BYTES) {
-        sources.push({ name, bytes: readFileSync(full) });
-      }
+      sources.push({ name, bytes: readFileBounded(full) });
     } catch {
       // A reference source that cannot be read simply contributes nothing;
       // the checked files' own readability is judged separately, per file.
@@ -183,7 +224,7 @@ function readReferenceSources(tree, relPaths, launchAgentsDir) {
   for (const rel of relPaths) {
     if (rel.endsWith(".plist")) addSource(rel, join(tree, rel));
   }
-  if (launchAgentsDir && existsSync(launchAgentsDir)) {
+  if (launchAgentsDir && isDirectory(launchAgentsDir)) {
     for (const entry of readdirSync(launchAgentsDir, { withFileTypes: true })) {
       if (entry.isFile() && entry.name.endsWith(".plist")) {
         addSource(`LaunchAgents/${entry.name}`, join(launchAgentsDir, entry.name));
@@ -194,8 +235,8 @@ function readReferenceSources(tree, relPaths, launchAgentsDir) {
 }
 
 export function checkCustody({ tree, repo, ref, launchAgentsDir = null }) {
-  if (!existsSync(tree)) throw new Error(`installed tree not found: ${tree}`);
-  if (!existsSync(join(repo, ".git"))) throw new Error(`repo checkout not found: ${repo}`);
+  if (!isDirectory(tree)) throw new Error(`installed tree not found: ${tree}`);
+  if (!isDirectory(join(repo, ".git"))) throw new Error(`repo checkout not found: ${repo}`);
   const current = currentTreeBlobs(repo, ref);
   const history = historyBlobs(repo, ref);
   const relPaths = enumerateTree(tree);
@@ -206,13 +247,8 @@ export function checkCustody({ tree, repo, ref, launchAgentsDir = null }) {
   const fileBytes = new Map();
   const fileErrors = new Map();
   for (const rel of relPaths) {
-    const full = join(tree, rel);
     try {
-      const info = lstatSync(full);
-      if (info.isSymbolicLink()) throw new Error("symlink");
-      if (!info.isFile()) throw new Error("not a regular file");
-      if (info.size > MAX_FILE_BYTES) throw new Error(`file exceeds ${MAX_FILE_BYTES} bytes`);
-      fileBytes.set(rel, readFileSync(full));
+      fileBytes.set(rel, readFileBounded(join(tree, rel)));
     } catch (error) {
       fileErrors.set(rel, error.message);
     }
@@ -220,48 +256,67 @@ export function checkCustody({ tree, repo, ref, launchAgentsDir = null }) {
   const allSources = [...referenceSources];
   for (const [rel, bytes] of fileBytes) allSources.push({ name: rel, bytes });
 
+  // Build the reference index in one pass over the sources: for each source,
+  // test each distinct basename once, instead of rescanning every source for
+  // every file.  referencedBy.get(rel) is the sorted referrer list for rel.
+  const referencedBy = new Map(relPaths.map((rel) => [rel, new Set()]));
+  const byBasename = new Map();
+  for (const rel of relPaths) {
+    const base = basename(rel);
+    if (!byBasename.has(base)) byBasename.set(base, []);
+    byBasename.get(base).push(rel);
+  }
+  for (const source of allSources) {
+    for (const [base, targets] of byBasename) {
+      if (!source.bytes.includes(Buffer.from(base))) continue;
+      for (const target of targets) {
+        if (source.name !== target) referencedBy.get(target).add(source.name);
+      }
+    }
+  }
+  const referrersOf = (rel) => [...referencedBy.get(rel)].sort();
+
   const logCache = new Map();
   const rows = [];
   for (const rel of relPaths) {
-    const base = basename(rel);
-    const referrers = allSources
-      .filter((source) => source.name !== rel && source.bytes.includes(Buffer.from(base)))
-      .map((source) => source.name)
-      .sort();
-    const referencedBy = [...new Set(referrers)];
+    const refs = referrersOf(rel);
 
     if (fileErrors.has(rel)) {
-      rows.push({ path: rel, verdict: "UNKNOWN", reason: fileErrors.get(rel), referencedBy });
+      rows.push({ path: rel, verdict: "UNKNOWN", reason: fileErrors.get(rel), referencedBy: refs });
       continue;
     }
     const blob = blobIdFor(fileBytes.get(rel));
-    const currentPaths = current.byBlob.get(blob) || [];
     const historyPaths = history.get(blob) || [];
-    if (currentPaths.length > 0) {
-      rows.push({ path: rel, verdict: "CURRENT", blob, repoPath: currentPaths[0], referencedBy });
+    if (current.byPath.get(rel) === blob) {
+      // CURRENT requires the content at the SAME repo path: the installer
+      // copies path-for-path, so a byte match at a different path is a
+      // renamed copy, not the current installed file.
+      rows.push({ path: rel, verdict: "CURRENT", blob, repoPath: rel, referencedBy: refs });
     } else if (historyPaths.length > 0) {
+      const alsoCurrentAt = (current.byBlob.get(blob) || [])[0];
       let commit = null;
       for (const repoPath of historyPaths) {
         commit = newestCommitWithBlob(repo, ref, blob, repoPath, logCache);
         if (commit) {
           rows.push({
             path: rel,
-            verdict: referencedBy.length > 0 ? "REFERENCED" : "STALE-BACKUP",
+            verdict: refs.length > 0 ? "REFERENCED" : "STALE-BACKUP",
             blob,
             repoPath,
             commit,
-            referencedBy,
+            alsoCurrentAt,
+            referencedBy: refs,
           });
           break;
         }
       }
-      if (!commit) rows.push({ path: rel, verdict: "UNKNOWN", blob, reason: "blob in history but no carrying commit found", referencedBy });
+      if (!commit) rows.push({ path: rel, verdict: "UNKNOWN", blob, reason: "blob in history but no carrying commit found", referencedBy: refs });
     } else {
       rows.push({
         path: rel,
-        verdict: referencedBy.length > 0 ? "UNTRACKED-REFERENCED" : "UNTRACKED-UNREFERENCED",
+        verdict: refs.length > 0 ? "UNTRACKED-REFERENCED" : "UNTRACKED-UNREFERENCED",
         blob,
-        referencedBy,
+        referencedBy: refs,
       });
     }
   }
@@ -276,6 +331,7 @@ export function formatRow(row) {
   if (row.blob) parts.push(`blob=${row.blob.slice(0, 12)}`);
   if (row.repoPath) parts.push(`repo-path=${row.repoPath}`);
   if (row.commit) parts.push(`last-in=${row.commit.slice(0, 12)}`);
+  if (row.alsoCurrentAt) parts.push(`also-current-at=${row.alsoCurrentAt}`);
   if (row.reason) parts.push(`reason=${row.reason}`);
   if (row.referencedBy?.length) parts.push(`referenced-by=${row.referencedBy.join(",")}`);
   return parts.join(" ");
@@ -301,6 +357,9 @@ function parseArgs(argv) {
     if (!["--tree", "--repo", "--ref", "--launch-agents"].includes(flag)) {
       throw new Error(`unknown argument: ${flag}`);
     }
+    if (typeof argv[i + 1] !== "string" || argv[i + 1].startsWith("--")) {
+      throw new Error(`missing value for ${flag}`);
+    }
     args[flag.slice(2)] = argv[i + 1];
     i += 1;
   }
@@ -322,7 +381,7 @@ export function main(argv = process.argv.slice(2)) {
     : join(homedir(), "Library", "LaunchAgents");
   try {
     const ref = args.ref || resolveDefaultRef(repo);
-    const result = checkCustody({ tree, repo, ref, launchAgentsDir: existsSync(launchAgentsDir) ? launchAgentsDir : null });
+    const result = checkCustody({ tree, repo, ref, launchAgentsDir: isDirectory(launchAgentsDir) ? launchAgentsDir : null });
     for (const row of result.rows) console.log(formatRow(row));
     console.log(formatSummary(result));
     return result.counts.UNKNOWN > 0 ? 1 : 0;
