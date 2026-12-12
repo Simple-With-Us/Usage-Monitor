@@ -29,6 +29,41 @@ copy does not update itself.
 
 Check what is live with `cat ~/apps/usage-monitor-collectors/VERSION`.
 
+## Custody: what is a file in the installed tree?
+
+When a file in the installed tree is in question — a leftover backup, a stray
+helper, anything the installer did not obviously put there — do not answer
+from the records of whoever installed it.  Run the deterministic custody
+checker; any agent can run it and every run over the same inputs gives the
+same verdicts:
+
+```bash
+node scripts/check-collector-custody.mjs            # defaults: the installed
+                                                    # tree + this checkout
+node scripts/check-collector-custody.mjs --tree <dir> --repo <checkout> --ref <ref>
+```
+
+It enumerates the tree at runtime (no file list; `node_modules/` is the
+installer's own npm output and is excluded), computes each file's git blob
+id, and looks that content up in the repo — the ref's current tree, the ref's
+reachable history, or nowhere — then scans the LaunchAgent plists and the
+tree's own files for live references to the file's name.  One verdict line
+per file:
+
+- `CURRENT` — the content is the ref's current blob for its path.
+- `STALE-BACKUP` — the content matches an older commit (the line names it)
+  and nothing live references the file.
+- `REFERENCED` — the content is stale, but a LaunchAgent or an installed
+  script still names it; a live reference overrides the stale verdict.
+- `UNTRACKED-REFERENCED` / `UNTRACKED-UNREFERENCED` — no repo history for
+  this content, with or without a live reference.
+- `UNKNOWN` — custody could not be determined (symlink, unreadable, not a
+  regular file).  Never a pass: the checker exits 1 when any file is
+  UNKNOWN, and 2 when the check itself cannot run.
+
+The checker is provenance only: it says what a file is, not whether a
+collector is producing fresh records.
+
 Before copying, the installer checks that incoming managed scripts and the root
 package manifest match their tracked Git commit.  The manifest must specify an
 explicit stable major-4 npm Zod version or caret/tilde range; that verified value
