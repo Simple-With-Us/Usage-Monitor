@@ -46,6 +46,7 @@ function fixture({ withBrokenSymlink = true } = {}) {
   git(repo, ["commit", "--quiet", "-m", "two"]);
 
   write(tree, "scripts/current.mjs", "current-v1\n");
+  write(tree, "scripts/renamed-copy.mjs", "current-v1\n");
   write(tree, "scripts/changing.mjs", "new-content\n");
   write(tree, "scripts/changing.mjs.bak-1", "old-content\n");
   write(tree, "scripts/removed.mjs", "removed-content\n");
@@ -83,6 +84,11 @@ test("checkCustody assigns every verdict class deterministically", () => {
     assert.equal(rows["scripts/current.mjs"].repoPath, "scripts/current.mjs");
     assert.equal(rows["scripts/changing.mjs"].verdict, "CURRENT");
 
+    const renamed = rows["scripts/renamed-copy.mjs"];
+    assert.notEqual(renamed.verdict, "CURRENT", "a byte match at a different path is not CURRENT");
+    assert.equal(renamed.verdict, "STALE-BACKUP");
+    assert.equal(renamed.alsoCurrentAt, "scripts/current.mjs");
+
     const stale = rows["scripts/changing.mjs.bak-1"];
     assert.equal(stale.verdict, "STALE-BACKUP");
     assert.equal(stale.repoPath, "scripts/changing.mjs");
@@ -104,7 +110,7 @@ test("checkCustody assigns every verdict class deterministically", () => {
     assert.equal(unknown.reason, "symlink");
 
     assert.equal(result.counts.UNKNOWN, 1);
-    assert.equal(result.total, 7);
+    assert.equal(result.total, 8);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -132,7 +138,7 @@ test("CLI exits 1 when any file is UNKNOWN and 0 when every file is determined",
     assert.equal(run.status, 1);
     assert.match(run.stdout, /^UNKNOWN scripts\/broken\.mjs/m);
     assert.match(run.stdout, /^STALE-BACKUP scripts\/changing\.mjs\.bak-1/m);
-    assert.match(run.stdout, /^SUMMARY .* unknown=1 total=7$/m);
+    assert.match(run.stdout, /^SUMMARY .* unknown=1 total=8$/m);
   } finally {
     rmSync(broken.root, { recursive: true, force: true });
   }
@@ -145,7 +151,7 @@ test("CLI exits 1 when any file is UNKNOWN and 0 when every file is determined",
       { encoding: "utf8" },
     );
     assert.equal(run.status, 0, run.stderr);
-    assert.match(run.stdout, /^SUMMARY .* unknown=0 total=6$/m);
+    assert.match(run.stdout, /^SUMMARY .* unknown=0 total=7$/m);
   } finally {
     rmSync(clean.root, { recursive: true, force: true });
   }
@@ -161,6 +167,10 @@ test("CLI exits 2 when the check itself cannot run", () => {
     );
     assert.equal(run.status, 2);
     assert.match(run.stderr, /^ERROR installed tree not found/m);
+
+    const missingValue = spawnSync("node", [SCRIPT, "--tree"], { encoding: "utf8" });
+    assert.equal(missingValue.status, 2);
+    assert.match(missingValue.stderr, /^ERROR missing value for --tree/m);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
