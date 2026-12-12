@@ -81,7 +81,10 @@ export function blobIdFor(buffer) {
 export function readFileBounded(full) {
   let fd;
   try {
-    fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW);
+    // O_NONBLOCK: opening a FIFO read-only would otherwise block until a
+    // writer appears; with it, the open succeeds and the fstat below
+    // reports the entry as not a regular file.
+    fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     if (error.code === "ELOOP") throw new Error("symlink");
     throw error;
@@ -106,6 +109,14 @@ export function readFileBounded(full) {
 function isDirectory(path) {
   try {
     return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isFile(path) {
+  try {
+    return statSync(path).isFile();
   } catch {
     return false;
   }
@@ -236,7 +247,11 @@ function readReferenceSources(tree, relPaths, launchAgentsDir) {
 
 export function checkCustody({ tree, repo, ref, launchAgentsDir = null }) {
   if (!isDirectory(tree)) throw new Error(`installed tree not found: ${tree}`);
-  if (!isDirectory(join(repo, ".git"))) throw new Error(`repo checkout not found: ${repo}`);
+  // A worktree checkout's .git is a regular file pointing at the common
+  // git directory; both shapes are valid checkouts for the git commands
+  // this checker runs.
+  const gitPath = join(repo, ".git");
+  if (!isDirectory(gitPath) && !isFile(gitPath)) throw new Error(`repo checkout not found: ${repo}`);
   const current = currentTreeBlobs(repo, ref);
   const history = historyBlobs(repo, ref);
   const relPaths = enumerateTree(tree);
