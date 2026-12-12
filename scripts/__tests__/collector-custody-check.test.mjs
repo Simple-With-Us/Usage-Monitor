@@ -157,6 +157,31 @@ test("CLI exits 1 when any file is UNKNOWN and 0 when every file is determined",
   }
 });
 
+test("a FIFO in the tree verdicts UNKNOWN instead of blocking the check", () => {
+  const { root, repo, tree, launchAgents } = fixture({ withBrokenSymlink: false });
+  try {
+    execFileSync("mkfifo", [join(tree, "scripts", "pipe.mjs")]);
+    const result = checkCustody({ tree, repo, ref: "main", launchAgentsDir: launchAgents });
+    const rows = rowsByPath(result);
+    assert.equal(rows["scripts/pipe.mjs"].verdict, "UNKNOWN");
+    assert.equal(rows["scripts/pipe.mjs"].reason, "not a regular file");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the repo may be a git worktree checkout (.git as a file)", () => {
+  const { root, repo, tree, launchAgents } = fixture({ withBrokenSymlink: false });
+  try {
+    const worktree = join(root, "worktree");
+    git(repo, ["worktree", "add", "--detach", worktree, "main"]);
+    const result = checkCustody({ tree, repo: worktree, ref: "main", launchAgentsDir: launchAgents });
+    assert.equal(rowsByPath(result)["scripts/current.mjs"].verdict, "CURRENT");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("CLI exits 2 when the check itself cannot run", () => {
   const { root, repo } = fixture();
   try {
