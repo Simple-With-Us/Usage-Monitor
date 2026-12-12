@@ -193,12 +193,14 @@ export function checkCollectorInstall(source, destination) {
     const fields = raw.split("\0");
     for (let index = 0; index < fields.length; index += 1) {
       const field = fields[index];
-      if (!field.startsWith("\n:")) continue;
+      // Only the first raw row in a commit is prefixed by a newline.
+      const record = field.startsWith("\n") ? field.slice(1) : field;
+      if (!record.startsWith(":")) continue;
       // An added file reports the old mode as 000000 and a deleted one reports
       // the new mode and the new blob as zeros, so the old mode is not matched
       // and a zero blob is skipped: only a blob that exists counts.  The groups
       // are the new mode, the old blob and the new blob.
-      const match = /^:\d{6} (\d{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([A-Z0-9]+)$/.exec(field.slice(1));
+      const match = /^:\d{6} (\d{6}) ([a-f0-9]{40}) ([a-f0-9]{40}) ([A-Z0-9]+)$/.exec(record);
       if (!match) continue;
       const blob = match[3];
       if (/^0+$/.test(blob)) continue;

@@ -192,6 +192,27 @@ test("a previously tracked obsolete collector is identifiable without adopting u
   assert.equal(checkCollectorInstall(source, destination).checked, 4);
 }));
 
+test("batched history accepts the second tracked path in a single commit", () => fixture(({ source, destination, commit }) => {
+  const paths = ["batch-a.mjs", "batch-b.mjs"];
+  for (const path of paths) {
+    writeFileSync(join(source, "scripts", "lib", path), "export const revision = 1;\n");
+  }
+  const intermediate = commit();
+  for (const path of paths) {
+    cpSync(join(source, "scripts", "lib", path), join(destination, "scripts", "lib", path));
+    writeFileSync(join(source, "scripts", "lib", path), "export const revision = 2;\n");
+  }
+  const target = commit();
+  const pathspecs = paths.map(path => `:(literal)scripts/lib/${path}`);
+  const raw = git(source, ["log", "--raw", "-z", "--no-abbrev", "-m", "--full-history", "--format=%H", target, "--", ...pathspecs]);
+  const twice = raw.split("\0");
+  const secondBlob = git(source, ["rev-parse", `${intermediate}:scripts/lib/${paths[1]}`]);
+  assert.ok(twice.some((record, i) => record.startsWith(":") && record.includes(secondBlob) && twice[i + 1] === `scripts/lib/${paths[1]}`));
+  assert.equal(checkCollectorInstall(source, destination).sourceSha, target);
+  writeFileSync(join(destination, "scripts", "lib", paths[1]), "export const revision = 3;\n");
+  assert.throws(() => checkCollectorInstall(source, destination), /Preserving independently modified installed collector: lib\/batch-b\.mjs/);
+}));
+
 test("a collector file added after the recorded baseline installs", () => fixture(({ source, destination, commit }) => {
   const name = "lib/added-later.mjs";
   writeFileSync(join(source, "scripts", name), "export const addedLater = 1;\n");
