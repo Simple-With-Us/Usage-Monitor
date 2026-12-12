@@ -451,6 +451,13 @@ jobs:
       - name: Test collector install drift guard
         run: npm run test:collector-install
 
+      # The custody / provenance checker for the installed collector tree:
+      # per-file verdicts against the repo's full git history plus a live
+      # reference scan.  Fully offline: fixture git repos and fixture trees
+      # in a temp directory; no LaunchAgents, no network.
+      - name: Test collector custody checker
+        run: npm run test:collector-custody
+
       # The collector LaunchAgent render check was added to `npm run verify`
       # without a CI step, so the gate it names was never run by CI.  It is
       # offline: it builds fixture LaunchAgents in a temp directory and never
