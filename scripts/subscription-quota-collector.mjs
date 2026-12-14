@@ -321,17 +321,52 @@ const PROVIDERS = {
       // scripts/run-subscription-quota-collector.sh does that and injects it.
       const credentials =
         readClaudeCredentialsFromEnv() ?? (await readClaudeCredentialsFromFile());
-      const oauth = asRecord(asRecord(credentials).claudeAiOauth);
-      const token = resolveCredentialField(oauth, ["accessToken", "access_token"]);
-      if (!token) return { skipped: "no Claude Code OAuth credential found" };
-      const expiresAt = Number(oauth.expiresAt ?? oauth.expires_at);
+      const root = asRecord(credentials);
+      const oauth = asRecord(root.claudeAiOauth);
+      // Accept both credential shapes (UM-1705): the nested claudeAiOauth
+      // record and a flat record carrying the fields at the top level.  Key
+      // names only are ever logged or returned — never token values.
+      const nestedToken = resolveCredentialField(oauth, ["accessToken", "access_token"]);
+      const flatToken = resolveCredentialField(root, ["accessToken", "access_token"]);
+      if (nestedToken && flatToken && nestedToken.value !== flatToken.value) {
+        // Conflicting shapes are a defined failure, distinct from a missing
+        // credential: never pick one token silently over the other.
+        return {
+          skipped:
+            "Claude Code OAuth credential present but unreadable (conflicting nested and flat access token fields)",
+        };
+      }
+      const token = nestedToken ?? flatToken;
+      if (!token) {
+        if (!credentials) return { skipped: "no Claude Code OAuth credential found" };
+        return {
+          skipped:
+            "Claude Code OAuth credential present but unreadable (no accessToken/access_token in claudeAiOauth or top-level fields)",
+        };
+      }
+      const tokenRecord = token === nestedToken ? oauth : root;
+      const otherRecord = token === nestedToken ? root : oauth;
+      const expiresAt = Number(
+        tokenRecord.expiresAt ??
+          tokenRecord.expires_at ??
+          otherRecord.expiresAt ??
+          otherRecord.expires_at,
+      );
       if (Number.isFinite(expiresAt) && expiresAt > 0 && expiresAt <= Date.now()) {
         // Refreshing here would race Claude Code's own refresh and could
         // invalidate the CLI's token.  Claude Code refreshes on next use.
         return { skipped: "Claude Code access token is expired; skipping this tick" };
       }
       const planType =
-        typeof oauth.subscriptionType === "string" ? oauth.subscriptionType.trim() : null;
+        typeof tokenRecord.subscriptionType === "string"
+          ? tokenRecord.subscriptionType.trim()
+          : typeof tokenRecord.subscription_type === "string"
+            ? tokenRecord.subscription_type.trim()
+            : typeof otherRecord.subscriptionType === "string"
+              ? otherRecord.subscriptionType.trim()
+              : typeof otherRecord.subscription_type === "string"
+                ? otherRecord.subscription_type.trim()
+                : null;
       const payload = await fetchJson(CLAUDE_USAGE_URL, {
         authorization: `Bearer ${token.value}`,
         "anthropic-beta": "oauth-2025-04-20",
