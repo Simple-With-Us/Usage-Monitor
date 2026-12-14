@@ -214,6 +214,19 @@ export async function logSchedulerDegraded(
   }
 }
 
+/** Prisma error code (e.g. P2002, P2028) carried by a
+ * PrismaClientKnownRequestError, else undefined.  The code is a stable
+ * vendor enum, never request data, so it is safe to record as a Sentry
+ * attribute; without it an ingest.failed event names only the JS error
+ * class and the exact persistence failure is unrecoverable (FLEET-INFRA-EA). */
+export function ingestErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && /^[A-Z][A-Z0-9_]{1,40}$/.test(code)
+    ? code
+    : undefined;
+}
+
 export async function logIngestFailed(
   attributes: Record<string, string | number | boolean | undefined>
 ): Promise<void> {

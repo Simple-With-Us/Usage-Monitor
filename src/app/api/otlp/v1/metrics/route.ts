@@ -375,9 +375,12 @@ export async function POST(request: NextRequest) {
     // silent failure sink (Codex re-review found the same gap on the
     // beforeSend hooks; this is the same shape, different layer).
     try {
-      const { logIngestFailed } = await import("@/lib/sentry-ops");
+      const { logIngestFailed, ingestErrorCode } = await import(
+        "@/lib/sentry-ops"
+      );
       void logIngestFailed({
         reason: error instanceof Error ? error.name : "unknown",
+        code: ingestErrorCode(error),
         route: "otlp/v1/metrics",
       });
     } catch {
