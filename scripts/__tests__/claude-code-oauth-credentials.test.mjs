@@ -29,6 +29,24 @@ describe("parseClaudeCodeCredentialsJson", () => {
     });
   });
 
+  it("preserves a flat top-level OAuth record instead of stripping it (UM-1705)", () => {
+    const data = parseClaudeCodeCredentialsJson(
+      JSON.stringify({
+        accessToken: "flat-token",
+        refreshToken: "flat-refresh",
+        expiresAt: 9_999_999_999_999,
+        subscriptionType: "max_20x",
+        otherTopLevel: "also-dropped",
+      }),
+    );
+    expect(data).toEqual({
+      accessToken: "flat-token",
+      refreshToken: "flat-refresh",
+      expiresAt: 9_999_999_999_999,
+      subscriptionType: "max_20x",
+    });
+  });
+
   it("rejects malformed JSON with a generic log line only", () => {
     const log = vi.fn();
     expect(parseClaudeCodeCredentialsJson("{not json", { logImpl: log })).toBeNull();
@@ -79,12 +97,65 @@ describe("Claude provider credential source", () => {
     expect(headers.authorization).toBe("Bearer env-only-token");
   });
 
-  it("skips when env JSON is present but has no access token field", async () => {
+  it("skips as present-but-unreadable when env JSON is present but has no access token field", async () => {
     process.env.CLAUDE_CODE_OAUTH_CREDENTIALS_JSON = JSON.stringify({
       claudeAiOauth: { expiresAt: Date.now() + 3_600_000 },
     });
     await expect(PROVIDERS.claude.fetch({ debug: false })).resolves.toEqual({
-      skipped: "no Claude Code OAuth credential found",
+      skipped:
+        "Claude Code OAuth credential present but unreadable (no accessToken/access_token in claudeAiOauth or top-level fields)",
     });
+  });
+
+  it("reads a flat top-level OAuth record (UM-1705) and never logs the token", async () => {
+    process.env.CLAUDE_CODE_OAUTH_CREDENTIALS_JSON = JSON.stringify({
+      accessToken: "flat-only-token",
+      refreshToken: "flat-refresh-token",
+      expiresAt: Date.now() + 3_600_000,
+      subscriptionType: "max_20x",
+    });
+    const fetchSpy = vi.fn(async () => ({
+      ok: true,
+      text: async () =>
+        JSON.stringify({
+          five_hour: { utilization: 10, resets_at: "2099-01-01T00:00:00Z" },
+        }),
+    }));
+    vi.stubGlobal("fetch", fetchSpy);
+    const result = await PROVIDERS.claude.fetch({ debug: false });
+    expect(result.skipped).toBeUndefined();
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    const headers = fetchSpy.mock.calls[0][1].headers;
+    expect(headers.authorization).toBe("Bearer flat-only-token");
+  });
+
+  it("skips a flat record whose token is expired, distinct from a missing credential", async () => {
+    process.env.CLAUDE_CODE_OAUTH_CREDENTIALS_JSON = JSON.stringify({
+      accessToken: "flat-expired-token",
+      expiresAt: Date.now() - 60_000,
+    });
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    await expect(PROVIDERS.claude.fetch({ debug: false })).resolves.toEqual({
+      skipped: "Claude Code access token is expired; skipping this tick",
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("fails in a defined way on conflicting nested and flat token fields", async () => {
+    process.env.CLAUDE_CODE_OAUTH_CREDENTIALS_JSON = JSON.stringify({
+      accessToken: "flat-token",
+      claudeAiOauth: {
+        accessToken: "nested-token",
+        expiresAt: Date.now() + 3_600_000,
+      },
+    });
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    await expect(PROVIDERS.claude.fetch({ debug: false })).resolves.toEqual({
+      skipped:
+        "Claude Code OAuth credential present but unreadable (conflicting nested and flat access token fields)",
+    });
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

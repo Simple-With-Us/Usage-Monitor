@@ -10,6 +10,8 @@ const ClaudeAiOauthSchema = z
     access_token: z.string().optional(),
     expiresAt: z.union([z.number(), z.string()]).optional(),
     expires_at: z.union([z.number(), z.string()]).optional(),
+    refreshToken: z.string().optional(),
+    refresh_token: z.string().optional(),
     subscriptionType: z.string().optional(),
     subscription_type: z.string().optional(),
   })
@@ -18,6 +20,18 @@ const ClaudeAiOauthSchema = z
 const ClaudeCodeCredentialsSchema = z
   .object({
     claudeAiOauth: ClaudeAiOauthSchema.optional(),
+    // Flat shape (UM-1705): some credential stores carry the OAuth fields at
+    // the top level with no claudeAiOauth wrapper.  Carry the same fields
+    // here so a flat record survives the parse instead of being stripped
+    // into an empty object whose token silently disappears.
+    accessToken: z.string().optional(),
+    access_token: z.string().optional(),
+    refreshToken: z.string().optional(),
+    refresh_token: z.string().optional(),
+    expiresAt: z.union([z.number(), z.string()]).optional(),
+    expires_at: z.union([z.number(), z.string()]).optional(),
+    subscriptionType: z.string().optional(),
+    subscription_type: z.string().optional(),
   })
   .strip();
 
