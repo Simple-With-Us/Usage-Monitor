@@ -220,8 +220,10 @@ export async function logSchedulerDegraded(
  * attribute; without it an ingest.failed event names only the JS error
  * class and the exact persistence failure is unrecoverable (FLEET-INFRA-EA). */
 export function ingestErrorCode(error: unknown): string | undefined {
-  if (!error || typeof error !== "object") return undefined;
-  const code = (error as { code?: unknown }).code;
+  if (!error || typeof error !== "object" || !("code" in error)) {
+    return undefined;
+  }
+  const code: unknown = error.code;
   return typeof code === "string" && /^[A-Z][A-Z0-9_]{1,40}$/.test(code)
     ? code
     : undefined;
