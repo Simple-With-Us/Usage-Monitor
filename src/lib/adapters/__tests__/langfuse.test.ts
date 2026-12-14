@@ -26,6 +26,16 @@ describe("langfuse adapter", () => {
     vi.setSystemTime(new Date("2026-07-13T15:16:17.000Z"));
     const fetchMock = vi.fn().mockImplementation((url: unknown) => {
       const query = queryFromUrl(url);
+      // v2 has no "traces" view: the trace count is the observations view
+      // filtered to root observations, so the mock keys on that filter.
+      const isTraceCount =
+        Array.isArray(query.filters) &&
+        query.filters.some(
+          (filter) =>
+            typeof filter === "object" &&
+            filter !== null &&
+            (filter as { column?: unknown }).column === "isRootObservation"
+        );
       const responses: Record<string, unknown> = {
         traces: { data: [{ count_count: "10" }] },
         observations: {
@@ -34,7 +44,8 @@ describe("langfuse adapter", () => {
         "scores-numeric": { data: [{ count_count: 4 }] },
         "scores-categorical": { data: [{ count_count: "2" }] },
       };
-      return Promise.resolve(jsonResponse(responses[String(query.view)]));
+      const key = isTraceCount ? "traces" : String(query.view);
+      return Promise.resolve(jsonResponse(responses[key]));
     });
     vi.stubGlobal("fetch", fetchMock);
 
@@ -59,7 +70,7 @@ describe("langfuse adapter", () => {
       },
     });
     expect(result.externalBilling).toMatchObject({
-      source: "langfuse-legacy-metrics",
+      source: "langfuse-metrics-v2",
       authoritative: true,
       records: [
         { usageQuantity: 10, usageUnit: "traces" },
@@ -71,15 +82,28 @@ describe("langfuse adapter", () => {
 
     const queries = fetchMock.mock.calls.map(([url]) => queryFromUrl(url));
     expect(queries.map((query) => query.view)).toEqual([
-      "traces",
+      "observations",
       "observations",
       "scores-numeric",
       "scores-categorical",
     ]);
+    for (const [url] of fetchMock.mock.calls) {
+      expect(String(url)).toContain("/api/public/v2/metrics");
+    }
     for (const query of queries) {
       expect(query.fromTimestamp).toBe("2026-07-01T00:00:00.000Z");
       expect(query.toTimestamp).toBe("2026-07-13T15:16:17.000Z");
       expect(query.dimensions).toEqual([]);
+    }
+    expect(queries[0].filters).toEqual([
+      {
+        column: "isRootObservation",
+        operator: "=",
+        value: true,
+        type: "boolean",
+      },
+    ]);
+    for (const query of queries.slice(1)) {
       expect(query.filters).toEqual([]);
     }
     expect(queries[1].metrics).toEqual([
@@ -98,10 +122,18 @@ describe("langfuse adapter", () => {
   it("keeps missing underlying-model cost diagnostic instead of treating it as Langfuse $0", async () => {
     const fetchMock = vi.fn().mockImplementation((url: unknown) => {
       const query = queryFromUrl(url);
+      const isTraceCount =
+        Array.isArray(query.filters) &&
+        query.filters.some(
+          (filter) =>
+            typeof filter === "object" &&
+            filter !== null &&
+            (filter as { column?: unknown }).column === "isRootObservation"
+        );
       return Promise.resolve(
         jsonResponse({
           data: [
-            String(query.view) === "observations"
+            String(query.view) === "observations" && !isTraceCount
               ? { count_count: 2, sum_totalCost: null }
               : { count_count: 1 },
           ],
