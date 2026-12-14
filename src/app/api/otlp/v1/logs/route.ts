@@ -142,9 +142,12 @@ export async function POST(request: NextRequest) {
       error instanceof Error ? error.message : error
     );
     try {
-      const { logIngestFailed } = await import("@/lib/sentry-ops");
+      const { logIngestFailed, ingestErrorCode } = await import(
+        "@/lib/sentry-ops"
+      );
       void logIngestFailed({
         reason: error instanceof Error ? error.name : "unknown",
+        code: ingestErrorCode(error),
         route: "otlp/v1/logs",
       });
     } catch {

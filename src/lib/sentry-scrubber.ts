@@ -25,7 +25,7 @@ const OPERATIONAL_MESSAGES = new Set([
 ]);
 const OPERATIONAL_FIELDS = new Set([
   "route", "outcome", "reason", "total", "successes", "failures", "skipped",
-  "providerFetchDegraded", "tickBudgetExceeded", "rollupsTouched", "scanned", "pruned",
+  "providerFetchDegraded", "tickBudgetExceeded", "failingProviders", "rollupsTouched", "scanned", "pruned",
   "tombstonesWritten", "count", "durationMs", "status_code", "statusCode", "method",
   "url", "duration", "status", "code", "errno", "syscall", "region",
 ]);
@@ -170,7 +170,7 @@ function allowedChild(path: string, key: string): boolean {
 function isOperationalBag(path: string): boolean {
   return path === "tags" || /^spans\[\d+\]\.tags$/.test(path) || path === "attributes" || path.endsWith(".attributes") || path.endsWith(".data");
 }
-const SAFE_ROUTES = new Set(["ingest/usage", "otlp/v1/metrics", "otlp/v1/traces", "/api/ingest/usage", "/api/otlp/v1/metrics", "/api/otlp/v1/traces", "/api/health", "/api/ready", "/login"]);
+const SAFE_ROUTES = new Set(["ingest/usage", "otlp/v1/metrics", "otlp/v1/logs", "otlp/v1/traces", "/api/ingest/usage", "/api/otlp/v1/metrics", "/api/otlp/v1/logs", "/api/otlp/v1/traces", "/api/health", "/api/ready", "/login"]);
 const SAFE_ERROR_CLASSES = new Set(["Error", "TypeError", "RangeError", "ReferenceError", "SyntaxError", "URIError", "EvalError", "AggregateError", "DOMException", "AbortError", "TimeoutError", "PrismaClientKnownRequestError", "PrismaClientUnknownRequestError", "PrismaClientInitializationError", "PrismaClientValidationError", "PrismaClientRustPanicError"]);
 function safeBagValue(key: string, value: unknown): unknown {
   const typed = value && typeof value === "object" && "type" in value && "value" in value;
@@ -183,6 +183,7 @@ function safeBagValue(key: string, value: unknown): unknown {
     else if ((key === "outcome" || key === "status") && ["ok", "error", "disabled", "all_rejected", "partial", "success", "failure"].includes(raw)) clean = raw;
     else if ((key === "method" || key === "http.request.method") && /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(raw)) clean = raw;
     else if ((key === "code" || key === "errno") && /^[A-Z][A-Z0-9_]{1,40}$/.test(raw)) clean = raw;
+    else if (key === "failingProviders" && /^[a-z0-9][a-z0-9_-]*:[A-Z_]+:(?:\d{3}|no-status)(?:,[a-z0-9][a-z0-9_-]*:[A-Z_]+:(?:\d{3}|no-status))*$/.test(raw)) clean = raw;
     else if (key === "region" && /^(?:us|eu|ap|sa|ca|me|af)-(?:east|west|north|south|central|northeast|southeast)-?\d$/.test(raw)) clean = raw;
     else if (key === "url" || key === "url.full") {
       clean = "[REDACTED]"; // Hosts and paths can identify end-user resources too.

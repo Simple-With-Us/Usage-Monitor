@@ -798,7 +798,10 @@ async function runUsagePollingSchedulerTickBody(
       // Sentry log only — never exposed on unauthenticated /api/ready.
       const failingNames = result.errors
         .slice(0, 5)
-        .map((entry) => `${entry.name}:${entry.code}`)
+        .map(
+          (entry) =>
+            `${entry.name}:${entry.code}:${entry.status ?? "no-status"}`
+        )
         .join(",");
       void logSchedulerDegraded({
         total: result.total,

@@ -45,6 +45,11 @@ describe("class/stack and explicit operational telemetry", () => {
     expect(sentryBeforeSendLog({ level: "warn", message: "ingest.failed", attributes: { route: "ingest/usage", reason: "TypeError", credentials: "denied" } } as never)).toEqual({ level: "warn", message: "ingest.failed", attributes: { route: "ingest/usage", reason: "TypeError" } });
     expect(sentryBeforeSendMetric({ name: "scheduler.tick", type: "counter", value: 1, attributes: { outcome: "ok", total: 4, prompt: "denied" } } as never)).toEqual({ name: "scheduler.tick", type: "counter", value: 1, attributes: { outcome: "ok", total: 4 } });
   });
+  it("preserves the Prisma code, the logs route and provider HTTP statuses", () => {
+    expect(sentryBeforeSendLog({ level: "warn", message: "ingest.failed", attributes: { route: "otlp/v1/logs", reason: "PrismaClientKnownRequestError", code: "P2002" } } as never)).toEqual({ level: "warn", message: "ingest.failed", attributes: { route: "otlp/v1/logs", reason: "PrismaClientKnownRequestError", code: "P2002" } });
+    expect(sentryBeforeSendLog({ level: "warn", message: "scheduler.provider_fetch_degraded", attributes: { failingProviders: "unusual-whales:HTTP_ERROR:401,langfuse:HTTP_ERROR:no-status" } } as never)).toEqual({ level: "warn", message: "scheduler.provider_fetch_degraded", attributes: { failingProviders: "unusual-whales:HTTP_ERROR:401,langfuse:HTTP_ERROR:no-status" } });
+    expect(sentryBeforeSendLog({ level: "warn", message: "scheduler.provider_fetch_degraded", attributes: { failingProviders: "unusual-whales:HTTP_ERROR:401 and a user prompt" } } as never)?.attributes).toEqual({ failingProviders: "[REDACTED]" });
+  });
   it("does not forward an arbitrary message or metric name", () => {
     expect(sentryBeforeSendLog({ level: "error", message: "denied user prompt" } as never)?.message).toBe("[REDACTED]");
     expect(sentryBeforeSendMetric({ name: "denied-user-content", type: "counter", value: 1 } as never)).toBeNull();
