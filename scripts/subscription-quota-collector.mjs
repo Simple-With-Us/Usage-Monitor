@@ -360,9 +360,13 @@ const PROVIDERS = {
       const planType =
         typeof tokenRecord.subscriptionType === "string"
           ? tokenRecord.subscriptionType.trim()
-          : typeof otherRecord.subscriptionType === "string"
-            ? otherRecord.subscriptionType.trim()
-            : null;
+          : typeof tokenRecord.subscription_type === "string"
+            ? tokenRecord.subscription_type.trim()
+            : typeof otherRecord.subscriptionType === "string"
+              ? otherRecord.subscriptionType.trim()
+              : typeof otherRecord.subscription_type === "string"
+                ? otherRecord.subscription_type.trim()
+                : null;
       const payload = await fetchJson(CLAUDE_USAGE_URL, {
         authorization: `Bearer ${token.value}`,
         "anthropic-beta": "oauth-2025-04-20",
