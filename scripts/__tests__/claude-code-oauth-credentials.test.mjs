@@ -129,6 +129,28 @@ describe("Claude provider credential source", () => {
     expect(headers.authorization).toBe("Bearer flat-only-token");
   });
 
+  it("passes a flat snake_case subscription_type through as the plan type", async () => {
+    process.env.CLAUDE_CODE_OAUTH_CREDENTIALS_JSON = JSON.stringify({
+      access_token: "flat-snake-token",
+      expires_at: Date.now() + 3_600_000,
+      subscription_type: "max_20x",
+    });
+    const fetchSpy = vi.fn(async () => ({
+      ok: true,
+      text: async () =>
+        JSON.stringify({
+          five_hour: { utilization: 10, resets_at: "2099-01-01T00:00:00Z" },
+        }),
+    }));
+    vi.stubGlobal("fetch", fetchSpy);
+    const result = await PROVIDERS.claude.fetch({ debug: false });
+    expect(result.skipped).toBeUndefined();
+    expect(result.context.planType).toBe("max_20x");
+    const headers = fetchSpy.mock.calls[0][1].headers;
+    // scan:allow(synthetic test fixture token, not a credential)
+    expect(headers.authorization).toBe("Bearer flat-snake-token");
+  });
+
   it("skips a flat record whose token is expired, distinct from a missing credential", async () => {
     process.env.CLAUDE_CODE_OAUTH_CREDENTIALS_JSON = JSON.stringify({
       accessToken: "flat-expired-token",
