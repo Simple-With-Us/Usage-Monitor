@@ -63,6 +63,29 @@ function metricsQuery(
   fromTimestamp: string,
   toTimestamp: string
 ): Record<string, unknown> {
+  // Metrics API v2 (GET /api/public/v2/metrics): the v1 endpoint was
+  // removed from Langfuse Cloud on 2026-11-16 (it now answers 410), and
+  // the v2 "traces" view no longer exists.  A trace count is the count of
+  // root observations in the observations view (one per trace), per
+  // Langfuse's deprecated-API migration guide.  The other views carry
+  // over unchanged.
+  if (view === "traces") {
+    return {
+      view: "observations",
+      dimensions: [],
+      metrics: [{ measure: "count", aggregation: "count" }],
+      filters: [
+        {
+          column: "isRootObservation",
+          operator: "=",
+          value: true,
+          type: "boolean",
+        },
+      ],
+      fromTimestamp,
+      toTimestamp,
+    };
+  }
   return {
     view,
     dimensions: [],
@@ -89,7 +112,7 @@ async function fetchMetrics(
     query: JSON.stringify(metricsQuery(view, fromTimestamp, toTimestamp)),
   });
   const response = await fetchJson(
-    `${host}/api/public/metrics?${query.toString()}`,
+    `${host}/api/public/v2/metrics?${query.toString()}`,
     { headers: { Authorization: `Basic ${apiKey}` } },
     fetchOptions(host)
   );
@@ -236,7 +259,7 @@ export async function fetchUsage(
       },
     },
     externalBilling: {
-      source: "langfuse-legacy-metrics",
+      source: "langfuse-metrics-v2",
       authoritative: true,
       records,
     },
