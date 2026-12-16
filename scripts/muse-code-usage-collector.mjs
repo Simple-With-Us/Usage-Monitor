@@ -10,8 +10,12 @@
 //      (5h rolling + weekly) via the existing /api/ingest/usage contract.
 //      When the CLI reports `allowance: null` with reason
 //      "server_sent_no_usage" (the current 5h window has not started —
-//      no Muse Code use yet), it emits the untouched 5h window instead
-//      of skipping: see quotaEventsFromMuseCodeNoUsage.
+//      no Muse Code use yet), it publishes nothing for that poll: the
+//      allowlisted diagnostic line records the class, and the last real
+//      readings stand until an authentic payload replaces them.  An
+//      earlier version emitted a synthetic untouched-5h event (100%
+//      remaining, no reset) for this class; downstream that read as a
+//      real fresh measurement, so the class now emits zero events.
 //
 // Why this runs on the Mac and not on the server: the /muse-code/key endpoint
 // is the one the Meta CLI itself calls with the OAuth token it stored in the
@@ -239,9 +243,10 @@ export const MUSE_CODE_NO_USAGE_REASON = "server_sent_no_usage";
 /**
  * The machine-readable `reason` from a `muse usage --json` document whose
  * allowance is null, or null when the document carries an allowance or no
- * usable reason.  Keeping this distinct from a dead CLI is the point: the
- * two states need opposite handling (emit a reading vs skip), and folding
- * both into "muse-cli-unavailable" hid a multi-day Muse Code outage
+ * usable reason.  Keeping this distinct from a dead CLI is the point: a
+ * stated reason means the CLI worked and the subscription answered, so
+ * the poll is recorded under its own class, and folding it into
+ * "muse-cli-unavailable" hid a multi-day Muse Code outage
  * (2026-12-04 → 2026-12-07) behind a label claiming the CLI was broken.
  */
 export function noAllowanceReasonFromMuseUsage(usage) {
@@ -392,49 +397,6 @@ export function quotaReadingsFromMuseCode(payload, { observedAt = new Date() } =
   return readings;
 }
 
-/**
- * The event for the CLI's server_sent_no_usage state.  The current 5h
- * window has not started — nobody has used Muse Code in it yet — so the
- * window is untouched: 100% remaining, 0% used, and no reset instant (the
- * window starts on first use, so the server cannot name one).  Only the
- * 5h window is emitted: the server sent no weekly figures in this state,
- * and inventing a weekly number would overstate the week (the last real
- * weekly reading can be well under 100%).  Usage Monitor's read model
- * keeps the latest weekly event, which stays accurate for exactly as
- * long as this state lasts — no usage can occur while the server reports
- * none.  Emitting this reading every tick is what keeps the provider's
- * windows listed and its "updated" stamp current instead of freezing at
- * the last real use, which is what stranded CodeCaps on a stale
- * single-window view from 2026-12-04 to 2026-12-07.
- */
-export function quotaEventsFromMuseCodeNoUsage(observedAt = new Date()) {
-  const occurredAtIso = (observedAt instanceof Date ? observedAt : new Date()).toISOString();
-  return [
-    buildQuotaEvent({
-      provider: PROVIDER,
-      service: SERVICE,
-      reading: {
-        bucketId: "rolling-5h",
-        label: "5h window",
-        quotaWindow: "5h",
-        remainingPercent: 100,
-        usedPercent: 0,
-        resetAt: null,
-        planType: null,
-        modelId: null,
-        remainingUnknown: false,
-        isExhausted: false,
-        metadataExtras: {
-          cli_reason: MUSE_CODE_NO_USAGE_REASON,
-          window_state: "not-started",
-        },
-      },
-      source: "api.meta.ai",
-      occurredAtIso,
-    }),
-  ];
-}
-
 /** Pure parser from a payload to the full quota event array (the shape the
  *  collector actually posts).  Convenience wrapper that mirrors the pattern
  *  used by the other collectors. */
@@ -576,7 +538,14 @@ export async function collectMuseCode({
       };
     }
     if (state.kind === "no-usage") {
-      // The window has not started; that is a reading, not an outage.
+      // The server sent no usage for this window, so there is no reading
+      // to publish: zero events — no numeric quota, no reset.  The last
+      // real 5h and weekly readings stand untouched, freshness does not
+      // advance, and no alert/nudge logic sees a value for this poll.
+      // (This branch used to emit a synthetic untouched-5h event; the
+      // read model took it as a real fresh 100% measurement.)  The
+      // allowlisted diagnostic still records the poll class, and main()
+      // logs it before the skip line.
       return {
         provider: PROVIDER,
         diagnostics: {
@@ -584,8 +553,9 @@ export async function collectMuseCode({
           rawWeeklyPresent: false,
           normalizedWeeklyPresent: false,
         },
-        status: "ok",
-        events: quotaEventsFromMuseCodeNoUsage(now),
+        status: "skipped",
+        reason: "muse-cli-no-usage",
+        events: [],
       };
     }
     if (state.kind === "no-allowance") {

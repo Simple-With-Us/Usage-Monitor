@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  MUSE_CODE_NO_USAGE_REASON,
   MUSE_CODE_PRODUCER_ID,
   collectMuseCode,
   museCodePollDiagnostics,
@@ -9,7 +8,6 @@ import {
   fetchMuseCodeKey,
   noAllowanceReasonFromMuseUsage,
   quotaEventsFromMuseCode,
-  quotaEventsFromMuseCodeNoUsage,
   quotaReadingsFromMuseCode,
   payloadFromMuseUsage,
   readMuseCodeAccessTokenFromKeychain,
@@ -522,22 +520,23 @@ describe("muse CLI source (default, no keychain call)", () => {
     hint: "the server sent no usage data for this subscription; this can happen before your first use in a new window",
   });
 
-  it("emits the untouched 5h window when the CLI reports server_sent_no_usage", async () => {
+  it("publishes nothing when the CLI reports server_sent_no_usage (diagnostic kept)", async () => {
     const execFileImpl = vi.fn(async () => ({ stdout: noUsageJson }));
     const result = await collectMuseCode({ execFileImpl, now: OBSERVED });
-    expect(result.status).toBe("ok");
-    expect(result.events).toHaveLength(1);
-    const [event] = result.events;
-    expect(event.label).toBe("5h window");
-    expect(event.credits).toBe(100);
-    expect(event.metadata.quotaWindow).toBe("5h");
-    expect(event.metadata.bucketId).toBe("rolling-5h");
-    expect(event.metadata.usedPercent).toBe(0);
-    expect(event.metadata.resetAt).toBeNull();
-    expect(event.metadata.isExhausted).toBe(false);
-    expect(event.metadata.cli_reason).toBe(MUSE_CODE_NO_USAGE_REASON);
-    expect(event.metadata.window_state).toBe("not-started");
-    expect(event.occurredAt).toBe(OBSERVED_ISO);
+    expect(result.status).toBe("skipped");
+    expect(result.reason).toBe("muse-cli-no-usage");
+    expect(result.events).toEqual([]);
+    // The allowlisted poll diagnostic still records the class, so the log
+    // alone distinguishes a no-usage poll from a dead CLI — but no numeric
+    // quota and no reset leave the collector for this poll.
+    expect(result.diagnostics).toEqual({
+      responseClass: "server_sent_no_usage",
+      rawWeeklyPresent: false,
+      normalizedWeeklyPresent: false,
+    });
+    expect(museCodePollDiagnosticsLine(result.diagnostics)).toBe(
+      "poll diagnostics: response-class=server_sent_no_usage raw-weekly-present=false normalized-weekly-present=false",
+    );
   });
 
   it("skips with muse-cli-no-allowance when the CLI states another reason", async () => {
@@ -594,17 +593,6 @@ describe("shared-contract compliance", () => {
   it("every event validates against the v2 ingest event schema", async () => {
     const { UsageTelemetryV2EventSchema } = await import("@jaywedgeworth22/congress-trading-shared");
     for (const event of quotaEventsFromMuseCode(goodPayload(), OBSERVED)) {
-      const parsed = UsageTelemetryV2EventSchema.safeParse(event);
-      expect(
-        parsed.success,
-        `${event.label}: ${JSON.stringify(parsed.error?.issues ?? [])}`,
-      ).toBe(true);
-    }
-  });
-
-  it("the no-usage 5h event validates against the v2 ingest event schema", async () => {
-    const { UsageTelemetryV2EventSchema } = await import("@jaywedgeworth22/congress-trading-shared");
-    for (const event of quotaEventsFromMuseCodeNoUsage(OBSERVED)) {
       const parsed = UsageTelemetryV2EventSchema.safeParse(event);
       expect(
         parsed.success,
@@ -690,5 +678,100 @@ describe("museCodePollDiagnostics (CC-237 allowlisted poll diagnostics)", () => 
     ).toBe(
       "poll diagnostics: response-class=window_only raw-weekly-present=false normalized-weekly-present=false",
     );
+  });
+});
+
+describe("no-usage poll sequence (regression fixture: synthetic 100% event)", () => {
+  let logSpy;
+  beforeEach(() => {
+    logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    logSpy.mockRestore();
+  });
+
+  const RESET_1_MS = 1795485725000;
+  const WEEKLY_RESET_MS = 1795996800000;
+  const RESET_3_MS = 1795572125000;
+
+  const realPollJson = (windowUsedPercent, windowResetsAtMs, weeklyUsedPercent, weeklyResetsAtMs) =>
+    JSON.stringify({
+      schemaVersion: 1,
+      allowance: {
+        tier: "x",
+        window: { usedPercent: windowUsedPercent, resetsAtMs: windowResetsAtMs },
+        weekly: { usedPercent: weeklyUsedPercent, resetsAtMs: weeklyResetsAtMs },
+      },
+    });
+
+  // The exact document shape the CLI prints for the allowance-null /
+  // server_sent_no_usage class (see the muse CLI source suite above).
+  const noUsagePollJson = JSON.stringify({
+    schemaVersion: 1,
+    allowance: null,
+    reason: "server_sent_no_usage",
+    hint: "the server sent no usage data for this subscription; this can happen before your first use in a new window",
+  });
+
+  // The read model keeps the latest event per bucket (projectQuotaWindows),
+  // so model the stored readings the same way: applying a poll's events to
+  // the store is exactly what ingest + projection do to the last readings.
+  const applyToStore = (store, events) => {
+    for (const event of events) store.set(event.metadata.bucketId, event);
+    return store;
+  };
+
+  it("real poll → no-usage poll → real 100% poll: the middle poll publishes nothing and overwrites nothing", async () => {
+    const documents = [
+      // (1) Real values: 5h 99% remaining with a reset, weekly present.
+      realPollJson(1, RESET_1_MS, 40, WEEKLY_RESET_MS),
+      // (2) Null allowance: the server sent no usage for this window.
+      noUsagePollJson,
+      // (3) A real 100% 5h (0% used) WITH an actual reset.
+      realPollJson(0, RESET_3_MS, 40, WEEKLY_RESET_MS),
+    ];
+    let call = 0;
+    const execFileImpl = vi.fn(async () => ({ stdout: documents[call++] }));
+    const store = new Map();
+
+    const first = await collectMuseCode({ execFileImpl, now: OBSERVED });
+    expect(first.status).toBe("ok");
+    expect(first.events).toHaveLength(2);
+    applyToStore(store, first.events);
+    expect(store.get("rolling-5h").credits).toBe(99);
+    expect(store.get("rolling-5h").metadata.resetAt).toBe(new Date(RESET_1_MS).toISOString());
+    expect(store.get("weekly").credits).toBe(60);
+    const afterFirst = new Map(store);
+
+    const second = await collectMuseCode({ execFileImpl, now: OBSERVED });
+    // Zero quota events from the no-usage poll, diagnostic still produced.
+    expect(second.events).toEqual([]);
+    expect(second.diagnostics).toEqual({
+      responseClass: "server_sent_no_usage",
+      rawWeeklyPresent: false,
+      normalizedWeeklyPresent: false,
+    });
+    applyToStore(store, second.events);
+    // Both last real readings survive untouched: same events, same values,
+    // same resets — nothing the poll published can replace them or make
+    // them look freshly measured.
+    expect(store).toEqual(afterFirst);
+    expect(store.get("rolling-5h").credits).toBe(99);
+    expect(store.get("rolling-5h").metadata.resetAt).toBe(new Date(RESET_1_MS).toISOString());
+    expect(store.get("weekly").credits).toBe(60);
+
+    const third = await collectMuseCode({ execFileImpl, now: OBSERVED });
+    expect(third.status).toBe("ok");
+    const fiveHour = third.events.find((e) => e.metadata.bucketId === "rolling-5h");
+    expect(fiveHour).toBeDefined();
+    expect(fiveHour.credits).toBe(100);
+    // A real 100% carries its reset; the synthetic event's null reset and
+    // not-started marker are exactly what must NOT appear on this class.
+    expect(fiveHour.metadata.resetAt).toBe(new Date(RESET_3_MS).toISOString());
+    expect(fiveHour.metadata.window_state).toBeUndefined();
+    applyToStore(store, third.events);
+    expect(store.get("rolling-5h").credits).toBe(100);
+    expect(store.get("rolling-5h").metadata.resetAt).toBe(new Date(RESET_3_MS).toISOString());
+    expect(store.get("weekly").credits).toBe(60);
   });
 });
