@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { loadHubSnapshot, hubBootstrapPlan, resolveDeliveryPolicy } from "./telemetry-hub/snapshot-config.mjs";
+import { loadHubSnapshot, hubBootstrapPlan, resolveDeliveryPolicy, applyDeliveryPolicy } from "./telemetry-hub/snapshot-config.mjs";
 
 const run = promisify(execFile);
 const bootstrap = fileURLToPath(new URL("./telemetry-hub/start-with-infisical.mjs", import.meta.url));
@@ -97,6 +97,17 @@ test("delivery policy: UM delivery needs the explicit opt-in AND the token", () 
   assert.deepEqual(resolveDeliveryPolicy({ TELEMETRY_HUB_UM_DELIVERY: "1", USAGE_INGEST_TOKEN: "   " }), { umDelivery: false, wantsUmDelivery: true, hasUsageIngestToken: false });
   assert.deepEqual(resolveDeliveryPolicy({}), { umDelivery: false, wantsUmDelivery: false, hasUsageIngestToken: false });
   assert.deepEqual(resolveDeliveryPolicy(undefined), { umDelivery: false, wantsUmDelivery: false, hasUsageIngestToken: false });
+});
+
+test("applyDeliveryPolicy clears the image-baked flags on opt-in and forces them otherwise", () => {
+  const optedIn = { TELEMETRY_HUB_UM_DELIVERY: "1", USAGE_INGEST_TOKEN: "tok", TELEMETRY_HUB_SENTRY_ONLY: "1", TELEMETRY_HUB_METADATA_ONLY: "1" };
+  assert.equal(applyDeliveryPolicy(optedIn).umDelivery, true);
+  assert.equal("TELEMETRY_HUB_SENTRY_ONLY" in optedIn, false);
+  assert.equal("TELEMETRY_HUB_METADATA_ONLY" in optedIn, false);
+  const sentryOnly = { TELEMETRY_HUB_SENTRY_ONLY: "0", TELEMETRY_HUB_METADATA_ONLY: "" };
+  assert.equal(applyDeliveryPolicy(sentryOnly).umDelivery, false);
+  assert.equal(sentryOnly.TELEMETRY_HUB_SENTRY_ONLY, "1");
+  assert.equal(sentryOnly.TELEMETRY_HUB_METADATA_ONLY, "1");
 });
 
 test("bootstrap modes cannot silently fallback when a token and snapshot are both set", () => snapshotFixture(async (path) => {

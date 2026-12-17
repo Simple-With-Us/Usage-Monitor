@@ -1,5 +1,5 @@
 import { main } from "./hub.mjs";
-import { resolveDeliveryPolicy } from "./snapshot-config.mjs";
+import { applyDeliveryPolicy } from "./snapshot-config.mjs";
 
 // The rollout defaults to one data policy regardless of injected overrides:
 // Sentry-only metadata delivery.  An explicit UM-delivery snapshot opts this
@@ -7,12 +7,10 @@ import { resolveDeliveryPolicy } from "./snapshot-config.mjs";
 // and the sender's ledger overlap gate keeps the cash ledger single-count.
 // UM delivery requires the unscoped ingest token from the same snapshot, so
 // an opt-in without the token stays Sentry-only rather than starting a UM
-// feed it cannot authenticate.
-const policy = resolveDeliveryPolicy(process.env);
-if (!policy.umDelivery) {
-  process.env.TELEMETRY_HUB_SENTRY_ONLY = "1";
-  process.env.TELEMETRY_HUB_METADATA_ONLY = "1";
-}
+// feed it cannot authenticate.  applyDeliveryPolicy also clears the flags
+// the container image bakes into ENV, which would otherwise keep the UM
+// sender disabled even for an opted-in deployment.
+applyDeliveryPolicy(process.env);
 delete process.env.INFISICAL_TOKEN;
 let destinationValid = false;
 try {

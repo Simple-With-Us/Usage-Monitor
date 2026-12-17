@@ -18,6 +18,22 @@ export function resolveDeliveryPolicy(snapshot) {
   return { umDelivery: wants && hasToken, wantsUmDelivery: wants, hasUsageIngestToken: hasToken };
 }
 
+/** Apply the delivery policy to the launch environment.  The container image
+ *  bakes TELEMETRY_HUB_SENTRY_ONLY=1 and TELEMETRY_HUB_METADATA_ONLY=1 as
+ *  ENV, so an opted-in deployment must clear both or hub.mjs would keep the
+ *  UM sender disabled; every other deployment gets both forced back on. */
+export function applyDeliveryPolicy(env = process.env) {
+  const policy = resolveDeliveryPolicy(env);
+  if (policy.umDelivery) {
+    delete env.TELEMETRY_HUB_SENTRY_ONLY;
+    delete env.TELEMETRY_HUB_METADATA_ONLY;
+  } else {
+    env.TELEMETRY_HUB_SENTRY_ONLY = "1";
+    env.TELEMETRY_HUB_METADATA_ONLY = "1";
+  }
+  return policy;
+}
+
 /** Read the explicitly mounted deployment snapshot; never search for credentials. */
 export async function loadHubSnapshot(path) {
   let handle;
