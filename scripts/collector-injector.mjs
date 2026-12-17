@@ -14,9 +14,15 @@ const PROFILES = Object.freeze({
   // token map (UM-1692): one ingest token for producer openai-codex and one hub
   // bearer, both named so the injector can hand them over on their own.
   codex: ["codex-usage-collector.mjs", "USAGE_INGEST_CODEX", "CODEX_TELEMETRY_HUB_TOKEN"],
+  // deepseek and fx have no telemetry-hub source yet (UM-1706), so their
+  // profiles deliver an ingest token only.  A LaunchAgent rewired onto one of
+  // these profiles must not enable the collector Sentry leg, because the
+  // bridge would resolve no hub bearer and hold the checkpoint back.
+  deepseek: ["deepseek-usage-collector.mjs", "USAGE_INGEST_DEEPSEEK"],
+  fx: ["fx-usage-collector.mjs", "FX_INGEST_TOKEN"],
 });
 const SETTINGS = ["HOME", "PATH", "TMPDIR", "LANG", "TZ", "USAGE_MACHINE_ID", "USAGE_MONITOR_INGEST_URL", "COLLECTOR_SENTRY_ENABLED", "COLLECTOR_TELEMETRY_HUB_ENDPOINT", "COLLECTOR_SENTRY_STATE_DIR"];
-const PROFILE_SETTINGS = { kimi: ["KIMI_CODE_HOME"], zcode: ["ZCODE_DB", "ZCODE_DATA_BASE_DIR"], "muse-code": [], codex: [] };
+const PROFILE_SETTINGS = { kimi: ["KIMI_CODE_HOME"], zcode: ["ZCODE_DB", "ZCODE_DATA_BASE_DIR"], "muse-code": [], codex: [], deepseek: [], fx: [] };
 
 function custody(path) {
   if (!isAbsolute(path)) throw new Error("invalid_custody");
@@ -97,6 +103,13 @@ export async function prepareCollector({ profile, mode, path, env = process.env,
   const childEnv = { COLLECTOR_STRICT_INJECTED_SECRETS: "1" };
   for (const key of [...SETTINGS, ...PROFILE_SETTINGS[profile]]) if (typeof env[key] === "string") childEnv[key] = env[key];
   Object.assign(childEnv, values);
+  // The collector Sentry bridge reads its bearer from the canonical
+  // COLLECTOR_TELEMETRY_HUB_TOKEN name (or the shared per-host map, which the
+  // injector strips).  A profile's own hub grant therefore lands under the
+  // canonical name too, so a collector running under the injector resolves a
+  // bearer without each collector knowing the aliasing exists (UM-1706).
+  const hubName = PROFILES[profile].slice(1).find((name) => name.endsWith("_TELEMETRY_HUB_TOKEN"));
+  if (hubName) childEnv.COLLECTOR_TELEMETRY_HUB_TOKEN = values[hubName];
   return { script: join(dirname(fileURLToPath(import.meta.url)), PROFILES[profile][0]), env: childEnv };
 }
 
