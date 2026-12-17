@@ -75,7 +75,13 @@ export async function decompress(path) {
   const zstdBin = process.env.ZSTD_BIN || "/opt/homebrew/bin/zstd";
   const workDir = mkdtempSync(join(tmpdir(), "deepseek-archive-"));
   const destination = join(workDir, "archive.jsonl");
-  const handle = await open(destination, "w+");
+  let handle;
+  try {
+    handle = await open(destination, "w+");
+  } catch (error) {
+    await rm(workDir, { recursive: true, force: true });
+    throw error;
+  }
   try {
     await new Promise((resolve, reject) => {
       const child = spawn(zstdBin, ["-dc", path], { stdio: ["ignore", handle.fd, "pipe"] });
