@@ -56,4 +56,12 @@ describe("deepseek archive decompress", () => {
     const after = readdirSync(dir).filter((name) => !before.has(name));
     expect(after).toEqual([]);
   });
+
+  it("leaves no temp file behind when the zstd child fails", async () => {
+    const { archive, script, dir } = fakeZstd("fail");
+    const before = new Set(readdirSync(dir));
+    await expect(decompress(archive, { zstdBin: script, tempDir: dir })).rejects.toThrow();
+    const after = readdirSync(dir).filter((name) => !before.has(name));
+    expect(after).toEqual([]);
+  });
 });

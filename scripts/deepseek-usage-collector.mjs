@@ -86,12 +86,9 @@ export async function decompress(path, { zstdBin = process.env.ZSTD_BIN || "/opt
         else reject(new Error(`zstd exited ${code}: ${stderr.trim().slice(0, 200)}`));
       });
     });
-  } finally {
-    await handle.close();
-  }
-  try {
     return await readFile(destination, "utf8");
   } finally {
+    await handle.close();
     await rm(destination, { force: true });
   }
 }
