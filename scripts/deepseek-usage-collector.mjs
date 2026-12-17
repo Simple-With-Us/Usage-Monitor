@@ -20,7 +20,7 @@
 
 
 import { spawn } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { open, readFile, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -64,6 +64,11 @@ function fail(message, code = 1) {
   process.exit(code);
 }
 
+// Only fixed installation paths reach the spawn sink: an environment- or
+// caller-supplied binary would put uncontrolled data on the command line
+// (CodeQL high), so the collector resolves zstd from this list or fails.
+export const ZSTD_BINARIES = ["/opt/homebrew/bin/zstd", "/usr/bin/zstd", "/usr/local/bin/zstd"];
+
 export async function decompress(path) {
   // Stream zstd's stdout to a temp file through spawn: execFile's maxBuffer
   // caps a piped stdout, so one oversize session archive (UM-1706 found a
@@ -72,7 +77,8 @@ export async function decompress(path) {
   // captured stream is a clipped stderr tail for the error message, and the
   // work directory comes from mkdtempSync so the written path is never
   // caller-controlled.
-  const zstdBin = process.env.ZSTD_BIN || "/opt/homebrew/bin/zstd";
+  const zstdBin = ZSTD_BINARIES.find((candidate) => existsSync(candidate));
+  if (!zstdBin) throw new Error("no zstd installation found");
   const workDir = mkdtempSync(join(tmpdir(), "deepseek-archive-"));
   const destination = join(workDir, "archive.jsonl");
   const handle = await open(destination, "w");
