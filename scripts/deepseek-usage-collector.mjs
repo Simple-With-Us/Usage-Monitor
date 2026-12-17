@@ -19,11 +19,11 @@
 //   ZSTD_BIN (default /opt/homebrew/bin/zstd)
 
 
-import { execFile } from "node:child_process";
-import { stat } from "node:fs/promises";
-import { homedir } from "node:os";
+import { spawn } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { open, rm, stat } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 
 import { flushCollectorSentry } from "./lib/collector-sentry-bridge.mjs";
@@ -48,7 +48,6 @@ import {
   walkFiles,
 } from "./lib/run-session-token-collector.mjs";
 
-const execFileAsync = promisify(execFile);
 const DRY = process.argv.includes("--dry-run");
 const DEBUG = process.argv.includes("--debug");
 const PRODUCER_ID = process.env.DEEPSEEK_PRODUCER_ID || DEEPSEEK_PRODUCER_ID;
@@ -65,13 +64,55 @@ function fail(message, code = 1) {
   process.exit(code);
 }
 
-async function decompress(path) {
+export async function decompress(path) {
+  // Stream zstd's stdout to a temp file through spawn: execFile's maxBuffer
+  // caps a piped stdout, so one oversize session archive (UM-1706 found a
+  // 144 MB one) failed to decompress on every pass, marked every future scan
+  // incomplete, and froze the collector's checkpoint forever.  The only
+  // captured stream is a clipped stderr tail for the error message, and the
+  // work directory comes from mkdtempSync so the written path is never
+  // caller-controlled.
   const zstdBin = process.env.ZSTD_BIN || "/opt/homebrew/bin/zstd";
-  const { stdout } = await execFileAsync(zstdBin, ["-dc", path], {
-    encoding: "utf8",
-    maxBuffer: 128 * 1024 * 1024,
-  });
-  return stdout;
+  const workDir = mkdtempSync(join(tmpdir(), "deepseek-archive-"));
+  const destination = join(workDir, "archive.jsonl");
+  let handle;
+  try {
+    handle = await open(destination, "w+");
+  } catch (error) {
+    await rm(workDir, { recursive: true, force: true });
+    throw error;
+  }
+  try {
+    await new Promise((resolve, reject) => {
+      const child = spawn(zstdBin, ["-dc", path], { stdio: ["ignore", handle.fd, "pipe"] });
+      let stderr = "";
+      child.stderr?.on("data", (chunk) => {
+        stderr += chunk;
+        if (stderr.length > 4096) stderr = stderr.slice(0, 4096);
+      });
+      child.on("error", reject);
+      child.on("close", (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`zstd exited ${code}: ${stderr.trim().slice(0, 200)}`));
+      });
+    });
+    // Read back through the already-open handle at explicit offsets:
+    // reopening by path (readFile(destination)) is the file-system race
+    // CodeQL flagged, and the child's writes through the shared fd leave
+    // the handle offset at the end, so position must be stated.
+    const { size } = await handle.stat();
+    const buffer = Buffer.alloc(size);
+    let offset = 0;
+    while (offset < size) {
+      const { bytesRead } = await handle.read(buffer, offset, size - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    return buffer.toString("utf8");
+  } finally {
+    await handle.close();
+    await rm(workDir, { recursive: true, force: true });
+  }
 }
 
 function defaultHomes() {
