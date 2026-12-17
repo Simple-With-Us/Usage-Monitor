@@ -21,7 +21,7 @@
 
 import { spawn } from "node:child_process";
 import { mkdtempSync } from "node:fs";
-import { open, readFile, rm, stat } from "node:fs/promises";
+import { open, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -75,7 +75,7 @@ export async function decompress(path) {
   const zstdBin = process.env.ZSTD_BIN || "/opt/homebrew/bin/zstd";
   const workDir = mkdtempSync(join(tmpdir(), "deepseek-archive-"));
   const destination = join(workDir, "archive.jsonl");
-  const handle = await open(destination, "w");
+  const handle = await open(destination, "w+");
   try {
     await new Promise((resolve, reject) => {
       const child = spawn(zstdBin, ["-dc", path], { stdio: ["ignore", handle.fd, "pipe"] });
@@ -90,7 +90,19 @@ export async function decompress(path) {
         else reject(new Error(`zstd exited ${code}: ${stderr.trim().slice(0, 200)}`));
       });
     });
-    return await readFile(destination, "utf8");
+    // Read back through the already-open handle at explicit offsets:
+    // reopening by path (readFile(destination)) is the file-system race
+    // CodeQL flagged, and the child's writes through the shared fd leave
+    // the handle offset at the end, so position must be stated.
+    const { size } = await handle.stat();
+    const buffer = Buffer.alloc(size);
+    let offset = 0;
+    while (offset < size) {
+      const { bytesRead } = await handle.read(buffer, offset, size - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    return buffer.toString("utf8");
   } finally {
     await handle.close();
     await rm(workDir, { recursive: true, force: true });
