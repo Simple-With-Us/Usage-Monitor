@@ -20,8 +20,8 @@
 
 
 import { spawn } from "node:child_process";
+import { mkdtempSync } from "node:fs";
 import { open, readFile, rm, stat } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -64,13 +64,17 @@ function fail(message, code = 1) {
   process.exit(code);
 }
 
-export async function decompress(path, { zstdBin = process.env.ZSTD_BIN || "/opt/homebrew/bin/zstd", tempDir = tmpdir() } = {}) {
+export async function decompress(path) {
   // Stream zstd's stdout to a temp file through spawn: execFile's maxBuffer
   // caps a piped stdout, so one oversize session archive (UM-1706 found a
   // 144 MB one) failed to decompress on every pass, marked every future scan
   // incomplete, and froze the collector's checkpoint forever.  The only
-  // captured stream is a clipped stderr tail for the error message.
-  const destination = join(tempDir, `deepseek-archive-${process.pid}-${randomUUID()}.jsonl`);
+  // captured stream is a clipped stderr tail for the error message, and the
+  // work directory comes from mkdtempSync so the written path is never
+  // caller-controlled.
+  const zstdBin = process.env.ZSTD_BIN || "/opt/homebrew/bin/zstd";
+  const workDir = mkdtempSync(join(tmpdir(), "deepseek-archive-"));
+  const destination = join(workDir, "archive.jsonl");
   const handle = await open(destination, "w");
   try {
     await new Promise((resolve, reject) => {
@@ -89,7 +93,7 @@ export async function decompress(path, { zstdBin = process.env.ZSTD_BIN || "/opt
     return await readFile(destination, "utf8");
   } finally {
     await handle.close();
-    await rm(destination, { force: true });
+    await rm(workDir, { recursive: true, force: true });
   }
 }
 

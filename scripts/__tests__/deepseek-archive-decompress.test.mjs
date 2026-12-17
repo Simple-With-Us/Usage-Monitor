@@ -9,10 +9,14 @@ import { decompress } from "../deepseek-usage-collector.mjs";
 // cap; the collector must still read it, because a single oversize archive
 // used to mark every future scan incomplete and freeze the checkpoint.
 const OVERSIZE_BYTES = 129 * 1024 * 1024;
+const WORK_PREFIX = "deepseek-archive-";
 
 const cleanup = [];
+const savedZstdBin = process.env.ZSTD_BIN;
 afterEach(() => {
   while (cleanup.length) rmSync(cleanup.pop(), { recursive: true, force: true });
+  if (savedZstdBin === undefined) delete process.env.ZSTD_BIN;
+  else process.env.ZSTD_BIN = savedZstdBin;
 });
 
 function fakeZstd(behavior) {
@@ -33,35 +37,38 @@ function fakeZstd(behavior) {
   chmodSync(script, 0o755);
   const archive = join(dir, "session.v3.jsonl.zstd");
   writeFileSync(archive, "anything");
-  return { dir, archive, script };
+  return { archive, script };
 }
+
+const workDirs = () => readdirSync(tmpdir()).filter((name) => name.startsWith(WORK_PREFIX));
 
 describe("deepseek archive decompress", () => {
   it("decompresses an archive larger than the old execFile stdout cap", () => {
-    const { archive, script, dir } = fakeZstd("oversize");
-    return decompress(archive, { zstdBin: script, tempDir: dir }).then((text) => {
+    const { archive, script } = fakeZstd("oversize");
+    process.env.ZSTD_BIN = script;
+    return decompress(archive).then((text) => {
       expect(text.length).toBeGreaterThan(128 * 1024 * 1024);
     });
   }, 120_000);
 
   it("surfaces a failing zstd child instead of returning partial output", () => {
     const { archive, script } = fakeZstd("fail");
-    return expect(decompress(archive, { zstdBin: script })).rejects.toThrow();
+    process.env.ZSTD_BIN = script;
+    return expect(decompress(archive)).rejects.toThrow();
   });
 
-  it("leaves no temp file behind", async () => {
-    const { archive, script, dir } = fakeZstd("small");
-    const before = new Set(readdirSync(dir));
-    await decompress(archive, { zstdBin: script, tempDir: dir });
-    const after = readdirSync(dir).filter((name) => !before.has(name));
-    expect(after).toEqual([]);
-  });
-
-  it("leaves no temp file behind when the zstd child fails", async () => {
-    const { archive, script, dir } = fakeZstd("fail");
-    const before = new Set(readdirSync(dir));
-    await expect(decompress(archive, { zstdBin: script, tempDir: dir })).rejects.toThrow();
-    const after = readdirSync(dir).filter((name) => !before.has(name));
-    expect(after).toEqual([]);
+  it("leaves no work directory behind on success or failure", async () => {
+    const { archive, script } = fakeZstd("small");
+    process.env.ZSTD_BIN = script;
+    await decompress(archive);
+    expect(workDirs()).toEqual([]);
+    const dir = mkdtempSync(join(tmpdir(), "deepseek-decompress-"));
+    cleanup.push(dir);
+    const missing = join(dir, "missing-zstd");
+    writeFileSync(missing, "#!/bin/sh\nexit 127\n");
+    chmodSync(missing, 0o755);
+    process.env.ZSTD_BIN = missing;
+    await expect(decompress(archive)).rejects.toThrow();
+    expect(workDirs()).toEqual([]);
   });
 });
