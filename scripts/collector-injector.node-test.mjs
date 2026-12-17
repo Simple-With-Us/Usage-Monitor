@@ -10,7 +10,11 @@ import { resolveCollectorToken, configureCollectorSentryToken } from "./lib/run-
 
 const project = "86e35e51-91bc-4dfd-a045-4484726b9c40";
 const metadata = { workspace: project, permissions: ["read"], scopes: [{ environment: "prod", secretPath: "/telemetry" }], expiresAt: "2999-01-01T00:00:00Z" };
-const pairs = { kimi: ["KIMI_CODE_INGEST_TOKEN", "KIMI_CODE_TELEMETRY_HUB_TOKEN"], zcode: ["ZCODE_INGEST_TOKEN", "ZCODE_TELEMETRY_HUB_TOKEN"], "muse-code": ["MUSE_CODE_ACCESS_TOKEN", "USAGE_INGEST_MUSE_CODE"], codex: ["USAGE_INGEST_CODEX", "CODEX_TELEMETRY_HUB_TOKEN"] };
+const pairs = { kimi: ["KIMI_CODE_INGEST_TOKEN", "KIMI_CODE_TELEMETRY_HUB_TOKEN"], zcode: ["ZCODE_INGEST_TOKEN", "ZCODE_TELEMETRY_HUB_TOKEN"], "muse-code": ["MUSE_CODE_ACCESS_TOKEN", "USAGE_INGEST_MUSE_CODE"], codex: ["USAGE_INGEST_CODEX", "CODEX_TELEMETRY_HUB_TOKEN"], deepseek: ["USAGE_INGEST_DEEPSEEK"], fx: ["FX_INGEST_TOKEN"] };
+// A profile that delivers a hub bearer also lands it under the canonical name
+// the collector Sentry bridge reads (UM-1706); profiles without a hub source
+// do not.
+const expectedChildEnvKeys = (profile) => ["COLLECTOR_STRICT_INJECTED_SECRETS", ...pairs[profile], ...(pairs[profile].some((name) => name.endsWith("_TELEMETRY_HUB_TOKEN")) ? ["COLLECTOR_TELEMETRY_HUB_TOKEN"] : [])];
 function fixture(t, auth = { token: "st.sentinel" }) {
   const dir = mkdtempSync(join(tmpdir(), "collector-injector-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -30,7 +34,10 @@ test("all profiles use exact scope and isolated child environments", async (t) =
   for (const profile of Object.keys(pairs)) {
     const fake = fakeFetch(profile);
     const result = await prepareCollector({ profile, mode: "service-token", path, env: { HOME: "/home/test", NODE_OPTIONS: "sentinel", USAGE_INGEST_TOKEN: "sentinel", COLLECTOR_TELEMETRY_HUB_TOKEN: "sentinel" }, fetchImpl: fake.fetchImpl });
-    assert.deepEqual(Object.keys(result.env).sort(), ["COLLECTOR_STRICT_INJECTED_SECRETS", "HOME", ...pairs[profile]].sort());
+    assert.deepEqual(Object.keys(result.env).sort(), ["HOME", ...expectedChildEnvKeys(profile)].sort());
+    const hubName = pairs[profile].find((name) => name.endsWith("_TELEMETRY_HUB_TOKEN"));
+    if (hubName) assert.equal(result.env.COLLECTOR_TELEMETRY_HUB_TOKEN, `value-${hubName}`);
+    else assert.equal("COLLECTOR_TELEMETRY_HUB_TOKEN" in result.env, false);
     assert.match(result.script, new RegExp(`${profile === "kimi" ? "kimi" : profile}-usage-collector\\.mjs$`));
     const query = new URL(fake.calls[1].url).searchParams;
     for (const [key, value] of Object.entries({ workspaceId: project, environment: "prod", secretPath: "/telemetry", include_imports: "false", recursive: "false", expandSecretReferences: "false" })) assert.equal(query.get(key), value);
@@ -58,7 +65,7 @@ test("raw ASCII service-token custody supports every profile without changing th
       const result = await prepareCollector({ profile, mode: "service-token", path, env: {}, fetchImpl: fake.fetchImpl });
       assert.equal(fake.calls.length, 2);
       for (const call of fake.calls) assert.equal(call.options.headers.authorization, "Bearer st.raw-sentinel");
-      assert.deepEqual(Object.keys(result.env).sort(), ["COLLECTOR_STRICT_INJECTED_SECRETS", ...pairs[profile]].sort());
+      assert.deepEqual(Object.keys(result.env).sort(), expectedChildEnvKeys(profile).sort());
       assert.equal(JSON.stringify(result).includes("st.raw-sentinel"), false);
       assert.equal(readFileSync(path, "utf8"), raw);
     }
