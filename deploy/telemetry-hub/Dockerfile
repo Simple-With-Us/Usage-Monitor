@@ -14,7 +14,6 @@ WORKDIR /app
 COPY deploy/telemetry-hub/package.json deploy/telemetry-hub/package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY scripts/telemetry-hub ./scripts/telemetry-hub
-COPY scripts/lib/fleet-secrets.mjs ./scripts/lib/fleet-secrets.mjs
 RUN groupadd --gid 10001 telemetry \
   && useradd --uid 10001 --gid 10001 --home-dir /data --no-create-home --shell /usr/sbin/nologin telemetry \
   && mkdir /data && chown 10001:10001 /data
