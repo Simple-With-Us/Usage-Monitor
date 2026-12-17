@@ -4,7 +4,19 @@ import { isAbsolute } from "node:path";
 import { parseReceiverSources } from "./otlp-receiver.mjs";
 
 const KEYS = ["SENTRY_OTLP_ENDPOINT", "SENTRY_PUBLIC_KEY", "TELEMETRY_HUB_SOURCES_JSON"];
+// Optional UM-delivery keys (UM-1706): an explicit opt-in plus the unscoped
+// ingest token the sender posts with.  A snapshot that carries either must
+// carry both, so the hub never enables a UM feed it cannot authenticate.
+const OPTIONAL_KEYS = ["TELEMETRY_HUB_UM_DELIVERY", "USAGE_INGEST_TOKEN"];
 const MAX_BYTES = 1024 * 1024;
+
+/** The delivery policy a snapshot implies.  UM delivery is on only when the
+ *  snapshot explicitly opts in AND carries the ingest token it needs. */
+export function resolveDeliveryPolicy(snapshot) {
+  const wants = snapshot?.TELEMETRY_HUB_UM_DELIVERY === "1";
+  const hasToken = typeof snapshot?.USAGE_INGEST_TOKEN === "string" && snapshot.USAGE_INGEST_TOKEN.trim().length > 0;
+  return { umDelivery: wants && hasToken, wantsUmDelivery: wants, hasUsageIngestToken: hasToken };
+}
 
 /** Read the explicitly mounted deployment snapshot; never search for credentials. */
 export async function loadHubSnapshot(path) {
@@ -17,11 +29,22 @@ export async function loadHubSnapshot(path) {
     const text = await handle.readFile("utf8");
     if (Buffer.byteLength(text) > MAX_BYTES) throw new Error();
     const config = JSON.parse(text);
-    if (!config || typeof config !== "object" || Array.isArray(config) || Object.keys(config).length !== KEYS.length || KEYS.some((key) => typeof config[key] !== "string" || !config[key].trim())) throw new Error();
+    if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error();
+    const known = new Set([...KEYS, ...OPTIONAL_KEYS]);
+    const keys = Object.keys(config);
+    if (keys.length > known.size || keys.some((key) => !known.has(key))) throw new Error();
+    if (KEYS.some((key) => typeof config[key] !== "string" || !config[key].trim())) throw new Error();
     const destination = new URL(config.SENTRY_OTLP_ENDPOINT);
     if (destination.protocol !== "https:" || !(destination.hostname === "sentry.io" || destination.hostname.endsWith(".sentry.io")) || !/^\/api\/\d+\/integration\/otlp\/?$/.test(destination.pathname) || destination.username || destination.password || destination.search || destination.hash || !/^[a-f0-9]+$/i.test(config.SENTRY_PUBLIC_KEY)) throw new Error();
     parseReceiverSources(config.TELEMETRY_HUB_SOURCES_JSON);
-    return Object.fromEntries(KEYS.map((key) => [key, config[key]]));
+    const optional = {};
+    for (const key of OPTIONAL_KEYS) {
+      if (config[key] !== undefined) {
+        if (typeof config[key] !== "string" || !config[key].trim()) throw new Error();
+        optional[key] = config[key];
+      }
+    }
+    return Object.fromEntries([...KEYS.map((key) => [key, config[key]]), ...Object.entries(optional)]);
   } catch { throw new Error("Hub snapshot is missing, insecure or invalid"); }
   finally { await handle?.close(); }
 }

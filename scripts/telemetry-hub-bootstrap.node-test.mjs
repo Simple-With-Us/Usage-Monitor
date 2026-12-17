@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { loadHubSnapshot, hubBootstrapPlan } from "./telemetry-hub/snapshot-config.mjs";
+import { loadHubSnapshot, hubBootstrapPlan, resolveDeliveryPolicy } from "./telemetry-hub/snapshot-config.mjs";
 
 const run = promisify(execFile);
 const bootstrap = fileURLToPath(new URL("./telemetry-hub/start-with-infisical.mjs", import.meta.url));
@@ -71,6 +71,33 @@ test("snapshot rejects malformed, unknown, missing, wrongly typed or unsafe fiel
     await assert.rejects(loadHubSnapshot(path), (error) => error.message === "Hub snapshot is missing, insecure or invalid");
   }
 }));
+
+test("snapshot accepts optional UM-delivery keys and returns them", () => snapshotFixture(async (path) => {
+  const extended = { ...snapshot, TELEMETRY_HUB_UM_DELIVERY: "1", USAGE_INGEST_TOKEN: "test-only-unscoped-00000000000000000000" };
+  await writeFile(path, JSON.stringify(extended), { mode: 0o600 });
+  const loaded = await loadHubSnapshot(path);
+  assert.equal(loaded.TELEMETRY_HUB_UM_DELIVERY, "1");
+  assert.equal(loaded.USAGE_INGEST_TOKEN, "test-only-unscoped-00000000000000000000");
+  const plan = await hubBootstrapPlan({ TELEMETRY_HUB_CONFIG_FILE: path });
+  assert.equal(plan.env.TELEMETRY_HUB_UM_DELIVERY, "1");
+  assert.equal(plan.env.USAGE_INGEST_TOKEN, extended.USAGE_INGEST_TOKEN);
+}));
+
+test("snapshot rejects an unknown key and empty optional values without echo", () => snapshotFixture(async (path) => {
+  await writeFile(path, JSON.stringify({ ...snapshot, UNKNOWN: "x" }), { mode: 0o600 });
+  await assert.rejects(loadHubSnapshot(path), (error) => error.message === "Hub snapshot is missing, insecure or invalid");
+  await writeFile(path, JSON.stringify({ ...snapshot, TELEMETRY_HUB_UM_DELIVERY: "1", USAGE_INGEST_TOKEN: "  " }), { mode: 0o600 });
+  await assert.rejects(loadHubSnapshot(path), (error) => error.message === "Hub snapshot is missing, insecure or invalid");
+}));
+
+test("delivery policy: UM delivery needs the explicit opt-in AND the token", () => {
+  assert.deepEqual(resolveDeliveryPolicy({ TELEMETRY_HUB_UM_DELIVERY: "1", USAGE_INGEST_TOKEN: "tok" }), { umDelivery: true, wantsUmDelivery: true, hasUsageIngestToken: true });
+  assert.deepEqual(resolveDeliveryPolicy({ TELEMETRY_HUB_UM_DELIVERY: "1" }), { umDelivery: false, wantsUmDelivery: true, hasUsageIngestToken: false });
+  assert.deepEqual(resolveDeliveryPolicy({ USAGE_INGEST_TOKEN: "tok" }), { umDelivery: false, wantsUmDelivery: false, hasUsageIngestToken: true });
+  assert.deepEqual(resolveDeliveryPolicy({ TELEMETRY_HUB_UM_DELIVERY: "1", USAGE_INGEST_TOKEN: "   " }), { umDelivery: false, wantsUmDelivery: true, hasUsageIngestToken: false });
+  assert.deepEqual(resolveDeliveryPolicy({}), { umDelivery: false, wantsUmDelivery: false, hasUsageIngestToken: false });
+  assert.deepEqual(resolveDeliveryPolicy(undefined), { umDelivery: false, wantsUmDelivery: false, hasUsageIngestToken: false });
+});
 
 test("bootstrap modes cannot silently fallback when a token and snapshot are both set", () => snapshotFixture(async (path) => {
   await assert.rejects(hubBootstrapPlan({ INFISICAL_TOKEN: "intended-token", TELEMETRY_HUB_CONFIG_FILE: path }), /mutually exclusive/);
