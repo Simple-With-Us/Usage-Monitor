@@ -1,4 +1,5 @@
 import runpy
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,8 +22,9 @@ class SigningGateTests(unittest.TestCase):
         }
 
     def check(self, bundle_id, blobs):
-        script["check_bundle"](Path("executable"), Path("profile"), bundle_id,
-                               decode=lambda *args: blobs["signature" if "codesign" in args[0] else "profile"])
+        script["check_bundle"](Path("Bundle.app"), Path("executable"), Path("profile"), bundle_id,
+                               decode=lambda *args: blobs["signature" if "codesign" in args[0] else "profile"],
+                               run=lambda *args, **kwargs: None)
 
     def test_both_bundles_pass_with_matching_signature_and_profile(self):
         for bundle in (app_id, widget_id):
@@ -46,6 +48,35 @@ class SigningGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "do not authorize this bundle ID"):
             self.check(widget_id, blobs)
 
+    def test_reject_invalid_signature_before_inspecting_entitlements(self):
+        for suffix, bundle_id in (("app", app_id), ("appex", widget_id)):
+            with self.subTest(bundle_id=bundle_id):
+                bundle = Path("Bundle." + suffix)
+
+                def reject(command, **kwargs):
+                    self.assertEqual(command, ("/usr/bin/codesign", "--verify", "--strict", str(bundle)))
+                    self.assertTrue(kwargs["check"])
+                    raise subprocess.CalledProcessError(1, command)
+
+                with self.assertRaisesRegex(ValueError, bundle_id + ": code signature verification failed"):
+                    script["check_bundle"](
+                        bundle, Path("executable"), Path("profile"), bundle_id, run=reject,
+                        decode=lambda *args: self.fail("invalid signature reached entitlement display"),
+                    )
+
+    def test_ipa_rejects_traversal_and_symlinks_before_verification(self):
+        for name, mode in (("../outside", stat.S_IFREG), ("link", stat.S_IFLNK)):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
+                ipa = Path(root) / "test.ipa"
+                self.make_ipa(ipa)
+                with zipfile.ZipFile(ipa, "a") as package:
+                    member = zipfile.ZipInfo("Payload/Test.app/" + name)
+                    member.create_system = 3
+                    member.external_attr = mode << 16
+                    package.writestr(member, "ignored")
+                with self.assertRaisesRegex(ValueError, "unsafe|unsupported"):
+                    script["verify"](ipa, check=lambda *args: self.fail("unsafe package reached codesign"))
+
     def make_ipa(self, ipa, *, include_widget=True, include_widget_profile=True):
         with zipfile.ZipFile(ipa, "w") as package:
             app = "Payload/Test.app"
@@ -65,7 +96,10 @@ class SigningGateTests(unittest.TestCase):
             ipa = Path(root) / "test.ipa"
             seen = []
 
-            def check(binary, profile, bundle_id):
+            def check(bundle, binary, profile, bundle_id):
+                self.assertEqual(bundle.suffix, ".app" if bundle_id == app_id else ".appex")
+                self.assertEqual(binary.parent, bundle)
+                self.assertEqual(plistlib.loads((bundle / "Info.plist").read_bytes())["CFBundleIdentifier"], bundle_id)
                 self.assertEqual(binary.read_text(), bundle_id)
                 self.assertEqual(profile.read_text(), "test-profile")
                 seen.append(bundle_id)
