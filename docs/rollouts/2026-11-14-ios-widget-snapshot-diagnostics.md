@@ -40,3 +40,28 @@ After any change, the next `ios-ship.yml` run regenerates the managed App Store 
 - **Shared Storage: Available, Snapshot Source: None written** → the container resolves in the app too, and the writer is the remaining suspect.
 
 On-device proof requires the shipped build; CI green is not device proof.
+
+## Dec 18 follow-up
+
+Jay's new screenshot shows a WidgetKit skeleton on the Home Screen, not the
+older empty-state message. A skeleton does not prove which part of timeline
+delivery failed. The three unexpired provisioning profiles cached on the Mac
+for the listed identifiers lacked the expected App Group; the profiles from
+Jay's installed TestFlight build were not available to compare. The last
+actual Client upload identified in the workflow logs was build 202612081737;
+later green no-op ship runs are not evidence of a new Client build.
+
+The Client ship now checks both actual signed archive bundles and their
+embedded provisioning profiles before export or upload. A missing group
+fails with the affected bundle and entitlement source. The Local ship is
+unchanged. Passing this check establishes archive signing, not export re-signing
+or a successful Home Screen timeline on a physical device.
+
+After confirming or correcting the group assignment at Apple, archive again
+with fresh profiles. Install the resulting Client build on an iPhone, open the
+app and refresh once, verify Widgets reports Shared Storage available and a
+fresh Client snapshot, then confirm the medium Home Screen widget replaces the
+skeleton with the real budget. Also check a second topic (e.g. Mac or Quotas).
+If storage is available and fresh but the actual Home Screen still shows a
+skeleton, capture WidgetKit extension launch/timeline diagnostics; do not
+classify that result as another provisioning failure.

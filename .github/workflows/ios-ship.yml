@@ -153,7 +153,9 @@ jobs:
 
       - name: Verify in-repo ios-fleet pin
         if: steps.gate.outputs.should_ship == '1'
-        run: bash scripts/ios-fleet-pin.sh --check
+        run: |
+          bash scripts/ios-fleet-pin.sh --check
+          python3 scripts/ios-fleet/test-usage-widget-app-group.py
 
       - name: Assert stable Xcode and a non-beta host OS
         if: steps.gate.outputs.should_ship == '1'
