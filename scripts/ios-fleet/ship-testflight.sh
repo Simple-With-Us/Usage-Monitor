@@ -1617,6 +1617,12 @@ xcodebuild archive \
 ARCHIVE_RC="${PIPESTATUS[0]:-$?}"
 set -e
 [[ $ARCHIVE_RC -eq 0 ]] || die "archive failed (rc=$ARCHIVE_RC); see ${LOG_DIR}/archive.log"
+# Source entitlements alone cannot prove the app and widget can exchange data.
+# Catch an unprovisioned Client archive before distributing another broken widget.
+if [[ "$APP_KEY" == "usage" ]]; then
+  python3 "${FLEET_DIR}/verify-usage-widget-app-group.py" "$ARCHIVE_PATH" \
+    || die "Usage Client/widget App Group validation failed"
+fi
 upload_sentry_artifacts
 
 EXPORT_PLIST_UPLOAD="${FLEET_DIR}/ExportOptions-appstore.plist"
