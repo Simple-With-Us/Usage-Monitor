@@ -64,6 +64,18 @@ class SigningGateTests(unittest.TestCase):
                         decode=lambda *args: self.fail("invalid signature reached entitlement display"),
                     )
 
+    def test_signature_failure_preserves_codesign_stderr(self):
+        def reject(command, **kwargs):
+            raise subprocess.CalledProcessError(
+                1, command, stderr=b"Bundle.app: code object is not signed at all\n")
+
+        with self.assertRaisesRegex(
+                ValueError, "code signature verification failed: Bundle.app: code object is not signed at all"):
+            script["check_bundle"](
+                Path("Bundle.app"), Path("executable"), Path("profile"), app_id, run=reject,
+                decode=lambda *args: self.fail("invalid signature reached entitlement display"),
+            )
+
     def test_ipa_rejects_traversal_and_symlinks_before_verification(self):
         for name, mode in (("../outside", stat.S_IFREG), ("link", stat.S_IFLNK)):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as root:

@@ -28,8 +28,13 @@ def check_bundle(bundle, executable, mobileprovision, bundle_id,
     try:
         run(("/usr/bin/codesign", "--verify", "--strict", str(bundle)),
             capture_output=True, check=True)
-    except (OSError, subprocess.CalledProcessError):
-        raise ValueError(f"{prefix} code signature verification failed") from None
+    except (OSError, subprocess.CalledProcessError) as err:
+        detail = getattr(err, "stderr", None) or ""
+        if isinstance(detail, bytes):
+            detail = detail.decode(errors="replace")
+        detail = " ".join(detail.split())
+        raise ValueError(f"{prefix} code signature verification failed"
+                         + (f": {detail}" if detail else "")) from None
     try:
         signature = decode("/usr/bin/codesign", "-d", "--entitlements", "-", str(executable))
     except (OSError, ValueError, plistlib.InvalidFileException, subprocess.CalledProcessError):
