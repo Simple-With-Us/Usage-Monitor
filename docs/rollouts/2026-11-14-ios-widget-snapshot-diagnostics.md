@@ -51,11 +51,14 @@ Jay's installed TestFlight build were not available to compare. The last
 actual Client upload identified in the workflow logs was build 202612081737;
 later green no-op ship runs are not evidence of a new Client build.
 
-The Client ship now checks both actual signed archive bundles and their
-embedded provisioning profiles before export or upload. A missing group
-fails with the affected bundle and entitlement source. The Local ship is
-unchanged. Passing this check establishes archive signing, not export re-signing
-or a successful Home Screen timeline on a physical device.
+The first gate ran against an unsigned intermediate archive and blocked the
+release before signing. The Client ship now exports a signed IPA first,
+checks both signed executables and their embedded profiles in that package,
+then uploads the same package. Export-only and upload-only Client commands
+also check the IPA; the Local ship is unchanged. A missing group fails with
+the affected bundle and entitlement source. Passing this check establishes
+the signed upload artifact, not a successful Home Screen timeline on a
+physical device.
 
 After confirming or correcting the group assignment at Apple, archive again
 with fresh profiles. Install the resulting Client build on an iPhone, open the
