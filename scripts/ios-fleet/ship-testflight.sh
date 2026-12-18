@@ -1469,8 +1469,15 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   exit 0
 fi
 
+verify_usage_widget_ipa() {
+  [[ "$APP_KEY" == "usage" ]] || return 0
+  python3 "${FLEET_DIR}/verify-usage-widget-app-group.py" "$1" \
+    || die "Usage Client/widget signed IPA App Group validation failed"
+}
+
 if [[ -n "$UPLOAD_ONLY_IPA" ]]; then
   [[ -f "$UPLOAD_ONLY_IPA" ]] || die "package not found: $UPLOAD_ONLY_IPA"
+  verify_usage_widget_ipa "$UPLOAD_ONLY_IPA"
   [[ "$AUTH_MODE" == "api_key" ]] || die "upload-only requires a complete Infisical-synced ASC credential tuple"
   link_private_key "$ASC_KEY_PATH" "$ASC_KEY_ID"
   log "uploading existing package via altool (api key)"
@@ -1617,12 +1624,6 @@ xcodebuild archive \
 ARCHIVE_RC="${PIPESTATUS[0]:-$?}"
 set -e
 [[ $ARCHIVE_RC -eq 0 ]] || die "archive failed (rc=$ARCHIVE_RC); see ${LOG_DIR}/archive.log"
-# Source entitlements alone cannot prove the app and widget can exchange data.
-# Catch an unprovisioned Client archive before distributing another broken widget.
-if [[ "$APP_KEY" == "usage" ]]; then
-  python3 "${FLEET_DIR}/verify-usage-widget-app-group.py" "$ARCHIVE_PATH" \
-    || die "Usage Client/widget App Group validation failed"
-fi
 upload_sentry_artifacts
 
 EXPORT_PLIST_UPLOAD="${FLEET_DIR}/ExportOptions-appstore.plist"
@@ -1644,37 +1645,44 @@ if [[ "$EXPORT_ONLY" -eq 1 ]]; then
   [[ $EXPORT_RC -eq 0 ]] || die "export failed (rc=$EXPORT_RC); see ${LOG_DIR}/export.log"
   PACKAGE="$(ls -1 "$EXPORT_DIR"/*.ipa "$EXPORT_DIR"/*.pkg 2>/dev/null | head -1 || true)"
   [[ -n "$PACKAGE" ]] || die "no IPA or PKG produced in $EXPORT_DIR"
+  verify_usage_widget_ipa "$PACKAGE"
   log "Package ready: $PACKAGE"
   log "Upload later: bash $0 $APP_KEY --upload-only \"$PACKAGE\""
   exit 0
 fi
 
-# Prefer: export with destination=upload (uses Xcode session OR ASC if configured in Xcode)
-log "exporting + uploading to App Store Connect..."
-mkdir -p "$EXPORT_DIR"
-set +e
-xcodebuild -exportArchive \
-  -archivePath "$ARCHIVE_PATH" \
-  -exportPath "$EXPORT_DIR" \
-  -exportOptionsPlist "$EXPORT_PLIST_UPLOAD" \
-  -allowProvisioningUpdates \
-  ${ASC_AUTH_FLAGS[@]:+"${ASC_AUTH_FLAGS[@]}"} \
-  2>&1 | tee "${LOG_DIR}/export-upload.log"
-EXPORT_RC=${PIPESTATUS[0]}
-set -e
+# Usage Client needs to inspect the exact distribution-signed bytes before upload.
+# Other apps retain the original integrated Xcode upload and local-export fallback.
+if [[ "$APP_KEY" == "usage" ]]; then
+  log "exporting signed Usage Client IPA for App Group validation before upload"
+else
+  # Prefer: export with destination=upload (uses Xcode session OR ASC if configured in Xcode)
+  log "exporting + uploading to App Store Connect..."
+  mkdir -p "$EXPORT_DIR"
+  set +e
+  xcodebuild -exportArchive \
+    -archivePath "$ARCHIVE_PATH" \
+    -exportPath "$EXPORT_DIR" \
+    -exportOptionsPlist "$EXPORT_PLIST_UPLOAD" \
+    -allowProvisioningUpdates \
+    ${ASC_AUTH_FLAGS[@]:+"${ASC_AUTH_FLAGS[@]}"} \
+    2>&1 | tee "${LOG_DIR}/export-upload.log"
+  EXPORT_RC=${PIPESTATUS[0]}
+  set -e
 
-if [[ $EXPORT_RC -eq 0 ]]; then
-  log "upload path succeeded via xcodebuild export (destination=upload)"
-  log "build ${MARKETING} (${BUILD_NUM}) submitted for ${BUNDLE_ID}"
-  release_archive_lock
-  ensure_tf_ready
-  assign_external_beta
-  record_successful_ship
-  log "logs: ${LOG_DIR}"
-  exit 0
+  if [[ $EXPORT_RC -eq 0 ]]; then
+    log "upload path succeeded via xcodebuild export (destination=upload)"
+    log "build ${MARKETING} (${BUILD_NUM}) submitted for ${BUNDLE_ID}"
+    release_archive_lock
+    ensure_tf_ready
+    assign_external_beta
+    record_successful_ship
+    log "logs: ${LOG_DIR}"
+    exit 0
+  fi
+
+  log "xcodebuild upload export failed (rc=$EXPORT_RC); trying local export + altool"
 fi
-
-log "xcodebuild upload export failed (rc=$EXPORT_RC); trying local export + altool"
 
 mkdir -p "$EXPORT_DIR"
 set +e
@@ -1691,6 +1699,8 @@ set -e
 
 PACKAGE="$(ls -1 "$EXPORT_DIR"/*.ipa "$EXPORT_DIR"/*.pkg 2>/dev/null | head -1 || true)"
 [[ -n "$PACKAGE" ]] || die "no IPA or PKG produced in $EXPORT_DIR"
+
+verify_usage_widget_ipa "$PACKAGE"
 
 # Re-load secrets before altool: long xcodebuild sessions can leave ASC_*
 # unset under `set -u` even when AUTH_MODE was api_key at plan time.
