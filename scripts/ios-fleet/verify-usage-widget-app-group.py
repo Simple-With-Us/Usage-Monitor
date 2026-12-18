@@ -36,7 +36,9 @@ def check_bundle(bundle, executable, mobileprovision, bundle_id,
         raise ValueError(f"{prefix} code signature verification failed"
                          + (f": {detail}" if detail else "")) from None
     try:
-        signature = decode("/usr/bin/codesign", "-d", "--entitlements", "-", str(executable))
+        # Request XML explicitly: newer codesign can print a human-readable
+        # representation of DER entitlements by default, not a plist.
+        signature = decode("/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", str(executable))
     except (OSError, ValueError, plistlib.InvalidFileException, subprocess.CalledProcessError):
         raise ValueError(f"{prefix} could not read signed executable entitlements") from None
     try:

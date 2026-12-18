@@ -30,6 +30,26 @@ class SigningGateTests(unittest.TestCase):
         for bundle in (app_id, widget_id):
             self.check(bundle, self.sources(bundle))
 
+    def test_signing_gate_requests_parseable_xml_for_both_signed_executables(self):
+        for bundle_id in (app_id, widget_id):
+            with self.subTest(bundle_id=bundle_id):
+                blobs = self.sources(bundle_id)
+                bundle = Path("Client.app" if bundle_id == app_id else "Widget.appex")
+                executable = bundle / "SignedExecutable"
+                profile = bundle / "embedded.mobileprovision"
+
+                def decode(*command):
+                    if command[0] == "/usr/bin/codesign":
+                        self.assertEqual(command, (
+                            "/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", str(executable)
+                        ))
+                        return plistlib.loads(plistlib.dumps(blobs["signature"], fmt=plistlib.FMT_XML))
+                    self.assertEqual(command, ("/usr/bin/security", "cms", "-D", "-i", str(profile)))
+                    return blobs["profile"]
+
+                script["check_bundle"](bundle, executable, profile, bundle_id,
+                                       decode=decode, run=lambda *args, **kwargs: None)
+
     def test_profile_must_contain_the_same_group_even_with_good_signature(self):
         blobs = self.sources(app_id)
         blobs["profile"]["Entitlements"][group_key] = ["group.example.other"]
