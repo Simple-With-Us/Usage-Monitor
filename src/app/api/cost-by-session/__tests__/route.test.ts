@@ -72,31 +72,47 @@ describe("GET /api/cost-by-session", () => {
     expect((await response.json()).error).toContain("window_too_large");
   });
 
-  it("passes parsed ids and the resolved window through to loadCostBySessionRows", async () => {
-    mocks.loadCostBySessionRows.mockResolvedValue([row()]);
-    const response = await GET(
-      request("?ids=session-a,session-b&since=2026-09-20T00:00:00Z&until=2026-09-24T00:00:00Z")
-    );
-    expect(response.status).toBe(200);
-    expect(mocks.loadCostBySessionRows).toHaveBeenCalledTimes(1);
-    const [ids, since, until] = mocks.loadCostBySessionRows.mock.calls[0];
-    expect(ids).toEqual(["session-a", "session-b"]);
-    expect(since.toISOString()).toBe("2026-09-20T00:00:00.000Z");
-    expect(until.toISOString()).toBe("2026-09-24T00:00:00.000Z");
-
-    const body = await response.json();
-    expect(body.matchedSessionIds).toEqual(["session-a"]);
-    expect(body.unmatchedSessionIds).toEqual(["session-b"]);
-    expect(body.totals.costUsd).toBeCloseTo(1.5);
-    expect(body.window).toEqual({
-      since: "2026-09-20T00:00:00.000Z",
-      until: "2026-09-24T00:00:00.000Z",
-      requestedSince: "2026-09-20T00:00:00.000Z",
-      clampedToRawRetention: false,
-      expiredBeforeRawRetention: false,
-      rawRetentionCutoff: expect.any(String),
+  describe("explicit window pass-through", () => {
+    // Frozen clock, like the retention-clamp block below: the route
+    // clamps an explicit `since` up to the 90-day raw-retention cutoff
+    // derived from `new Date()`, and this test asserts the unclamped
+    // pass-through — with a live clock it rots the day the cutoff
+    // passes the requested `since` (it did, on 2026-12-19).
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date("2026-09-24T12:00:00Z"));
     });
-    expect(body.billingMode).toBe("estimated");
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("passes parsed ids and the resolved window through to loadCostBySessionRows", async () => {
+      mocks.loadCostBySessionRows.mockResolvedValue([row()]);
+      const response = await GET(
+        request("?ids=session-a,session-b&since=2026-09-20T00:00:00Z&until=2026-09-24T00:00:00Z")
+      );
+      expect(response.status).toBe(200);
+      expect(mocks.loadCostBySessionRows).toHaveBeenCalledTimes(1);
+      const [ids, since, until] = mocks.loadCostBySessionRows.mock.calls[0];
+      expect(ids).toEqual(["session-a", "session-b"]);
+      expect(since.toISOString()).toBe("2026-09-20T00:00:00.000Z");
+      expect(until.toISOString()).toBe("2026-09-24T00:00:00.000Z");
+
+      const body = await response.json();
+      expect(body.matchedSessionIds).toEqual(["session-a"]);
+      expect(body.unmatchedSessionIds).toEqual(["session-b"]);
+      expect(body.totals.costUsd).toBeCloseTo(1.5);
+      expect(body.window).toEqual({
+        since: "2026-09-20T00:00:00.000Z",
+        until: "2026-09-24T00:00:00.000Z",
+        requestedSince: "2026-09-20T00:00:00.000Z",
+        clampedToRawRetention: false,
+        expiredBeforeRawRetention: false,
+        rawRetentionCutoff: expect.any(String),
+      });
+      expect(body.billingMode).toBe("estimated");
+    });
   });
 
   it("defaults the window to the trailing DEFAULT_WINDOW_DAYS when since/until are omitted", async () => {

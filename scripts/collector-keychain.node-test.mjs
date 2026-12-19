@@ -343,6 +343,87 @@ test("a binding that lists its folders in another order is the same grant", asyn
   assert.equal(await resolve(["USAGE_INGEST_CLAUDE_CODE"], { env: {} }), "from-infisical");
 });
 
+test("a transient network failure in token resolution is retried", async () => {
+  const grantId = "00000000-0000-4000-8000-0000000000c1";
+  const binding = {
+    account: "claude-usage-collector-read",
+    label: "Claude usage",
+    grantId,
+    project: PROJECT,
+    folders: FOLDERS,
+  };
+  let metadataCalls = 0;
+  const resolve = createScopedCollectorTokenResolver(binding, {
+    readKeychain: () => ({ token: tokenFor(grantId), status: "ok" }),
+    fetchImpl: async (url) => {
+      if (new URL(url).pathname === "/api/v2/service-token") {
+        metadataCalls += 1;
+        if (metadataCalls === 1) throw new Error("network down");
+        return new Response(JSON.stringify(serviceTokenMetadata(grantId)));
+      }
+      return new Response(
+        JSON.stringify({ secrets: [{ secretKey: "USAGE_INGEST_CLAUDE_CODE", secretValue: "from-infisical" }] }),
+      );
+    },
+  });
+  assert.equal(await resolve(["USAGE_INGEST_CLAUDE_CODE"], { env: {} }), "from-infisical");
+  assert.equal(metadataCalls, 2);
+});
+
+test("a 5xx refusal in token resolution is retried", async () => {
+  const grantId = "00000000-0000-4000-8000-0000000000c1";
+  const binding = {
+    account: "claude-usage-collector-read",
+    label: "Claude usage",
+    grantId,
+    project: PROJECT,
+    folders: FOLDERS,
+  };
+  let metadataCalls = 0;
+  const resolve = createScopedCollectorTokenResolver(binding, {
+    readKeychain: () => ({ token: tokenFor(grantId), status: "ok" }),
+    fetchImpl: async (url) => {
+      if (new URL(url).pathname === "/api/v2/service-token") {
+        metadataCalls += 1;
+        if (metadataCalls === 1) return new Response("unavailable", { status: 503 });
+        return new Response(JSON.stringify(serviceTokenMetadata(grantId)));
+      }
+      return new Response(
+        JSON.stringify({ secrets: [{ secretKey: "USAGE_INGEST_CLAUDE_CODE", secretValue: "from-infisical" }] }),
+      );
+    },
+  });
+  assert.equal(await resolve(["USAGE_INGEST_CLAUDE_CODE"], { env: {} }), "from-infisical");
+  assert.equal(metadataCalls, 2);
+});
+
+test("a 4xx refusal in token resolution is not retried", async () => {
+  const grantId = "00000000-0000-4000-8000-0000000000c1";
+  const binding = {
+    account: "claude-usage-collector-read",
+    label: "Claude usage",
+    grantId,
+    project: PROJECT,
+    folders: FOLDERS,
+  };
+  let metadataCalls = 0;
+  const resolve = createScopedCollectorTokenResolver(binding, {
+    readKeychain: () => ({ token: tokenFor(grantId), status: "ok" }),
+    fetchImpl: async (url) => {
+      if (new URL(url).pathname === "/api/v2/service-token") {
+        metadataCalls += 1;
+        return new Response("forbidden", { status: 403 });
+      }
+      throw new Error("a secret read must not happen after a refusal");
+    },
+  });
+  await assert.rejects(
+    () => resolve(["USAGE_INGEST_CLAUDE_CODE"], { env: {} }),
+    /Infisical read refused \(status 403\)/,
+  );
+  assert.equal(metadataCalls, 1);
+});
+
 test("strict injected secrets means the environment only, and no keychain read", async () => {
   const grantId = "00000000-0000-4000-8000-0000000000c1";
   const binding = {

@@ -15,6 +15,15 @@
 // without any usage/reset alert side effects.  Partial parses confirm
 // nothing.
 //
+// Every poll outcome also reports producer liveness (see
+// buildProducerLivenessEvent in scripts/lib/quota-event.mjs): a successful
+// post carries an `ok` record in the same batch, and the outcomes that post
+// nothing — an empty parse, or a partial parse whose unchanged windows the
+// confirmation gate will not confirm — post a liveness-only record instead.
+// The read side folds liveness onto this producer's windows as
+// producerLastSeenAt / producerStatus, for staleness only; it never changes
+// a measurement or its timestamps.
+//
 // Why this runs on the collector VM via cron, NOT a Mac LaunchAgent:
 //   The CLI is not Jay's local OAuth tool; it is the provider-managed
 //   `subscription-status` binary, reachable only from the collector VM.
@@ -55,6 +64,7 @@ import { z } from "zod";
 import { MUSE_PRODUCER_ID, postUsageBatches } from "./lib/session-token-collectors.mjs";
 import { resolveCollectorToken } from "./lib/run-session-token-collector.mjs";
 import {
+  buildProducerLivenessEvent,
   buildQuotaConfirmationEvent,
   buildQuotaEvent,
   clampPercent,
@@ -535,6 +545,39 @@ async function runIngestStage(fn) {
   }
 }
 
+/**
+ * Best-effort producer liveness post for the poll outcomes that post no
+ * measurement and no confirmation.  A failed liveness post never fails the
+ * run — the next tick retries, and the measurement path keeps its own error
+ * semantics — and the failure line never carries error detail (T4).
+ */
+async function postLivenessBestEffort(status, { dryRun } = {}) {
+  if (dryRun) return;
+  try {
+    const token = resolveCollectorToken(["USAGE_INGEST_MUSE", "USAGE_INGEST_TOKEN"]);
+    const ack = await postUsageBatches({
+      events: [
+        buildProducerLivenessEvent({
+          provider: PROVIDER,
+          service: SERVICE,
+          source: SOURCE,
+          status,
+        }),
+      ],
+      ingestUrl: INGEST_URL,
+      ingestToken: token,
+      producerId: MUSE_PRODUCER_ID,
+      dryRun: false,
+      log,
+    });
+    log(
+      `liveness (${status}) ack: ${JSON.stringify({ received: ack.received, persisted: ack.persisted, duplicates: ack.duplicates ?? 0, pruned: ack.pruned ?? 0, rejected: ack.rejected, conflicted: ack.conflicted ?? 0, dryRun: ack.dryRun ?? false })}`,
+    );
+  } catch {
+    log(`liveness (${status}) post failed; continuing`);
+  }
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
 
@@ -551,8 +594,11 @@ async function main() {
   log(`parsed ${events.length} quota event(s)`);
   if (events.length === 0) {
     // Stay BEFORE all snapshot logic; missing data must not touch state and
-    // must not trigger a no-change log line.
+    // must not trigger a no-change log line.  The poll still happened, so it
+    // reports liveness: the read side can tell a live producer with no
+    // readings from a dead one.
     log("no quota windows found; exiting without an ingest call");
+    await postLivenessBestEffort("no_readings", { dryRun: args.dryRun });
     return;
   }
 
@@ -578,7 +624,13 @@ async function main() {
     confirmedAtIso: new Date().toISOString(),
   });
   if (measurementEvents.length === 0 && confirmations.length === 0) {
+    // No measurement and no confirmation is postable — a partial parse
+    // confirms nothing — but the poll DID re-read the provider and found
+    // the readings unchanged, so it reports liveness instead of going
+    // silent: without it the read side cannot tell this live producer from
+    // a dead one and marks its windows stale.
     log("no material change since last post; skipping ingest");
+    await postLivenessBestEffort("no_change", { dryRun: args.dryRun });
     return 0;
   }
   if (measurementEvents.length === 0) {
@@ -593,7 +645,16 @@ async function main() {
   const token = resolveCollectorToken(["USAGE_INGEST_MUSE", "USAGE_INGEST_TOKEN"]);
   const ack = await runIngestStage(() =>
     postUsageBatches({
-      events: [...measurementEvents, ...confirmations],
+      events: [
+        ...measurementEvents,
+        ...confirmations,
+        buildProducerLivenessEvent({
+          provider: PROVIDER,
+          service: SERVICE,
+          source: SOURCE,
+          status: "ok",
+        }),
+      ],
       ingestUrl: INGEST_URL,
       ingestToken: token,
       producerId: MUSE_PRODUCER_ID,

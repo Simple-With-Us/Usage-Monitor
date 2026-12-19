@@ -116,12 +116,46 @@ export function createScopedCollectorTokenResolver(binding, deps = {}) {
     const folderCache = new Map();
     const deadline = Date.now() + 60_000;
     const call = fetchImpl ?? ((...args) => globalThis.fetch(...args));
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    /** True when a request failure is worth retrying: a network error, a
+     *  timeout, or a 5xx from Infisical.  Refusals (4xx) and malformed
+     *  responses are deterministic and surface on the first attempt. */
+    function isTransientInfisicalError(error) {
+      const message = error?.message ?? "";
+      if (message === "Infisical request failed or timed out") return true;
+      const refused = /^Infisical read refused \(status ([1-5][0-9]{2})\)$/.exec(message);
+      return refused ? Number(refused[1]) >= 500 : false;
+    }
 
     async function request(path, query = {}) {
-      const remaining = Math.min(15000, deadline - Date.now());
-      if (remaining <= 0) throw new Error("Infisical read deadline exceeded");
       const url = new URL(path, "https://app.infisical.com");
       for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
+      // Bounded retries for transient failures only.  A single bad moment
+      // — a network blip, a slow Infisical, a 5xx — must not kill a
+      // collector run whose only fault is asking then: on Dec 18, 2026 the
+      // Mac Muse collector lost eight runs in a row to token
+      // resolution before polling at all.  Every attempt stays inside the
+      // resolver's overall deadline, and the retry never widens what is
+      // read: same URL, same grant, same response checks.
+      let lastError;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          return await requestOnce(url);
+        } catch (error) {
+          lastError = error;
+          if (!isTransientInfisicalError(error) || attempt === 3) throw error;
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) throw error;
+          await sleep(Math.min(500 * attempt, remainingMs));
+        }
+      }
+      throw lastError;
+    }
+
+    async function requestOnce(url) {
+      const remaining = Math.min(15000, deadline - Date.now());
+      if (remaining <= 0) throw new Error("Infisical read deadline exceeded");
       let response;
       try {
         response = await call(url, {

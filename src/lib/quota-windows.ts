@@ -38,6 +38,19 @@ export interface QuotaEventLike {
   confirmedAt?: string | null;
 }
 
+/**
+ * One producer instance's newest liveness sighting for one provider, as
+ * loaded by `loadLatestProducerLiveness` in src/lib/quota-events-loader.ts.
+ * `provider` is the raw provider string the producer reported; the
+ * projection canonicalizes it with the same manifest it groups by.
+ */
+export interface ProducerLivenessSighting {
+  producerInstanceId: string;
+  provider: string;
+  lastSeenAt: string;
+  status: string;
+}
+
 export interface SkipModelType {
   instanceId: string;
   model: string;
@@ -88,6 +101,28 @@ export interface QuotaWindow {
    * `projectQuotaWindows`; optional in the type for hand-built windows.
    */
   confirmedAt?: string | null;
+  /**
+   * Newest time this window's producer was seen alive for this provider:
+   * the later of its newest quota measurement (an `ok` sighting at its own
+   * `occurredAt`) and its newest producer-liveness record.  Distinct from
+   * `occurredAt` / `reportedAt` / `confirmedAt`: those date the measurement
+   * and its value-bound confirmations; this dates the producer.  Clients
+   * judge staleness by it; it never changes a projected value.  Null when
+   * the window carries no producer attribution.  Always set by
+   * `projectQuotaWindows`; optional in the type for hand-built windows.
+   */
+  producerLastSeenAt?: string | null;
+  /**
+   * What this producer's newest sighting reported (`ok`, `no_change`,
+   * `no_usage`, `no_allowance`, `no_readings`, `no_quota_windows`,
+   * `unavailable`, `access_token_missing`, `access_token_rejected` — the
+   * vocabulary lives with PRODUCER_LIVENESS_STATUSES in
+   * scripts/lib/quota-event.mjs).  `no_usage` means the producer is alive
+   * and the provider reports the current window has not started, so the
+   * last real readings stand as readings of their own time.  Null when the
+   * window carries no producer attribution.
+   */
+  producerStatus?: string | null;
   /** Normalized window key (`5h`, `7d`, …) aligned with `quotaGroups[].windows[].windowKey`. */
   windowKey: string;
   source: string | null;
@@ -282,6 +317,7 @@ export function projectQuotaWindows(
   events: QuotaEventLike[],
   now = new Date(),
   manifest?: ResolvedProviderManifest,
+  liveness: ProducerLivenessSighting[] = [],
 ): QuotaWindowsResponse {
   const resolved = manifest ?? resolveProviderManifest(null);
 
@@ -438,6 +474,49 @@ export function projectQuotaWindows(
     usedIds.add(id);
     windows.push(id === window.id ? window : { ...window, id });
   }
+  // Producer liveness: the newest sighting per (producer instance,
+  // canonical provider) across the explicit liveness records and the
+  // measurement events themselves (a measurement is an `ok` sighting at
+  // its own occurredAt, so a producer that only ever posts measurements
+  // still reads as seen at its newest reading).  Folded onto each
+  // attributed window as producerLastSeenAt / producerStatus — staleness
+  // signals only; no projected value changes.
+  const sightings = new Map<string, { at: string; status: string }>();
+  const noteSighting = (
+    producerInstanceId: string | undefined,
+    providerKey: string,
+    at: string,
+    status: string,
+  ) => {
+    if (!producerInstanceId) return;
+    const key = `${producerInstanceId}\0${providerKey}`;
+    const held = sightings.get(key);
+    if (!held || held.at < at) sightings.set(key, { at, status });
+  };
+  for (const sighting of liveness) {
+    noteSighting(
+      sighting.producerInstanceId,
+      normalizeProviderKey(sighting.provider, resolved),
+      sighting.lastSeenAt,
+      sighting.status,
+    );
+  }
+  for (const { window } of attributed) {
+    noteSighting(window.producerInstanceId, window.providerKey, window.occurredAt, "ok");
+  }
+  const windowsWithLiveness: QuotaWindow[] = windows.map((window) => {
+    if (!window.producerInstanceId) {
+      return { ...window, producerLastSeenAt: null, producerStatus: null };
+    }
+    const sighting = sightings.get(
+      `${window.producerInstanceId}\0${window.providerKey}`,
+    );
+    return {
+      ...window,
+      producerLastSeenAt: sighting?.at ?? window.occurredAt,
+      producerStatus: sighting?.status ?? "ok",
+    };
+  });
   // skipModelTypes drives fleet-wide Antigravity instance routing: build it
   // from the single freshest reading per series across producers, so one
   // machine's stale exhausted reading cannot reroute the whole fleet while
@@ -463,10 +542,10 @@ export function projectQuotaWindows(
 
   return {
     generatedAt: now.toISOString(),
-    windows,
+    windows: windowsWithLiveness,
     quotaGroups: groupBuilder.finish(),
     skipModelTypes,
-    providerGroups: groupWindowsByProvider(windows, resolved),
+    providerGroups: groupWindowsByProvider(windowsWithLiveness, resolved),
   };
 }
 

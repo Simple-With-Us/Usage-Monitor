@@ -3,7 +3,10 @@ import { NextRequest, NextResponse } from "next/server";
 import { SESSION_COOKIE_NAME, verifySessionToken } from "@/lib/auth";
 import { isUsageReadAuthorized, resolveUsageReadToken } from "@/lib/ingest-auth";
 import { loadResolvedProviderManifest } from "@/lib/provider-manifest";
-import { loadLatestQuotaWindowEvents } from "@/lib/quota-events-loader";
+import {
+  loadLatestProducerLiveness,
+  loadLatestQuotaWindowEvents,
+} from "@/lib/quota-events-loader";
 import { prisma } from "@/lib/prisma";
 import { CODECAPS_PUSH_MAX_ALERT_AGE_MS, codeCapsPushSourceInstanceId } from "@/lib/codecaps-push";
 import { projectQuotaWindows } from "@/lib/quota-windows";
@@ -23,7 +26,11 @@ export const dynamic = "force-dynamic";
  * and the body gained
  * `providerGroups` (one entry per provider, including the expected providers
  * that have reported nothing yet), and `quotaGroups` (merged windows with a
- * primary source plus per-source readings for the Agents dashboard).  `providerGroups[]` entries additionally
+ * primary source plus per-source readings for the Agents dashboard).  `windows[]`
+ * also carries `producerLastSeenAt` and `producerStatus` (additive): the
+ * newest time the window's producer was seen alive for its provider and what
+ * that sighting reported, so clients can judge staleness by producer
+ * liveness instead of by the measurement's age alone.  `providerGroups[]` entries additionally
  * carry `sortOrder`, `iconHint`, and `terms` (optional, additive) sourced
  * from the backend provider-manifest (PROVIDER_MANIFEST_JSON Infisical knob
  * -- see src/lib/provider-manifest.ts).  Apps can render a provider with
@@ -50,7 +57,10 @@ export async function GET(request: NextRequest) {
   }
 
   const since = new Date(Date.now() - 14 * 86_400_000);
-  const events = await loadLatestQuotaWindowEvents(since);
+  const [events, liveness] = await Promise.all([
+    loadLatestQuotaWindowEvents(since),
+    loadLatestProducerLiveness(since),
+  ]);
 
   // Resolve the backend manifest fresh per request -- it is an in-memory
   // read with no network hop (see AppSettingsService.get).
@@ -58,7 +68,7 @@ export async function GET(request: NextRequest) {
 
   // Every subscription provider posts `metricType: "quota"` with credits =
   // percent remaining, so no per-provider filter is needed here.
-  const projected = projectQuotaWindows(events, new Date(), manifest);
+  const projected = projectQuotaWindows(events, new Date(), manifest, liveness);
   const now = new Date();
   const alertsSince = new Date(now.getTime() - CODECAPS_PUSH_MAX_ALERT_AGE_MS);
   const alerts = await prisma.codeCapsPushAlert.findMany({

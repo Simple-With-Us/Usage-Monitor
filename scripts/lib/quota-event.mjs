@@ -261,3 +261,83 @@ export function buildQuotaConfirmationEvent({
     },
   };
 }
+
+/**
+ * The producer liveness statuses a collector may report.  One vocabulary,
+ * shared by every collector that emits liveness and by the read path that
+ * projects it (`producerStatus` on the quota-windows response):
+ *
+ * - `ok` — the poll produced fresh quota readings, posted with this batch
+ *   or in the same run.
+ * - `no_change` — the poll re-read the provider and found the last posted
+ *   readings unchanged, but could not confirm them (for example a partial
+ *   parse, which the confirmation gate refuses to confirm).
+ * - `no_usage` — the provider answered that the current window has not
+ *   started (no activity yet), so there is no reading to publish; the last
+ *   real readings stand as readings of their own time.
+ * - `no_allowance` — the provider answered but reported no allowance for a
+ *   stated reason (for example no active subscription).
+ * - `no_readings` — the poll produced nothing parseable at all.
+ * - `no_quota_windows` — the provider answered with a payload that carries
+ *   no quota windows.
+ * - `unavailable` — the provider CLI or API could not be read at all.
+ * - `access_token_missing` / `access_token_rejected` — the collector holds
+ *   no usable credential for its keychain source.
+ */
+export const PRODUCER_LIVENESS_STATUSES = [
+  "ok",
+  "no_change",
+  "no_usage",
+  "no_allowance",
+  "no_readings",
+  "no_quota_windows",
+  "unavailable",
+  "access_token_missing",
+  "access_token_rejected",
+];
+
+/**
+ * Build a producer LIVENESS record for one poll.
+ *
+ * A liveness record is not a measurement: it carries no credits, no limit
+ * and no quantity, and it never becomes a projected window.  It states only
+ * that this producer polled at `occurredAtIso` and what the poll found
+ * (`metadata.livenessStatus`, one of PRODUCER_LIVENESS_STATUSES).  The
+ * ingest stamps the batch's producer instance id into the stored metadata,
+ * and the read path (`loadLatestProducerLiveness` in
+ * src/lib/quota-events-loader.ts) folds the newest record per producer
+ * instance and provider onto that producer's windows as
+ * `producerLastSeenAt` / `producerStatus`, which clients use for staleness
+ * only — the same separation the confirmation records keep, extended to
+ * polls that produced no measurement at all (a no-usage window, a partial
+ * parse), where no confirmation could ever be emitted.
+ *
+ * The event rides the existing v2 ingest as `metricType: "health"` — a
+ * member of the shared v2 metric-type enum — so no wire change is needed.
+ * `eventId` is salted with the poll time, so each poll persists as its own
+ * row and an ingest replay of the same poll dedupes.
+ */
+export function buildProducerLivenessEvent({
+  provider,
+  service,
+  source,
+  status,
+  occurredAtIso = new Date().toISOString(),
+  machine,
+}) {
+  return {
+    eventId: `liveness:${provider}:${occurredAtIso}`,
+    provider,
+    service,
+    label: "Producer liveness",
+    metricType: "health",
+    billingMode: "actual",
+    confidence: "actual",
+    occurredAt: occurredAtIso,
+    metadata: {
+      livenessStatus: status,
+      source,
+      ...(machine ? { machine } : {}),
+    },
+  };
+}

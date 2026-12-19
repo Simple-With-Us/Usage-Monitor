@@ -17,7 +17,10 @@ import {
   snapshotFromEvents,
   validateAndBuildEvents,
 } from "../muse-usage-collector.mjs";
-import { buildQuotaConfirmationEvent } from "../lib/quota-event.mjs";
+import {
+  buildProducerLivenessEvent,
+  buildQuotaConfirmationEvent,
+} from "../lib/quota-event.mjs";
 
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 const SAMPLE_TEXT = readFileSync(
@@ -474,5 +477,26 @@ describe("buildQuotaConfirmationEvent", () => {
     for (const event of events) {
       expect(event.metadata.confirmation).toBe(false);
     }
+  });
+});
+
+describe("buildProducerLivenessEvent", () => {
+  it("builds a health event carrying only the poll status, never a measurement", () => {
+    const event = buildProducerLivenessEvent({
+      provider: "muse",
+      service: "muse-cli",
+      source: "subscription-status-cli",
+      status: "no_change",
+      occurredAtIso: "2026-12-18T23:05:00.000Z",
+    });
+    expect(event.metricType).toBe("health");
+    expect(event.provider).toBe("muse");
+    expect(event.credits).toBeUndefined();
+    expect(event.limit).toBeUndefined();
+    expect(event.quantity).toBeUndefined();
+    expect(event.occurredAt).toBe("2026-12-18T23:05:00.000Z");
+    expect(event.eventId).toBe("liveness:muse:2026-12-18T23:05:00.000Z");
+    expect(event.metadata.livenessStatus).toBe("no_change");
+    expect(event.metadata.confirmation).toBeUndefined();
   });
 });

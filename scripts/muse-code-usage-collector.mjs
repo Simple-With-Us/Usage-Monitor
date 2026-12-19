@@ -51,7 +51,12 @@ import { pathToFileURL } from "node:url";
 
 import { postUsageBatches } from "./lib/session-token-collectors.mjs";
 import { resolveCollectorToken } from "./lib/muse-code-run-session-token-collector.mjs";
-import { buildQuotaEvent, clampPercent, toIsoTimestamp } from "./lib/quota-event.mjs";
+import {
+  buildProducerLivenessEvent,
+  buildQuotaEvent,
+  clampPercent,
+  toIsoTimestamp,
+} from "./lib/quota-event.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -271,7 +276,22 @@ export async function readMuseUsageStateViaCli({
   execFileImpl = execFileAsync,
   bin = MUSE_BIN,
   timeoutMs = MUSE_CLI_TIMEOUT_MS,
+  retryDelayMs = 1_000,
 } = {}) {
+  const first = await readMuseUsageStateOnce({ execFileImpl, bin, timeoutMs }, true);
+  if (first.kind !== "unavailable") return first;
+  // One retry: a single transient CLI failure — a timeout under load, a
+  // momentary keychain stall — must not skip the whole poll (the Dec 18,
+  // 2026 census counted seven such skips against sixty-five completed
+  // polls).  A genuinely missing or signed-out CLI fails both attempts
+  // and still lands on unavailable, one short delay later.
+  if (retryDelayMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+  }
+  return readMuseUsageStateOnce({ execFileImpl, bin, timeoutMs }, false);
+}
+
+async function readMuseUsageStateOnce({ execFileImpl, bin, timeoutMs }, willRetry) {
   let stdout = "";
   try {
     const result = await execFileImpl(bin, ["usage", "--json"], {
@@ -281,14 +301,22 @@ export async function readMuseUsageStateViaCli({
     });
     stdout = String(result?.stdout ?? "");
   } catch {
-    log("muse usage --json failed (CLI missing, signed out, or timed out); skipping this run.");
+    log(
+      willRetry
+        ? "muse usage --json failed (CLI missing, signed out, or timed out); retrying once."
+        : "muse usage --json failed (CLI missing, signed out, or timed out); skipping this run.",
+    );
     return { kind: "unavailable" };
   }
   let parsed;
   try {
     parsed = JSON.parse(stdout);
   } catch {
-    log("muse usage --json printed non-JSON; skipping this run.");
+    log(
+      willRetry
+        ? "muse usage --json printed non-JSON; retrying once."
+        : "muse usage --json printed non-JSON; skipping this run.",
+    );
     return { kind: "unavailable" };
   }
   const payload = payloadFromMuseUsage(parsed);
@@ -540,12 +568,16 @@ export async function collectMuseCode({
     if (state.kind === "no-usage") {
       // The server sent no usage for this window, so there is no reading
       // to publish: zero events — no numeric quota, no reset.  The last
-      // real 5h and weekly readings stand untouched, freshness does not
-      // advance, and no alert/nudge logic sees a value for this poll.
-      // (This branch used to emit a synthetic untouched-5h event; the
-      // read model took it as a real fresh 100% measurement.)  The
-      // allowlisted diagnostic still records the poll class, and main()
-      // logs it before the skip line.
+      // real 5h and weekly readings stand untouched as measurements, and
+      // no alert/nudge logic sees a value for this poll.  (This branch
+      // used to emit a synthetic untouched-5h event; the read model took
+      // it as a real fresh 100% measurement.)  What DOES advance is the
+      // producer's liveness: main() posts a liveness record with status
+      // `no_usage` for this skip, so the read side can tell a live
+      // producer seeing an unstarted window from a dead one, without the
+      // old readings ever looking newly measured.  The allowlisted
+      // diagnostic still records the poll class, and main() logs it
+      // before the skip line.
       return {
         provider: PROVIDER,
         diagnostics: {
@@ -606,6 +638,65 @@ export async function collectMuseCode({
   };
 }
 
+/**
+ * Map a collectMuseCode result onto the shared producer-liveness status
+ * vocabulary (see PRODUCER_LIVENESS_STATUSES in scripts/lib/quota-event.mjs).
+ * Pure and exported for tests: the mapping is the contract between this
+ * collector's skip reasons and the `producerStatus` the read path projects.
+ */
+export function livenessStatusForMuseCodeResult(result) {
+  if (result?.status === "ok") return "ok";
+  switch (result?.reason) {
+    case "muse-cli-no-usage":
+      return "no_usage";
+    case "muse-cli-no-allowance":
+      return "no_allowance";
+    case "no-quota-windows":
+      return "no_quota_windows";
+    case "access-token-missing":
+      return "access_token_missing";
+    case "access-token-rejected":
+      return "access_token_rejected";
+    default:
+      return "unavailable";
+  }
+}
+
+/**
+ * Best-effort producer liveness post.  A liveness record is not a
+ * measurement: it states only that this producer polled and what the poll
+ * found, so the read side can keep the producer's windows marked current
+ * (or, for `no_usage`, current with no activity in the current window)
+ * instead of letting them read as stale while the producer is alive.  A
+ * failed liveness post never changes the run's exit path — the next tick
+ * retries — and never logs error detail.
+ */
+async function postLivenessBestEffort(status, { token } = {}) {
+  if (DRY_RUN || !token) return;
+  try {
+    const ack = await postUsageBatches({
+      events: [
+        buildProducerLivenessEvent({
+          provider: PROVIDER,
+          service: SERVICE,
+          source: "api.meta.ai",
+          status,
+        }),
+      ],
+      ingestUrl: INGEST_URL,
+      ingestToken: token,
+      producerId: PRODUCER_ID,
+      dryRun: false,
+      log,
+    });
+    log(
+      `liveness (${status}) ack: ${JSON.stringify({ received: ack.received, persisted: ack.persisted, duplicates: ack.duplicates ?? 0, pruned: ack.pruned ?? 0, rejected: ack.rejected, conflicted: ack.conflicted ?? 0 })}`,
+    );
+  } catch {
+    log(`liveness (${status}) post failed; continuing`);
+  }
+}
+
 async function main() {
   const token = await resolveCollectorToken(["USAGE_INGEST_MUSE_CODE", "USAGE_INGEST_TOKEN"]);
   if (!token && !DRY_RUN) {
@@ -620,6 +711,10 @@ async function main() {
     result = await collectMuseCode();
   } catch (error) {
     log(`FAILED (${error instanceof Error ? error.message : String(error)})`);
+    // The poll was attempted and the provider could not be read: record
+    // liveness as `unavailable` so the read side can tell an attempted poll
+    // from a producer that never ran.
+    await postLivenessBestEffort("unavailable", { token });
     // A failed fetch is an operator-visible problem (not the keychain ACL
     // case, which already short-circuited inside readMuseCodeKey), so this
     // exit 1 is intentional: launchd will retry on the next 15-minute tick.
@@ -636,6 +731,11 @@ async function main() {
           ? "skipped (no quota windows emitted; keychain ACL or inactive subscription)"
           : "skipped",
     );
+    // A skip publishes no measurement, but the poll happened: report
+    // liveness with the mapped status (for `muse-cli-no-usage` that is
+    // `no_usage` — the current window has not started) so the producer's
+    // last-seen advances without any reading looking newly measured.
+    await postLivenessBestEffort(livenessStatusForMuseCodeResult(result), { token });
     process.exit(0);
   }
 
@@ -660,7 +760,15 @@ async function main() {
   }
 
   const ack = await postUsageBatches({
-    events: result.events,
+    events: [
+      ...result.events,
+      buildProducerLivenessEvent({
+        provider: PROVIDER,
+        service: SERVICE,
+        source: "api.meta.ai",
+        status: "ok",
+      }),
+    ],
     ingestUrl: INGEST_URL,
     ingestToken: token,
     producerId: PRODUCER_ID,
