@@ -276,7 +276,22 @@ export async function readMuseUsageStateViaCli({
   execFileImpl = execFileAsync,
   bin = MUSE_BIN,
   timeoutMs = MUSE_CLI_TIMEOUT_MS,
+  retryDelayMs = 1_000,
 } = {}) {
+  const first = await readMuseUsageStateOnce({ execFileImpl, bin, timeoutMs }, true);
+  if (first.kind !== "unavailable") return first;
+  // One retry: a single transient CLI failure — a timeout under load, a
+  // momentary keychain stall — must not skip the whole poll (the Dec 18,
+  // 2026 census counted seven such skips against sixty-five completed
+  // polls).  A genuinely missing or signed-out CLI fails both attempts
+  // and still lands on unavailable, one short delay later.
+  if (retryDelayMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+  }
+  return readMuseUsageStateOnce({ execFileImpl, bin, timeoutMs }, false);
+}
+
+async function readMuseUsageStateOnce({ execFileImpl, bin, timeoutMs }, willRetry) {
   let stdout = "";
   try {
     const result = await execFileImpl(bin, ["usage", "--json"], {
@@ -286,14 +301,22 @@ export async function readMuseUsageStateViaCli({
     });
     stdout = String(result?.stdout ?? "");
   } catch {
-    log("muse usage --json failed (CLI missing, signed out, or timed out); skipping this run.");
+    log(
+      willRetry
+        ? "muse usage --json failed (CLI missing, signed out, or timed out); retrying once."
+        : "muse usage --json failed (CLI missing, signed out, or timed out); skipping this run.",
+    );
     return { kind: "unavailable" };
   }
   let parsed;
   try {
     parsed = JSON.parse(stdout);
   } catch {
-    log("muse usage --json printed non-JSON; skipping this run.");
+    log(
+      willRetry
+        ? "muse usage --json printed non-JSON; retrying once."
+        : "muse usage --json printed non-JSON; skipping this run.",
+    );
     return { kind: "unavailable" };
   }
   const payload = payloadFromMuseUsage(parsed);
