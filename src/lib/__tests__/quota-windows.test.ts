@@ -497,6 +497,85 @@ describe("projectQuotaWindows", () => {
   });
 });
 
+describe("projectQuotaWindows producer liveness", () => {
+  const measurement = {
+    provider: "muse-code",
+    label: "5h window",
+    credits: 41,
+    limit: 100,
+    occurredAt: "2026-12-18T07:56:58.000Z",
+    metadata: {
+      bucketId: "muse-code:five_hour",
+      _producerInstanceId: "Mac.Jays.Services",
+      resetAt: "2026-12-18T08:04:00.000Z",
+    },
+  };
+
+  it("reports the measurement itself as an ok sighting when no liveness was loaded", () => {
+    const result = projectQuotaWindows([measurement]);
+    expect(result.windows[0]?.producerLastSeenAt).toBe("2026-12-18T07:56:58.000Z");
+    expect(result.windows[0]?.producerStatus).toBe("ok");
+    expect(result.windows[0]?.occurredAt).toBe("2026-12-18T07:56:58.000Z");
+  });
+
+  it("advances last-seen from a newer liveness record without moving the measurement", () => {
+    const result = projectQuotaWindows([measurement], new Date(), undefined, [
+      {
+        producerInstanceId: "Mac.Jays.Services",
+        provider: "muse-code",
+        lastSeenAt: "2026-12-18T12:36:00.000Z",
+        status: "no_usage",
+      },
+    ]);
+    expect(result.windows[0]?.producerLastSeenAt).toBe("2026-12-18T12:36:00.000Z");
+    expect(result.windows[0]?.producerStatus).toBe("no_usage");
+    // The reading stays a reading of its own time.
+    expect(result.windows[0]?.occurredAt).toBe("2026-12-18T07:56:58.000Z");
+    expect(result.windows[0]?.remainingPercent).toBe(41);
+  });
+
+  it("keeps the measurement as the freshest sighting when liveness is older", () => {
+    const result = projectQuotaWindows([measurement], new Date(), undefined, [
+      {
+        producerInstanceId: "Mac.Jays.Services",
+        provider: "muse-code",
+        lastSeenAt: "2026-12-18T07:00:00.000Z",
+        status: "no_usage",
+      },
+    ]);
+    expect(result.windows[0]?.producerLastSeenAt).toBe("2026-12-18T07:56:58.000Z");
+    expect(result.windows[0]?.producerStatus).toBe("ok");
+  });
+
+  it("does not attach another producer instance's liveness", () => {
+    const result = projectQuotaWindows([measurement], new Date(), undefined, [
+      {
+        producerInstanceId: "some-other-machine",
+        provider: "muse-code",
+        lastSeenAt: "2026-12-18T12:36:00.000Z",
+        status: "no_usage",
+      },
+    ]);
+    expect(result.windows[0]?.producerLastSeenAt).toBe("2026-12-18T07:56:58.000Z");
+    expect(result.windows[0]?.producerStatus).toBe("ok");
+  });
+
+  it("leaves unattributed windows with null liveness fields", () => {
+    const result = projectQuotaWindows([
+      {
+        provider: "anthropic",
+        label: "legacy window",
+        credits: 40,
+        limit: 100,
+        occurredAt: "2026-12-18T07:00:00.000Z",
+        metadata: { bucketId: "some-legacy-bucket" },
+      },
+    ]);
+    expect(result.windows[0]?.producerLastSeenAt).toBeNull();
+    expect(result.windows[0]?.producerStatus).toBeNull();
+  });
+});
+
 describe("provider grouping", () => {
   const events = [
     {
