@@ -581,6 +581,31 @@ describe("muse CLI source (default, no keychain call)", () => {
     expect(await readMuseUsageViaCli({ execFileImpl: async () => ({ stdout: noUsageJson }) })).toBeNull();
   });
 
+  it("readMuseUsageStateViaCli retries a transient CLI failure once", async () => {
+    let calls = 0;
+    const state = await readMuseUsageStateViaCli({
+      retryDelayMs: 0,
+      execFileImpl: async () => {
+        calls += 1;
+        if (calls === 1) throw new Error("timed out");
+        return { stdout: usageJson };
+      },
+    });
+    expect(state.kind).toBe("payload");
+    expect(calls).toBe(2);
+
+    let failingCalls = 0;
+    const unavailable = await readMuseUsageStateViaCli({
+      retryDelayMs: 0,
+      execFileImpl: async () => {
+        failingCalls += 1;
+        throw new Error("not logged in");
+      },
+    });
+    expect(unavailable).toEqual({ kind: "unavailable" });
+    expect(failingCalls).toBe(2);
+  });
+
   it("noAllowanceReasonFromMuseUsage only fires on a null allowance carrying a reason", () => {
     expect(noAllowanceReasonFromMuseUsage(JSON.parse(noUsageJson))).toBe("server_sent_no_usage");
     expect(noAllowanceReasonFromMuseUsage(JSON.parse(usageJson))).toBeNull();
