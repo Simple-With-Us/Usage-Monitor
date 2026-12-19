@@ -3,11 +3,13 @@ import { NextRequest } from "next/server";
 
 const mocks = vi.hoisted(() => ({
   loadLatestQuotaWindowEvents: vi.fn(),
+  loadLatestProducerLiveness: vi.fn(),
   findRecentAlerts: vi.fn(),
 }));
 
 vi.mock("@/lib/quota-events-loader", () => ({
   loadLatestQuotaWindowEvents: mocks.loadLatestQuotaWindowEvents,
+  loadLatestProducerLiveness: mocks.loadLatestProducerLiveness,
 }));
 
 vi.mock("@/lib/prisma", () => ({
@@ -32,6 +34,8 @@ beforeEach(() => {
   delete process.env.USAGE_READ_TOKEN_ALLOW_INGEST_FALLBACK;
   mocks.loadLatestQuotaWindowEvents.mockReset();
   mocks.loadLatestQuotaWindowEvents.mockResolvedValue([]);
+  mocks.loadLatestProducerLiveness.mockReset();
+  mocks.loadLatestProducerLiveness.mockResolvedValue([]);
   mocks.findRecentAlerts.mockReset().mockResolvedValue([]);
 });
 
@@ -72,6 +76,41 @@ describe("GET /api/quota-windows", () => {
     expect(body.windows[0].reportedAt).toBe("2026-09-04T04:20:02.182Z");
     expect(body.windows[0].windowKey).toBeTruthy();
     expect(response.headers.get("x-api-version")).toBe("1");
+  });
+
+  it("projects producer liveness onto attributed windows", async () => {
+    process.env.USAGE_READ_TOKEN = READ_TOKEN;
+    mocks.loadLatestQuotaWindowEvents.mockResolvedValue([
+      {
+        provider: "muse-code",
+        label: "5h window",
+        credits: 41,
+        limit: 100,
+        occurredAt: new Date("2026-12-18T07:56:58.000Z"),
+        metadata: {
+          bucketId: "muse-code:five_hour",
+          _producerInstanceId: "Mac.Jays.Services",
+          resetAt: "2026-12-18T08:04:00.000Z",
+        },
+      },
+    ]);
+    mocks.loadLatestProducerLiveness.mockResolvedValue([
+      {
+        producerInstanceId: "Mac.Jays.Services",
+        provider: "muse-code",
+        lastSeenAt: "2026-12-18T18:36:00.000Z",
+        status: "no_usage",
+      },
+    ]);
+
+    const response = await GET(request({ authorization: `Bearer ${READ_TOKEN}` }));
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.windows[0].producerLastSeenAt).toBe("2026-12-18T18:36:00.000Z");
+    expect(body.windows[0].producerStatus).toBe("no_usage");
+    // The measurement itself never moves.
+    expect(body.windows[0].occurredAt).toBe("2026-12-18T07:56:58.000Z");
+    expect(body.windows[0].remainingPercent).toBe(41);
   });
 
   it("does not read CodeCaps alerts for an unauthenticated quota request", async () => {
