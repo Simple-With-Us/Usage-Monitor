@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   MUSE_CODE_PRODUCER_ID,
   collectMuseCode,
+  livenessStatusForMuseCodeResult,
   museCodePollDiagnostics,
   museCodePollDiagnosticsLine,
   fetchMuseCodeKey,
@@ -14,6 +15,7 @@ import {
   readMuseUsageStateViaCli,
   readMuseUsageViaCli,
 } from "../muse-code-usage-collector.mjs";
+import { buildProducerLivenessEvent } from "../lib/quota-event.mjs";
 
 const OBSERVED = new Date("2026-09-15T12:00:00.000Z");
 const OBSERVED_ISO = OBSERVED.toISOString();
@@ -609,6 +611,49 @@ describe("shared-contract compliance", () => {
     }
   });
 });
+describe("producer liveness", () => {
+  it("maps every collect result onto the shared liveness vocabulary", () => {
+    expect(livenessStatusForMuseCodeResult({ status: "ok", events: [{}] })).toBe("ok");
+    expect(
+      livenessStatusForMuseCodeResult({ status: "skipped", reason: "muse-cli-no-usage", events: [] }),
+    ).toBe("no_usage");
+    expect(
+      livenessStatusForMuseCodeResult({ status: "skipped", reason: "muse-cli-no-allowance", events: [] }),
+    ).toBe("no_allowance");
+    expect(
+      livenessStatusForMuseCodeResult({ status: "skipped", reason: "muse-cli-unavailable", events: [] }),
+    ).toBe("unavailable");
+    expect(
+      livenessStatusForMuseCodeResult({ status: "skipped", reason: "no-quota-windows", events: [] }),
+    ).toBe("no_quota_windows");
+    expect(
+      livenessStatusForMuseCodeResult({ status: "skipped", reason: "access-token-missing", events: [] }),
+    ).toBe("access_token_missing");
+    expect(
+      livenessStatusForMuseCodeResult({ status: "skipped", reason: "access-token-rejected", events: [] }),
+    ).toBe("access_token_rejected");
+  });
+
+  it("builds a liveness event with no measurement fields that validates against the v2 schema", async () => {
+    const { UsageTelemetryV2EventSchema } = await import("@jaywedgeworth22/congress-trading-shared");
+    const event = buildProducerLivenessEvent({
+      provider: "muse-code",
+      service: "muse-code",
+      source: "api.meta.ai",
+      status: "no_usage",
+      occurredAtIso: OBSERVED_ISO,
+    });
+    expect(event.metricType).toBe("health");
+    expect(event.credits).toBeUndefined();
+    expect(event.limit).toBeUndefined();
+    expect(event.quantity).toBeUndefined();
+    expect(event.metadata.livenessStatus).toBe("no_usage");
+    expect(event.eventId).toBe(`liveness:muse-code:${OBSERVED_ISO}`);
+    const parsed = UsageTelemetryV2EventSchema.safeParse(event);
+    expect(parsed.success, JSON.stringify(parsed.error?.issues ?? [])).toBe(true);
+  });
+});
+
 describe("museCodePollDiagnostics (CC-237 allowlisted poll diagnostics)", () => {
   it("classifies a both-windows payload with the weekly normalized", () => {
     const payload = goodPayload();
