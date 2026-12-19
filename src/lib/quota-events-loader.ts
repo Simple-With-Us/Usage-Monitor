@@ -2,7 +2,12 @@ import { Prisma } from "@prisma/client";
 import * as Sentry from "@sentry/nextjs";
 
 import { prisma } from "@/lib/prisma";
-import type { QuotaEventLike } from "@/lib/quota-windows";
+import type {
+  ProducerLivenessSighting,
+  QuotaEventLike,
+} from "@/lib/quota-windows";
+
+export type { ProducerLivenessSighting };
 
 /**
  * Latest raw quota event per (producer identity, series) inside the lookback
@@ -352,4 +357,110 @@ async function loadFallback(since: Date): Promise<QuotaEventLike[]> {
     [...best.values()],
     [...bestConfirmation.values()],
   );
+}
+
+function livenessSightingFromRow(row: {
+  provider: string;
+  occurredAt: Date;
+  metadata: unknown;
+}): ProducerLivenessSighting | null {
+  const meta = metaRecord(row.metadata);
+  const producerInstanceId = seriesText(meta._producerInstanceId);
+  const status = seriesText(meta.livenessStatus);
+  if (!producerInstanceId || !status) return null;
+  const occurredMs = new Date(row.occurredAt).getTime();
+  if (!Number.isFinite(occurredMs)) return null;
+  return {
+    producerInstanceId,
+    provider: row.provider,
+    lastSeenAt: new Date(occurredMs).toISOString(),
+    status,
+  };
+}
+
+/**
+ * Newest producer-liveness record per (producer instance, provider) inside
+ * the lookback window.
+ *
+ * Liveness records (metricType "health" carrying `metadata.livenessStatus`,
+ * emitted by collectors via buildProducerLivenessEvent in
+ * scripts/lib/quota-event.mjs) are a producer's "I polled at this time and
+ * found this" signal, separate from measurements: a poll that produced no
+ * measurement — a no-usage window, a partial parse, an unchanged reading the
+ * confirmation gate will not confirm — still proves the producer is alive.
+ * The projection folds the newest sighting onto that producer's windows as
+ * `producerLastSeenAt` / `producerStatus`, used for staleness only; a
+ * liveness record never becomes a window and never moves a measurement.
+ * Health rows without a liveness status (the OTLP system mapper's) are not
+ * sightings and are excluded here.
+ */
+export async function loadLatestProducerLiveness(
+  since: Date,
+): Promise<ProducerLivenessSighting[]> {
+  if (typeof prisma.$queryRaw === "function") {
+    try {
+      const rows = await prisma.$queryRaw<
+        Array<{ provider: string; occurredAt: Date; metadata: unknown }>
+      >(Prisma.sql`
+        SELECT "provider", "occurredAt", "metadata"
+        FROM (
+          SELECT
+            "provider",
+            "occurredAt",
+            "metadata",
+            ROW_NUMBER() OVER (
+              PARTITION BY
+                COALESCE(json_extract("metadata", '$._producerInstanceId'), ''),
+                "provider"
+              ORDER BY "occurredAt" DESC, "createdAt" DESC, "id" DESC
+            ) AS "rn"
+          FROM "ExternalUsageEvent"
+          WHERE "metricType" = 'health'
+            AND "occurredAt" >= ${since}
+            AND json_extract("metadata", '$.livenessStatus') IS NOT NULL
+            AND json_extract("metadata", '$._producerInstanceId') IS NOT NULL
+        )
+        WHERE "rn" = 1
+      `);
+      if (Array.isArray(rows)) {
+        const sightings: ProducerLivenessSighting[] = [];
+        for (const row of rows) {
+          const sighting = livenessSightingFromRow(row);
+          if (sighting) sightings.push(sighting);
+        }
+        return sightings;
+      }
+    } catch {
+      // Fall through to the portable path below.
+    }
+  }
+  // Portable path: walk the window newest-first in bounded pages and keep
+  // the first sighting per (producer instance, provider).  Pages are walked
+  // until one comes back short, exactly like loadFallback, so a flat `take`
+  // can never evict a low-cadence producer's newest sighting.
+  const best = new Map<string, ProducerLivenessSighting>();
+  let cursor: string | undefined;
+  for (;;) {
+    const page: Array<{
+      id: string;
+      provider: string;
+      occurredAt: Date;
+      metadata: unknown;
+    }> = await prisma.externalUsageEvent.findMany({
+      where: { metricType: "health", occurredAt: { gte: since } },
+      orderBy: [{ occurredAt: "desc" }, { createdAt: "desc" }, { id: "desc" }],
+      take: FALLBACK_PAGE_SIZE,
+      ...(cursor === undefined ? {} : { cursor: { id: cursor }, skip: 1 }),
+      select: { id: true, provider: true, occurredAt: true, metadata: true },
+    });
+    for (const row of page) {
+      const sighting = livenessSightingFromRow(row);
+      if (!sighting) continue;
+      const key = `${sighting.producerInstanceId}\0${sighting.provider}`;
+      if (!best.has(key)) best.set(key, sighting);
+    }
+    if (page.length < FALLBACK_PAGE_SIZE) break;
+    cursor = page[page.length - 1].id;
+  }
+  return [...best.values()];
 }
