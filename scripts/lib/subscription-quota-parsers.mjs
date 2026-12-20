@@ -468,7 +468,13 @@ export function parseMinimaxRemains(payload) {
           remainingPercent: weekly.remaining,
           usedPercent: weekly.used,
           resetAt: weeklyResetAt,
-          modelId: modelName,
+          // No modelId on the weekly reading, deliberately:  the read path's
+          // series identity is metadata.modelId ?? metadata.bucketId, so
+          // stamping the model's id here collapses the weekly into the same
+          // (producer, series) partition as the model's interval reading and
+          // the projection keeps only one of them — the weekly never reached
+          // the dashboard.  The bucketId is this window's distinguishing
+          // identity; with modelId absent it becomes the series.
           remainingUnknown: weekly.remainingUnknown,
         }),
       );
