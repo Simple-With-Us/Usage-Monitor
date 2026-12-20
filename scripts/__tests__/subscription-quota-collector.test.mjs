@@ -511,6 +511,31 @@ describe("parseMinimaxRemains", () => {
     expect(rows["video (weekly window)"].remainingPercent).toBe(100);
   });
 
+  it("gives the weekly reading its own read-path series so it is not collapsed into the interval window", () => {
+    // The server loader's series identity is metadata.modelId ??
+    // metadata.bucketId, and the projection keeps one measurement per
+    // (producer, series).  When the weekly reading carried the model's id it
+    // shared the interval reading's series and never reached the dashboard.
+    const live = parseMinimaxRemains(fixture("minimax-coding-plan-remains-live.json"));
+    const events = live.map((reading) =>
+      buildQuotaEvent({
+        provider: "minimax",
+        service: "subscription",
+        reading,
+        source: "api.minimax.io",
+        occurredAtIso: "2026-09-12T12:00:00.000Z",
+      }),
+    );
+    const seriesByLabel = new Map(
+      events.map((event) => [event.label, event.metadata.modelId ?? event.metadata.bucketId]),
+    );
+    expect(seriesByLabel.get("general (weekly window)")).toBe("minimax:general:weekly");
+    expect(seriesByLabel.get("general (weekly window)")).not.toBe(
+      seriesByLabel.get("general (daily window)"),
+    );
+    expect(new Set(seriesByLabel.values()).size).toBe(events.length);
+  });
+
   it("returns nothing when base_resp reports a failure", () => {
     expect(parseMinimaxRemains({ base_resp: { status_code: 1004 }, model_remains: [] })).toEqual([]);
   });
