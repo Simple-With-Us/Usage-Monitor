@@ -135,16 +135,17 @@ the per-run workspace lock and the host wrapper's outer lock.
 The successful archive's download-back hash, decompressed byte count and SQLite
 integrity check are unchanged. A successful proof is recorded atomically in a
 bucket- and prefix-scoped ledger next to the existing status file. Its prior
-records count only when the listed objects' SHA-256 metadata, source byte count,
-and compressed byte count still match. The legacy status file can seed one
-record only if it says the exact archive succeeded and those same metadata
-checks pass. A filename, upload success, or SHA-256 metadata without a successful
-receipt is not proof. An unreadable ledger fails closed without deleting copies.
+records count only when metadata and sizes still match and the streamed object
+body hashes to the digest recorded by the successful restore. The legacy
+status file can seed one record with the same checks; a metadata-only HEAD is
+a rollout preflight, not the runtime proof. A filename, upload success, or
+metadata alone is not proof. An unreadable ledger fails closed without deleting
+copies. A runner that loses the publish lock leaves the shared receipt untouched.
 
 Only prune after the fresh copy is verified and the configured number of
-verified copies are present inside the existing 14-day window. If there aren't
-enough qualifying proofs, the run logs `retention deferred` and does not delete
-anything. That is an operator exception to investigate before the age limit, not
+verified copies are present inside the existing 14-day window at decision time.
+If there aren't enough proofs, the run records a `retention_deferred` failure
+and does not delete anything, even if the newest restore passed. That is an operator exception to investigate before the age limit, not
 a replacement retention policy. Stop a rollout that cannot satisfy both the
 published two-week limit and the required verified-copy count. Do not manually
 delete anything or run the production archive just to test migration.
@@ -159,9 +160,10 @@ means stop the rollout and investigate; never infer that an upload succeeded.
 
 The Coolify job's command timeout is managed on the application scheduled-task
 record, not by this script. Review that as a separate setting. The Dec 20 host
-archive needed almost 32 minutes end to end; a 45-minute task timeout leaves
-about 13 minutes of headroom and stays below the current one-hour schedule
-offset. Do not increase it before verified retention is deployed and both
+archive needed almost 32 minutes on the previous code. The extra streamed
+proof check adds a prior-object read, so 45 minutes is a candidate, not proven
+headroom. Reassess against bounded historical timing and the one-hour
+schedule separation. Do not increase it before verified retention is deployed and both
 runners are confirmed on the safe path: the existing shorter run may currently
 stop before entering the old pruning logic. After any approved timeout change,
 read back the configured value and confirm the next normal run completes and

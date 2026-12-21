@@ -764,16 +764,18 @@ const VerificationLedgerSchema = z.strictObject({
 const LegacyVerificationSchema = VerifiedArchiveIdentitySchema.extend({ ok: z.literal(true) });
 
 export function selectVerifiedRetention(objects, freshKey, verifiedKeys, keepGenerations,
-  prefix = DEFAULTS.prefix, maxAgeDays = DEFAULTS.maxAgeDays) {
-  const freshMs = archiveKeyTimeMs(freshKey);
-  const cutoff = freshMs - maxAgeDays * 24 * 60 * 60 * 1000;
+  prefix = DEFAULTS.prefix, maxAgeDays = DEFAULTS.maxAgeDays, decisionMs = Date.now()) {
+  const cutoff = decisionMs - maxAgeDays * 24 * 60 * 60 * 1000;
   const archives = [...new Set(objects.map((o) => o.key))]
     .filter((key) => canonicalArchiveKey(key, prefix))
     .sort().reverse();
   // If a list missed the just-verified upload, skip deletion rather than
   // assuming the listing is complete. Never evict a newest verified copy for
   // a newer object that did not pass the restore check.
-  const eligible = archives.filter((key) => verifiedKeys.has(key) && archiveKeyTimeMs(key) >= cutoff);
+  const eligible = archives.filter((key) => {
+    const stamp = archiveKeyTimeMs(key);
+    return verifiedKeys.has(key) && stamp >= cutoff && stamp <= decisionMs;
+  });
   if (!eligible.includes(freshKey) || eligible.length < keepGenerations) {
     return { keep: eligible, prune: [], deferred: true };
   }
@@ -814,12 +816,25 @@ function writeVerificationLedger(path, config, records) {
 async function currentObjectMatches(config, record, fetchImpl) {
   const head = await s3Request({ method: "HEAD", creds: config.creds, bucket: config.bucket,
     key: record.key, expectStatuses: [200, 404], fetchImpl });
-  return head.status === 200 && head.headers.get("x-amz-meta-sha256") === record.sha256 &&
-    head.headers.get("x-amz-meta-source-bytes") === String(record.snapshotBytes) &&
-    head.headers.get("content-length") === String(record.compressedBytes);
+  if (head.status !== 200 || head.headers.get("x-amz-meta-sha256") !== record.sha256 ||
+      head.headers.get("x-amz-meta-source-bytes") !== String(record.snapshotBytes) ||
+      head.headers.get("content-length") !== String(record.compressedBytes)) return false;
+  // User metadata and byte count can survive a replacement. Re-read the
+  // body and match the digest of the exact bytes that passed the restore.
+  const object = await s3Request({ method: "GET", creds: config.creds, bucket: config.bucket,
+    key: record.key, expectStatuses: [200, 404], fetchImpl });
+  if (object.status !== 200 || !object.body) return false;
+  const hash = createHash("sha256");
+  let bytes = 0;
+  for await (const chunk of Readable.fromWeb(object.body)) {
+    bytes += chunk.length;
+    if (bytes > record.compressedBytes) return false;
+    hash.update(chunk);
+  }
+  return bytes === record.compressedBytes && hash.digest("hex") === record.sha256;
 }
 
-async function planVerifiedRetention(config, fresh, fetchImpl) {
+async function planVerifiedRetention(config, fresh, fetchImpl, now) {
   const path = config.statusPath + ".verified-v1.json";
   const old = readVerificationLedger(path, config);
   // The old status file is an independently recorded success for one object,
@@ -836,8 +851,11 @@ async function planVerifiedRetention(config, fresh, fetchImpl) {
   const existing = await listObjects({ creds: config.creds, bucket: config.bucket, prefix: config.prefix, fetchImpl });
   const existingKeys = new Set(existing.map((o) => o.key));
   const proven = [];
-  for (const record of old) {
-    if (record.key !== fresh.key && existingKeys.has(record.key) &&
+  const maxAgeMs = DEFAULTS.maxAgeDays * 24 * 60 * 60 * 1000;
+  for (const record of old.sort((a, b) => b.key.localeCompare(a.key))) {
+    const cutoff = now().getTime() - maxAgeMs;
+    if (proven.filter((v) => archiveKeyTimeMs(v.key) >= cutoff).length >= config.keepGenerations - 1) break;
+    if (record.key < fresh.key && existingKeys.has(record.key) && archiveKeyTimeMs(record.key) >= cutoff &&
         await currentObjectMatches(config, record, fetchImpl)) proven.push(record);
   }
   proven.push(fresh);
@@ -845,7 +863,7 @@ async function planVerifiedRetention(config, fresh, fetchImpl) {
   // concurrent failed run, or later status-file error cannot erase proof.
   writeVerificationLedger(path, config, proven);
   return selectVerifiedRetention(existing, fresh.key, new Set(proven.map((v) => v.key)),
-    config.keepGenerations, config.prefix);
+    config.keepGenerations, config.prefix, DEFAULTS.maxAgeDays, now().getTime());
 }
 
 function assertIntegrity(path) {
@@ -1090,7 +1108,7 @@ export async function uploadMultipart({
   }
 }
 
-export async function runArchive({ env = process.env, argv = [], fetchImpl } = {}) {
+export async function runArchive({ env = process.env, argv = [], fetchImpl, now = () => new Date() } = {}) {
   const options = parseArgs(argv);
   const config = resolveArchiveConfig(env, { keep: options.keep });
   // Reclaim work dirs abandoned by a killed run first, before anything can
@@ -1099,23 +1117,6 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
   // nothing else will clean it up.
   reclaimStaleWorkDirs(config.workDirBase);
 
-  if (config.missing.length > 0) {
-    throw new Error(
-      `missing R2 archive credentials: ${config.missing.join(", ")}. ` +
-        `These are separate from LITESTREAM_S3_* (which point at Backblaze B2). ` +
-        `Mint an R2 API token (Cloudflare dashboard -> R2 -> Manage API Tokens) and store it in Infisical.`
-    );
-  }
-  if (config.killSwitchEngaged && !config.ignoreKillSwitch) {
-    throw new Error(
-      "R2 free-tier kill switch is engaged (R2_WRITES_DISABLED / LITESTREAM_EMERGENCY_DISABLE). " +
-        "Clear it, or set R2_ARCHIVE_IGNORE_KILL_SWITCH=true to archive anyway."
-    );
-  }
-  if (!existsSync(config.dbPath)) {
-    throw new Error(`database not found at ${config.dbPath}`);
-  }
-
   // Both production runners share /data. Keep a stable lock inode for the
   // whole archive to serialize verification/ledger/prune across them. Unlike
   // the per-run lock, this file must NEVER be unlinked, even on failure.
@@ -1123,17 +1124,40 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
   const shared = await holdArchiveLock(`${config.statusPath}.publish.lock`);
   if (!shared.held) {
     await shared.release();
-    throw new Error("could not take the archive lock for the shared publish volume");
+    const error = new Error("could not take the archive lock for the shared publish volume");
+    error.code = "R2_SHARED_PUBLISH_LOCK_UNAVAILABLE";
+    throw error;
   }
   try {
-    return await runArchiveLocked(config, options, fetchImpl);
+    if (config.missing.length > 0) {
+      throw new Error(
+        `missing R2 archive credentials: ${config.missing.join(", ")}. ` +
+          `These are separate from LITESTREAM_S3_* (which point at Backblaze B2). ` +
+          `Mint an R2 API token (Cloudflare dashboard -> R2 -> Manage API Tokens) and store it in Infisical.`
+      );
+    }
+    if (config.killSwitchEngaged && !config.ignoreKillSwitch) {
+      throw new Error(
+        "R2 free-tier kill switch is engaged (R2_WRITES_DISABLED / LITESTREAM_EMERGENCY_DISABLE). " +
+          "Clear it, or set R2_ARCHIVE_IGNORE_KILL_SWITCH=true to archive anyway."
+      );
+    }
+    if (!existsSync(config.dbPath)) {
+      throw new Error(`database not found at ${config.dbPath}`);
+    }
+    return await runArchiveLocked(config, options, fetchImpl, now);
+  } catch (error) {
+    if (!options.dryRun) {
+      writeStatus(config.statusPath, { ok: false, reason: classifyFailure(error), checkedAt: now().toISOString() });
+    }
+    throw error;
   } finally {
     await shared.release();
   }
 }
 
-async function runArchiveLocked(config, options, fetchImpl) {
-  const startedAt = new Date();
+async function runArchiveLocked(config, options, fetchImpl, now) {
+  const startedAt = now();
   // Take the archive lock BEFORE the work dir exists, and only then create
   // the dir.  That ordering is what makes the reclaim safe: a reclaimer that
   // sees a work dir always knows its lock was already taken, so "the lock is
@@ -1268,8 +1292,10 @@ async function runArchiveLocked(config, options, fetchImpl) {
 
     // ---- Only now is deleting anything safe.
     const retention = await planVerifiedRetention(config,
-      { key, snapshotBytes, compressedBytes, sha256: localHash }, fetchImpl);
+      { key, snapshotBytes, compressedBytes, sha256: localHash }, fetchImpl, now);
     const pruneTargets = retention.prune;
+    // A first verified copy is a new proof, not a healthy retention set. A
+    // missed R2 listing or an expired/unverified backup must not read healthy.
     if (retention.deferred) log("retention deferred: insufficient verified in-window archives; nothing pruned");
     for (const target of pruneTargets) {
       log(`pruning superseded archive ${target}`);
@@ -1284,7 +1310,8 @@ async function runArchiveLocked(config, options, fetchImpl) {
     }
 
     const result = {
-      ok: true,
+      ok: !retention.deferred,
+      ...(retention.deferred ? { reason: "retention_deferred" } : {}),
       key,
       snapshotBytes,
       compressedBytes,
@@ -1294,7 +1321,7 @@ async function runArchiveLocked(config, options, fetchImpl) {
       retentionDeferred: retention.deferred,
       pruned: pruneTargets,
       startedAt: startedAt.toISOString(),
-      completedAt: new Date().toISOString(),
+      completedAt: now().toISOString(),
     };
     // The status file records a COUNT, never the pruned key strings. Those
     // originate from a ListObjectsV2 response, and while `isManagedArchiveKey`
@@ -1376,6 +1403,22 @@ export function classifyFailure(error) {
   return "archive_failed";
 }
 
+// The injector wrapper has no publish lock while the child runs. On a
+// wrapper-only failure, take that same lock and only write if the receipt has
+// not changed, so a concurrently winning runner keeps its success receipt.
+const SHARED_PUBLISH_LOCK_UNAVAILABLE_EXIT = 75;
+
+async function recordInjectorFailure(statusPath, receiptBefore, reason) {
+  const lock = await holdArchiveLock(`${statusPath}.publish.lock`);
+  try {
+    if (lock.held && readStatusFile(statusPath) === receiptBefore) {
+      writeStatus(statusPath, { ok: false, reason, checkedAt: new Date().toISOString() });
+    }
+  } finally {
+    await lock.release();
+  }
+}
+
 // Entrypoint detection must compare the RESOLVED module URL, not a filename
 // suffix. `"test-r2-weekly-archive.mjs".endsWith("r2-weekly-archive.mjs")` is
 // true, so the old suffix check fired while `scripts/test-r2-weekly-archive.mjs`
@@ -1430,26 +1473,15 @@ if (isMain) {
     });
     if (child.error) {
       log(`FAILED: could not start the Infisical injector: ${child.error.code || child.error.message}`);
-      writeStatus(statusPath, {
-        ok: false,
-        reason: "credentials_missing",
-        checkedAt: new Date().toISOString(),
-      });
+      await recordInjectorFailure(statusPath, receiptBefore, "credentials_missing");
       process.exitCode = 1;
     } else if (child.status !== 0) {
       const detail = child.status === null ? `signal ${child.signal ?? "unknown"}` : `status ${child.status}`;
       log(`FAILED: the Infisical injector did not complete the archive (${detail})`);
-      // The child writes its own receipt whenever the archive itself fails, and
-      // that receipt carries the precise reason.  Write one here only when the
-      // child wrote nothing at all, so a failed injector cannot leave the
-      // previous week's `ok: true` in place and keep `r2Historic` green until
-      // the stale-archive gate flips it with the wrong reason.
-      if (readStatusFile(statusPath) === receiptBefore) {
-        writeStatus(statusPath, {
-          ok: false,
-          reason: "injector_failed",
-          checkedAt: new Date().toISOString(),
-        });
+      // A child that starts owns its own status, including the deliberate
+      // no-write path when another archive is publishing under the lock.
+      if (child.status !== SHARED_PUBLISH_LOCK_UNAVAILABLE_EXIT) {
+        await recordInjectorFailure(statusPath, receiptBefore, "injector_failed");
       }
       process.exitCode = child.status ?? 1;
     } else {
@@ -1457,16 +1489,12 @@ if (isMain) {
     }
   } else {
     try {
-      await runArchive({ argv });
+      const result = await runArchive({ argv });
+      if (result.retentionDeferred) process.exitCode = 1;
     } catch (error) {
       log(`FAILED: ${error.message}`);
-      const config = resolveArchiveConfig();
-      writeStatus(config.statusPath, {
-        ok: false,
-        reason: classifyFailure(error),
-        checkedAt: new Date().toISOString(),
-      });
-      process.exitCode = 1;
+      process.exitCode = error.code === "R2_SHARED_PUBLISH_LOCK_UNAVAILABLE"
+        ? SHARED_PUBLISH_LOCK_UNAVAILABLE_EXIT : 1;
     }
   }
 }

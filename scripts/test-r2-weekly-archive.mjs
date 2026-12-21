@@ -166,16 +166,17 @@ await test("archiveKeyFor sorts lexically in chronological order", () => {
 await test("unverified uploads never displace a verified generation", () => {
   const [aged, verified, unverified, fresh, future] = ["07-22", "08-05", "08-11", "08-12", "08-13"]
     .map((x) => `weekly/prod-2026-${x}T00-00-00Z.db.gz`);
+  const decision = Date.parse("2026-08-12T00:00:00Z");
   const items = [aged, verified, unverified, fresh, future, "weekly/../history/db.ltx"]
     .map((key) => ({ key }));
-  assert.deepEqual(selectVerifiedRetention(items, fresh, new Set([aged, verified, fresh]), 2), {
+  assert.deepEqual(selectVerifiedRetention(items, fresh, new Set([aged, verified, fresh]), 2, "weekly/", 14, decision), {
     keep: [fresh, verified], prune: [unverified, aged], deferred: false,
   });
-  assert.deepEqual(selectVerifiedRetention(items, fresh, new Set([aged, fresh]), 2), {
+  assert.deepEqual(selectVerifiedRetention(items, fresh, new Set([aged, fresh]), 2, "weekly/", 14, decision), {
     keep: [fresh], prune: [], deferred: true,
   });
   assert.deepEqual(selectVerifiedRetention(items.filter((x) => x.key !== fresh), fresh,
-    new Set([verified, fresh]), 1), { keep: [verified], prune: [], deferred: true });
+    new Set([verified, fresh]), 1, "weekly/", 14, decision), { keep: [verified], prune: [], deferred: true });
 });
 
 await test("14-day eligibility uses the key timestamp and never counts an expired proof", () => {
@@ -185,7 +186,7 @@ await test("14-day eligibility uses the key timestamp and never counts an expire
   assert.equal(archiveKeyTimeMs(fresh), Date.parse("2026-08-12T00:00:01Z"));
   assert.ok(Number.isNaN(archiveKeyTimeMs("weekly/README.txt")));
   assert.deepEqual(selectVerifiedRetention([fresh, accepted, expired].map((key) => ({key})), fresh,
-    new Set([fresh, accepted, expired]), 2), { keep: [fresh, accepted], prune: [expired], deferred: false });
+    new Set([fresh, accepted, expired]), 2, "weekly/", 14, archiveKeyTimeMs(fresh)), { keep: [fresh, accepted], prune: [expired], deferred: false });
   assert.equal(isManagedArchiveKey("weekly/../../etc/passwd", "weekly/"), false);
 });
 
@@ -1232,7 +1233,8 @@ await test("runArchive uploads a verifiable, restorable snapshot", async () => {
 
     const result = await runArchive({ env: baseEnv(dir, dbPath), argv: [], fetchImpl: s3.fetchImpl });
 
-    assert.equal(result.ok, true);
+    assert.equal(result.ok, false, "one verified copy is not complete retention");
+    assert.equal(result.reason, "retention_deferred");
     assert.match(result.key, /^weekly\/prod-.*\.db\.gz$/);
     assert.equal(s3.store.size, 1);
 
@@ -1245,7 +1247,8 @@ await test("runArchive uploads a verifiable, restorable snapshot", async () => {
     assert.equal(row.n, 500, "restored archive must contain the source rows");
 
     const status = JSON.parse(readFileSync(join(dir, "status.json"), "utf8"));
-    assert.equal(status.ok, true);
+    assert.equal(status.ok, false);
+    assert.equal(status.reason, "retention_deferred");
     assert.equal(status.key, result.key);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1289,7 +1292,7 @@ await test("migration adopts only the matching legacy success; newer unverified 
 });
 
 await test("migration preserves all pre-existing objects when legacy verification is missing or stale", async () => {
-  for (const state of ["missing", "failed", "different-bytes", "expired"]) {
+  for (const state of ["missing", "failed", "different-bytes", "same-length-replacement", "expired"]) {
     const dir = mkdtempSync(join(tmpdir(), "r2-archive-test-"));
     try {
       const dbPath = join(dir, "prod.db");
@@ -1301,14 +1304,67 @@ await test("migration preserves all pre-existing objects when legacy verificatio
       fixtureReceipt(s3, other);
       if (state !== "missing") writeFileSync(join(dir, "status.json"), JSON.stringify({ ...old, ok: state !== "failed" }));
       if (state === "different-bytes") fixtureReceipt(s3, prev, Buffer.from("replacement"));
+      if (state === "same-length-replacement") s3.store.set(prev, Buffer.alloc(old.compressedBytes, 0x61));
       const result = await runArchive({ env: baseEnv(dir, dbPath), argv: [], fetchImpl: s3.fetchImpl });
       assert.equal(result.retentionDeferred, true, state);
+      assert.equal(result.ok, false, state);
+      assert.equal(result.reason, "retention_deferred", state);
       assert.deepEqual(result.pruned, [], state);
       assert.ok(s3.store.has(prev) && s3.store.has(other) && s3.store.has(result.key), state);
       assert.ok(!s3.calls.some(({method}) => method === "DELETE"), state);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+});
+
+await test("a proof crossing 14 days during verification defers with an unhealthy receipt", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-cutoff-"));
+  try {
+    const dbPath = join(dir, "prod.db");
+    makeDatabase(dbPath);
+    const s3 = makeS3Stub();
+    let clock = Date.parse("2026-08-12T00:00:00.000Z");
+    const old = archiveKeyFor("weekly/", new Date(clock - 14 * DAY_MS + 1000));
+    const initial = fixtureReceipt(s3, old);
+    writeFileSync(join(dir, "status.json"), JSON.stringify(initial));
+    const fetchImpl = async (target, opts) => {
+      const response = await s3.fetchImpl(target, opts);
+      if (opts.method === "GET" && new URL(target).pathname.endsWith(old)) clock += 2000;
+      return response;
+    };
+    const result = await runArchive({ env: baseEnv(dir, dbPath), fetchImpl, now: () => new Date(clock) });
+    const status = JSON.parse(readFileSync(join(dir, "status.json"), "utf8"));
+    assert.equal(result.verifiedRetainedCount, 1);
+    assert.equal(status.ok, false);
+    assert.equal(status.reason, "retention_deferred");
+    assert.ok(s3.store.has(old) && s3.store.has(result.key));
+    assert.ok(!s3.calls.some(({ method }) => method === "DELETE"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+await test("a contending CLI runner cannot overwrite the winning runner's legacy receipt", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-contended-"));
+  const path = join(dir, "status.json");
+  const lock = await holdArchiveLock(`${path}.publish.lock`);
+  try {
+    assert.equal(lock.held, true);
+    const s3 = makeS3Stub();
+    const key = archiveKeyFor("weekly/", new Date(Date.now() - DAY_MS));
+    const receipt = JSON.stringify(fixtureReceipt(s3, key));
+    writeFileSync(path, receipt);
+    const script = fileURLToPath(new URL("./ops/r2-weekly-archive.mjs", import.meta.url));
+    const result = spawnSync(process.execPath, [script], {
+      env: { ...baseEnv(dir, join(dir, "unused.db")), R2_ARCHIVE_WORK_DIR: join(dir, "work") },
+      encoding: "utf8", timeout: 18_000,
+    });
+    assert.equal(result.status, 75, `${result.stdout} ${result.stderr}`);
+    assert.equal(readFileSync(path, "utf8"), receipt);
+  } finally {
+    await lock.release();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -1421,7 +1477,7 @@ await test("missing credentials fail closed with actionable guidance", async () 
     const dbPath = join(dir, "prod.db");
     makeDatabase(dbPath);
     await assert.rejects(
-      runArchive({ env: { R2_ARCHIVE_DB_PATH: dbPath }, argv: [] }),
+      runArchive({ env: { R2_ARCHIVE_DB_PATH: dbPath, R2_ARCHIVE_STATUS_PATH: join(dir, "status.json") }, argv: [] }),
       /missing R2 archive credentials.*R2_ARCHIVE_ENDPOINT/s
     );
   } finally {
@@ -1443,7 +1499,8 @@ await test("the R2 kill switch blocks the archive unless explicitly overridden",
       argv: [],
       fetchImpl: s3.fetchImpl,
     });
-    assert.equal(result.ok, true);
+    assert.equal(result.retentionDeferred, true);
+    assert.ok(s3.store.has(result.key), "the explicit override ran the archive");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
