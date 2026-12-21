@@ -137,8 +137,10 @@ integrity check are unchanged. A successful proof is recorded atomically in a
 bucket- and prefix-scoped ledger next to the existing status file. Its prior
 records count only when metadata and sizes still match and the streamed object
 body hashes to the digest recorded by the successful restore. The legacy
-status file can seed one record with the same checks; a metadata-only HEAD is
-a rollout preflight, not the runtime proof. A filename, upload success, or
+status file can seed one record with the same checks. Before any archive work,
+its one candidate is saved separately from health so a failed first migration
+can retry. This is not proof until the current body is checked. A metadata-only
+HEAD is a rollout preflight, not the runtime proof. A filename, upload success, or
 metadata alone is not proof. An unreadable ledger fails closed without deleting
 copies. A runner that loses the publish lock leaves the shared receipt untouched.
 

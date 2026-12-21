@@ -834,20 +834,27 @@ async function currentObjectMatches(config, record, fetchImpl) {
   return bytes === record.compressedBytes && hash.digest("hex") === record.sha256;
 }
 
+function preserveLegacyCandidate(config) {
+  const path = config.statusPath + ".migration-v1.json";
+  if (existsSync(path) || existsSync(config.statusPath + ".verified-v1.json")) return;
+  // Copy one validated success receipt while holding the stable publish lock,
+  // before an archive failure can replace the health receipt. This file records
+  // a candidate, NOT current object proof. No object read or write happens here.
+  let legacy;
+  try { legacy = LegacyVerificationSchema.safeParse(JSON.parse(readStatusFile(config.statusPath) ?? "null")); }
+  catch { return; }
+  if (!legacy.success) return;
+  const record = VerifiedArchiveIdentitySchema.parse(legacy.data);
+  if (canonicalArchiveKey(record.key, config.prefix)) writeVerificationLedger(path, config, [record]);
+}
+
 async function planVerifiedRetention(config, fresh, fetchImpl, now) {
   const path = config.statusPath + ".verified-v1.json";
   const old = readVerificationLedger(path, config);
-  // The old status file is an independently recorded success for one object,
-  // not a history. Do not adopt a failure, sibling, timestamp-only match,
-  // or arbitrary objects with uploader-provided hashes.
-  let legacy;
-  try { legacy = LegacyVerificationSchema.safeParse(JSON.parse(readStatusFile(config.statusPath) ?? "null")); }
-  catch { legacy = null; }
-  if (legacy?.success) {
-    const record = VerifiedArchiveIdentitySchema.parse(legacy.data);
-    if (canonicalArchiveKey(record.key, config.prefix) && record.key < fresh.key &&
-        !old.some((v) => v.key === record.key)) old.push(record);
-  }
+  // The one-time migration candidate is no longer needed after the first
+  // durable ledger write. Before then it must pass the same body proof as an
+  // existing ledger record, including after a transient fetch or process failure.
+  if (!existsSync(path)) old.push(...readVerificationLedger(config.statusPath + ".migration-v1.json", config));
   const existing = await listObjects({ creds: config.creds, bucket: config.bucket, prefix: config.prefix, fetchImpl });
   const existingKeys = new Set(existing.map((o) => o.key));
   const proven = [];
@@ -1129,6 +1136,15 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl, now 
     throw error;
   }
   try {
+    if (!options.dryRun) preserveLegacyCandidate(config);
+    return await archiveWithReceipt(config, options, fetchImpl, now);
+  } finally {
+    await shared.release();
+  }
+}
+
+async function archiveWithReceipt(config, options, fetchImpl, now) {
+  try {
     if (config.missing.length > 0) {
       throw new Error(
         `missing R2 archive credentials: ${config.missing.join(", ")}. ` +
@@ -1151,8 +1167,6 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl, now 
       writeStatus(config.statusPath, { ok: false, reason: classifyFailure(error), checkedAt: now().toISOString() });
     }
     throw error;
-  } finally {
-    await shared.release();
   }
 }
 
@@ -1408,10 +1422,12 @@ export function classifyFailure(error) {
 // not changed, so a concurrently winning runner keeps its success receipt.
 const SHARED_PUBLISH_LOCK_UNAVAILABLE_EXIT = 75;
 
-async function recordInjectorFailure(statusPath, receiptBefore, reason) {
+async function recordInjectorFailure(config, receiptBefore, reason) {
+  const { statusPath } = config;
   const lock = await holdArchiveLock(`${statusPath}.publish.lock`);
   try {
     if (lock.held && readStatusFile(statusPath) === receiptBefore) {
+      preserveLegacyCandidate(config);
       writeStatus(statusPath, { ok: false, reason, checkedAt: new Date().toISOString() });
     }
   } finally {
@@ -1465,15 +1481,15 @@ if (isMain) {
     log(
       `archive credentials absent from this process; re-running through the Infisical injector (${plan.runner})`
     );
-    const statusPath = resolveArchiveConfig().statusPath;
-    const receiptBefore = readStatusFile(statusPath);
+    const config = resolveArchiveConfig();
+    const receiptBefore = readStatusFile(config.statusPath);
     const child = spawnSync(plan.command, plan.args, {
       stdio: "inherit",
       env: plan.env,
     });
     if (child.error) {
       log(`FAILED: could not start the Infisical injector: ${child.error.code || child.error.message}`);
-      await recordInjectorFailure(statusPath, receiptBefore, "credentials_missing");
+      await recordInjectorFailure(config, receiptBefore, "credentials_missing");
       process.exitCode = 1;
     } else if (child.status !== 0) {
       const detail = child.status === null ? `signal ${child.signal ?? "unknown"}` : `status ${child.status}`;
@@ -1481,7 +1497,7 @@ if (isMain) {
       // A child that starts owns its own status, including the deliberate
       // no-write path when another archive is publishing under the lock.
       if (child.status !== SHARED_PUBLISH_LOCK_UNAVAILABLE_EXIT) {
-        await recordInjectorFailure(statusPath, receiptBefore, "injector_failed");
+        await recordInjectorFailure(config, receiptBefore, "injector_failed");
       }
       process.exitCode = child.status ?? 1;
     } else {

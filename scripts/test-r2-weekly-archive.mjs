@@ -1291,6 +1291,39 @@ await test("migration adopts only the matching legacy success; newer unverified 
   }
 });
 
+await test("legacy proof candidate survives a 503 and is verified on a later run", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-migration-retry-"));
+  try {
+    const dbPath = join(dir, "prod.db");
+    const statusPath = join(dir, "status.json");
+    makeDatabase(dbPath);
+    const s3 = makeS3Stub();
+    let clock = Date.parse("2026-08-12T00:00:00Z");
+    const legacy = archiveKeyFor("weekly/", new Date(clock - 7 * DAY_MS));
+    const receipt = fixtureReceipt(s3, legacy);
+    writeFileSync(statusPath, JSON.stringify(receipt));
+    const options = { env: baseEnv(dir, dbPath), now: () => new Date(clock) };
+    const unavailable = async (url, init) =>
+      init.method === "GET" && new URL(url).pathname.endsWith(legacy)
+        ? new Response("temporary failure", { status: 503 }) : s3.fetchImpl(url, init);
+    await assert.rejects(runArchive({ ...options, fetchImpl: unavailable }), /S3 GET.*503/);
+    assert.equal(JSON.parse(readFileSync(statusPath, "utf8")).ok, false);
+    assert.ok(!existsSync(`${statusPath}.verified-v1.json`));
+    assert.ok(s3.store.has(legacy));
+    assert.ok(!s3.calls.some(({ method }) => method === "DELETE"));
+    const candidate = JSON.parse(readFileSync(`${statusPath}.migration-v1.json`, "utf8"));
+    assert.deepEqual(candidate.records.map((v) => v.key), [legacy]);
+    clock += 2000;
+    const result = await runArchive({ ...options, fetchImpl: s3.fetchImpl });
+    assert.equal(result.ok, true);
+    assert.equal(result.verifiedRetainedCount, 2);
+    assert.ok(s3.calls.some(({ method, key }) => method === "GET" && key === legacy));
+    assert.ok(s3.store.has(result.key) && s3.store.has(legacy));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 await test("migration preserves all pre-existing objects when legacy verification is missing or stale", async () => {
   for (const state of ["missing", "failed", "different-bytes", "same-length-replacement", "expired"]) {
     const dir = mkdtempSync(join(tmpdir(), "r2-archive-test-"));
