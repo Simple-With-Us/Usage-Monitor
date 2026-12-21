@@ -124,3 +124,45 @@ docker ps --filter name=um-r2-archive   # still there
 
 The archive container's name carries its pid, so a leftover from a killed run
 is easy to find and remove.
+
+## Verified retention and timeout rollout
+
+Both existing schedules stay in place. Retention is shared by archivers using the
+same persistent archive status path. Each archive takes a stable publish lock
+there before snapshotting; do not unlink the lock file. This is separate from
+the per-run workspace lock and the host wrapper's outer lock.
+
+The successful archive's download-back hash, decompressed byte count and SQLite
+integrity check are unchanged. A successful proof is recorded atomically in a
+bucket- and prefix-scoped ledger next to the existing status file. Its prior
+records count only when the listed objects' SHA-256 metadata, source byte count,
+and compressed byte count still match. The legacy status file can seed one
+record only if it says the exact archive succeeded and those same metadata
+checks pass. A filename, upload success, or SHA-256 metadata without a successful
+receipt is not proof. An unreadable ledger fails closed without deleting copies.
+
+Only prune after the fresh copy is verified and the configured number of
+verified copies are present inside the existing 14-day window. If there aren't
+enough qualifying proofs, the run logs `retention deferred` and does not delete
+anything. That is an operator exception to investigate before the age limit, not
+a replacement retention policy. Stop a rollout that cannot satisfy both the
+published two-week limit and the required verified-copy count. Do not manually
+delete anything or run the production archive just to test migration.
+
+Before deployment, confirm both schedules invoke this revision's archive script
+on the same volume and status path, that no old archive is running, and that
+one legacy receipt still matches the intended object through metadata-only HEAD.
+The scheduled next run should then provide the second proof. Verify the
+successful status, verified retained count, no deferral, and the object list
+at the next normal scheduled run. A missing receipt or unexpected, older object
+means stop the rollout and investigate; never infer that an upload succeeded.
+
+The Coolify job's command timeout is managed on the application scheduled-task
+record, not by this script. Review that as a separate setting. The Dec 20 host
+archive needed almost 32 minutes end to end; a 45-minute task timeout leaves
+about 13 minutes of headroom and stays below the current one-hour schedule
+offset. Do not increase it before verified retention is deployed and both
+runners are confirmed on the safe path: the existing shorter run may currently
+stop before entering the old pruning logic. After any approved timeout change,
+read back the configured value and confirm the next normal run completes and
+records its own verification. Keep all other schedule fields unchanged.

@@ -30,8 +30,10 @@
  *   4. Download the object back, re-hash it, decompress it, and run
  *      integrity_check on the DECOMPRESSED copy. That is a genuine weekly
  *      restore drill, not a "the PUT returned 200" check.
- *   5. ONLY after step 4 passes, prune older generations beyond the keep count.
- * Any failure leaves every pre-existing archive untouched.
+ *   5. Record verification, then prune only if enough verified copies are
+ *      still present inside the age window. Never prune to make room for an
+ *      uploaded-but-unverified generation. Failure before pruning never
+ *      deletes an existing archive.
  *
  * Usage:
  *   node scripts/ops/r2-weekly-archive.mjs [--dry-run] [--keep N] [--verbose]
@@ -738,38 +740,103 @@ export function archiveKeyTimeMs(key) {
   return Date.parse(`${match[1]}T${match[2]}:${match[3]}:${match[4]}Z`);
 }
 
-/**
- * Which existing objects to delete, given the freshly uploaded key.
- * Keeps the newest `keepGenerations` (fresh upload included), then also drops
- * any kept archive more than `maxAgeDays` older than the fresh upload. The
- * fresh upload itself is never a candidate.
- * Pure so the retention rule is unit-testable without touching R2.
- */
-export function selectPruneTargets(
-  objects,
-  freshKey,
-  keepGenerations,
-  prefix = DEFAULTS.prefix,
-  maxAgeDays = DEFAULTS.maxAgeDays
-) {
-  const archives = objects
-    .filter((o) => isManagedArchiveKey(o.key, prefix))
-    .sort((a, b) => (a.key < b.key ? 1 : a.key > b.key ? -1 : 0)); // newest first
-  const keep = new Set();
-  keep.add(freshKey); // the just-verified upload is never a prune candidate
-  for (const object of archives) {
-    if (keep.size >= keepGenerations) break;
-    keep.add(object.key);
-  }
+/** Identity stored only after a restore verification, or recovered from a
+ * successful legacy receipt whose bytes metadata still matches the object. */
+function canonicalArchiveKey(key, prefix) {
+  if (!isManagedArchiveKey(key, prefix)) return false;
+  const stamp = archiveKeyTimeMs(key);
+  return Number.isFinite(stamp) && archiveKeyFor(prefix, new Date(stamp)) === key;
+}
+
+function verifiedIdentity(value, prefix) {
+  if (!value || !canonicalArchiveKey(value.key, prefix) || !/^[a-f0-9]{64}$/.test(value.sha256 ?? "") ||
+      !Number.isSafeInteger(value.snapshotBytes) || value.snapshotBytes <= 0 ||
+      !Number.isSafeInteger(value.compressedBytes) || value.compressedBytes <= 0) return null;
+  return { key: value.key, sha256: value.sha256, snapshotBytes: value.snapshotBytes,
+    compressedBytes: value.compressedBytes };
+}
+
+export function selectVerifiedRetention(objects, freshKey, verifiedKeys, keepGenerations,
+  prefix = DEFAULTS.prefix, maxAgeDays = DEFAULTS.maxAgeDays) {
   const freshMs = archiveKeyTimeMs(freshKey);
-  const referenceMs = Number.isFinite(freshMs) ? freshMs : Date.now();
-  const cutoffMs = referenceMs - maxAgeDays * 24 * 60 * 60 * 1000;
-  for (const key of [...keep]) {
-    if (key === freshKey) continue;
-    const keyMs = archiveKeyTimeMs(key);
-    if (Number.isFinite(keyMs) && keyMs < cutoffMs) keep.delete(key);
+  const cutoff = freshMs - maxAgeDays * 24 * 60 * 60 * 1000;
+  const archives = [...new Set(objects.map((o) => o.key))]
+    .filter((key) => canonicalArchiveKey(key, prefix))
+    .sort().reverse();
+  // If a list missed the just-verified upload, skip deletion rather than
+  // assuming the listing is complete. Never evict a newest verified copy for
+  // a newer object that did not pass the restore check.
+  const eligible = archives.filter((key) => verifiedKeys.has(key) && archiveKeyTimeMs(key) >= cutoff);
+  if (!eligible.includes(freshKey) || eligible.length < keepGenerations) {
+    return { keep: eligible, prune: [], deferred: true };
   }
-  return archives.filter((o) => !keep.has(o.key)).map((o) => o.key);
+  const keep = eligible.slice(0, keepGenerations);
+  if (!keep.includes(freshKey)) return { keep, prune: [], deferred: true };
+  const kept = new Set(keep);
+  // Do not delete any object newer than this run, regardless of its status.
+  return { keep, prune: archives.filter((key) => !kept.has(key) && key < freshKey), deferred: false };
+}
+
+function readVerificationLedger(path, config) {
+  try {
+    const value = JSON.parse(readFileSync(path, "utf8"));
+    if (value.version !== 1 || value.bucket !== config.bucket || value.prefix !== config.prefix ||
+        !Array.isArray(value.records)) throw new Error("invalid ledger scope or layout");
+    const records = value.records.map((x) => verifiedIdentity(x, config.prefix));
+    if (records.some((x) => !x) || new Set(records.map((x) => x.key)).size !== records.length) {
+      throw new Error("invalid archive identities");
+    }
+    return records;
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw new Error("verified archive ledger is unreadable; refusing to prune", { cause: error });
+  }
+}
+
+function writeVerificationLedger(path, config, records) {
+  const temp = `${path}.${newRunName()}.partial`;
+  try {
+    writeFileSync(temp, `${JSON.stringify({ version: 1, bucket: config.bucket, prefix: config.prefix, records })}\n`,
+      { mode: 0o600, flag: "wx" });
+    renameSync(temp, path);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+}
+
+async function currentObjectMatches(config, record, fetchImpl) {
+  const head = await s3Request({ method: "HEAD", creds: config.creds, bucket: config.bucket,
+    key: record.key, expectStatuses: [200, 404], fetchImpl });
+  return head.status === 200 && head.headers.get("x-amz-meta-sha256") === record.sha256 &&
+    head.headers.get("x-amz-meta-source-bytes") === String(record.snapshotBytes) &&
+    head.headers.get("content-length") === String(record.compressedBytes);
+}
+
+async function planVerifiedRetention(config, fresh, fetchImpl) {
+  const path = config.statusPath + ".verified-v1.json";
+  const old = readVerificationLedger(path, config);
+  // The old status file is an independently recorded success for one object,
+  // not a history. Do not adopt a failure, sibling, timestamp-only match,
+  // or arbitrary objects with uploader-provided hashes.
+  let legacy;
+  try { legacy = JSON.parse(readStatusFile(config.statusPath) ?? "null"); } catch { legacy = null; }
+  if (legacy?.ok === true) {
+    const record = verifiedIdentity(legacy, config.prefix);
+    if (record && record.key < fresh.key && !old.some((v) => v.key === record.key)) old.push(record);
+  }
+  const existing = await listObjects({ creds: config.creds, bucket: config.bucket, prefix: config.prefix, fetchImpl });
+  const existingKeys = new Set(existing.map((o) => o.key));
+  const proven = [];
+  for (const record of old) {
+    if (record.key !== fresh.key && existingKeys.has(record.key) &&
+        await currentObjectMatches(config, record, fetchImpl)) proven.push(record);
+  }
+  proven.push(fresh);
+  // Persist the successful proof before attempting any delete. A crash,
+  // concurrent failed run, or later status-file error cannot erase proof.
+  writeVerificationLedger(path, config, proven);
+  return selectVerifiedRetention(existing, fresh.key, new Set(proven.map((v) => v.key)),
+    config.keepGenerations, config.prefix);
 }
 
 function assertIntegrity(path) {
@@ -1017,8 +1084,6 @@ export async function uploadMultipart({
 export async function runArchive({ env = process.env, argv = [], fetchImpl } = {}) {
   const options = parseArgs(argv);
   const config = resolveArchiveConfig(env, { keep: options.keep });
-  const startedAt = new Date();
-
   // Reclaim work dirs abandoned by a killed run first, before anything can
   // throw.  A SIGKILLed run leaves a multi-GB snapshot behind (UM-1682,
   // UM-1683), and a week that cannot archive is exactly the week in which
@@ -1042,6 +1107,24 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
     throw new Error(`database not found at ${config.dbPath}`);
   }
 
+  // Both production runners share /data. Keep a stable lock inode for the
+  // whole archive to serialize verification/ledger/prune across them. Unlike
+  // the per-run lock, this file must NEVER be unlinked, even on failure.
+  mkdirSync(config.workDirBase, { recursive: true, mode: 0o700 });
+  const shared = await holdArchiveLock(`${config.statusPath}.publish.lock`);
+  if (!shared.held) {
+    await shared.release();
+    throw new Error("could not take the archive lock for the shared publish volume");
+  }
+  try {
+    return await runArchiveLocked(config, options, fetchImpl);
+  } finally {
+    await shared.release();
+  }
+}
+
+async function runArchiveLocked(config, options, fetchImpl) {
+  const startedAt = new Date();
   // Take the archive lock BEFORE the work dir exists, and only then create
   // the dir.  That ordering is what makes the reclaim safe: a reclaimer that
   // sees a work dir always knows its lock was already taken, so "the lock is
@@ -1175,13 +1258,10 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
     log("verification passed — the archive restores to a byte-identical, integrity-checked database");
 
     // ---- Only now is deleting anything safe.
-    const existing = await listObjects({
-      creds: config.creds,
-      bucket: config.bucket,
-      prefix: config.prefix,
-      fetchImpl,
-    });
-    const pruneTargets = selectPruneTargets(existing, key, config.keepGenerations, config.prefix);
+    const retention = await planVerifiedRetention(config,
+      { key, snapshotBytes, compressedBytes, sha256: localHash }, fetchImpl);
+    const pruneTargets = retention.prune;
+    if (retention.deferred) log("retention deferred: insufficient verified in-window archives; nothing pruned");
     for (const target of pruneTargets) {
       log(`pruning superseded archive ${target}`);
       await s3Request({
@@ -1201,6 +1281,8 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
       compressedBytes,
       sha256: localHash,
       keptGenerations: config.keepGenerations,
+      verifiedRetainedCount: retention.keep.length,
+      retentionDeferred: retention.deferred,
       pruned: pruneTargets,
       startedAt: startedAt.toISOString(),
       completedAt: new Date().toISOString(),
@@ -1218,7 +1300,8 @@ export async function runArchive({ env = process.env, argv = [], fetchImpl } = {
     });
     log(
       `done — ${key} verified, ${pruneTargets.length} superseded archive(s) pruned, ` +
-        `up to ${config.keepGenerations} generation(s) retained, none older than ${DEFAULTS.maxAgeDays} days`
+        (retention.deferred ? "retention deferred" :
+        `${retention.keep.length} verified generation(s) retained within ${DEFAULTS.maxAgeDays} days`)
     );
     return result;
   } finally {
@@ -1280,7 +1363,7 @@ export function classifyFailure(error) {
   if (/integrity_check/.test(message)) return "integrity_check_failed";
   if (/^S3 PUT/.test(message)) return "upload_failed";
   if (/^S3 GET/.test(message)) return "download_failed";
-  if (/^S3 DELETE/.test(message)) return "prune_failed";
+  if (/^S3 DELETE|verified archive ledger/.test(message)) return "prune_failed";
   return "archive_failed";
 }
 

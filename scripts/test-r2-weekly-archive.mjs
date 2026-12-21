@@ -8,6 +8,7 @@
  */
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
   mkdtempSync,
   mkdirSync,
@@ -46,7 +47,7 @@ import {
   requireArchiveLock,
   resolveArchiveConfig,
   runArchive,
-  selectPruneTargets,
+  selectVerifiedRetention,
   uploadMultipart,
   validateOwnerRecord,
 } from "./ops/r2-weekly-archive.mjs";
@@ -162,104 +163,30 @@ await test("archiveKeyFor sorts lexically in chronological order", () => {
   assert.match(newer, /^weekly\/prod-2026-08-12T00-00-00Z\.db\.gz$/);
 });
 
-await test("selectPruneTargets keeps the fresh upload plus keep-1 older generations", () => {
-  const objects = [
-    { key: "weekly/prod-2026-07-22T00-00-00Z.db.gz" },
-    { key: "weekly/prod-2026-07-29T00-00-00Z.db.gz" },
-    { key: "weekly/prod-2026-08-05T00-00-00Z.db.gz" },
-    { key: "weekly/prod-2026-08-12T00-00-00Z.db.gz" },
-  ];
-  const fresh = "weekly/prod-2026-08-12T00-00-00Z.db.gz";
-
-  assert.deepEqual(selectPruneTargets(objects, fresh, 2), [
-    "weekly/prod-2026-07-29T00-00-00Z.db.gz",
-    "weekly/prod-2026-07-22T00-00-00Z.db.gz",
-  ]);
-  // keep=1 is the strict "delete the old one once the new one is verified" mode.
-  assert.deepEqual(selectPruneTargets(objects, fresh, 1), [
-    "weekly/prod-2026-08-05T00-00-00Z.db.gz",
-    "weekly/prod-2026-07-29T00-00-00Z.db.gz",
-    "weekly/prod-2026-07-22T00-00-00Z.db.gz",
-  ]);
+await test("unverified uploads never displace a verified generation", () => {
+  const [aged, verified, unverified, fresh, future] = ["07-22", "08-05", "08-11", "08-12", "08-13"]
+    .map((x) => `weekly/prod-2026-${x}T00-00-00Z.db.gz`);
+  const items = [aged, verified, unverified, fresh, future, "weekly/../history/db.ltx"]
+    .map((key) => ({ key }));
+  assert.deepEqual(selectVerifiedRetention(items, fresh, new Set([aged, verified, fresh]), 2), {
+    keep: [fresh, verified], prune: [unverified, aged], deferred: false,
+  });
+  assert.deepEqual(selectVerifiedRetention(items, fresh, new Set([aged, fresh]), 2), {
+    keep: [fresh], prune: [], deferred: true,
+  });
+  assert.deepEqual(selectVerifiedRetention(items.filter((x) => x.key !== fresh), fresh,
+    new Set([verified, fresh]), 1), { keep: [verified], prune: [], deferred: true });
 });
 
-await test("selectPruneTargets never keeps an archive more than 14 days older than the fresh one", () => {
-  // Jay 2026-10-30: the 2 weeks counts from day 1. Two failed weeks in a row
-  // left the previous good copy 21 days old; keep=2 alone would keep it.
-  const objects = [
-    { key: "weekly/prod-2026-07-22T00-00-00Z.db.gz" },
-    { key: "weekly/prod-2026-08-12T00-00-00Z.db.gz" },
-  ];
-  const fresh = "weekly/prod-2026-08-12T00-00-00Z.db.gz";
-  assert.deepEqual(selectPruneTargets(objects, fresh, 2), ["weekly/prod-2026-07-22T00-00-00Z.db.gz"]);
-
-  // A raised keep (R2_ARCHIVE_KEEP_GENERATIONS=4) is capped too; exactly 14 days stays.
-  const weekly = [
-    { key: "weekly/prod-2026-07-22T00-00-00Z.db.gz" },
-    { key: "weekly/prod-2026-07-29T00-00-00Z.db.gz" },
-    { key: "weekly/prod-2026-08-05T00-00-00Z.db.gz" },
-    { key: "weekly/prod-2026-08-12T00-00-00Z.db.gz" },
-  ];
-  assert.deepEqual(selectPruneTargets(weekly, fresh, 4), ["weekly/prod-2026-07-22T00-00-00Z.db.gz"]);
-
-  // Run-time jitter: 14 days + 1 second is over the cap.
-  const jitter = [
-    { key: "weekly/prod-2026-07-29T00-00-00Z.db.gz" },
-    { key: "weekly/prod-2026-08-12T00-00-01Z.db.gz" },
-  ];
-  assert.deepEqual(selectPruneTargets(jitter, "weekly/prod-2026-08-12T00-00-01Z.db.gz", 2), [
-    "weekly/prod-2026-07-29T00-00-00Z.db.gz",
-  ]);
-
-  // The normal weekly shape is untouched: fresh + the 7-day-old copy.
-  assert.deepEqual(selectPruneTargets(weekly.slice(2), fresh, 2), []);
-});
-
-await test("archiveKeyTimeMs parses the key stamp", () => {
-  assert.equal(
-    archiveKeyTimeMs("weekly/prod-2026-08-12T09-48-45Z.db.gz"),
-    Date.parse("2026-08-12T09:48:45Z")
-  );
+await test("14-day eligibility uses the key timestamp and never counts an expired proof", () => {
+  const fresh = "weekly/prod-2026-08-12T00-00-01Z.db.gz";
+  const accepted = "weekly/prod-2026-07-29T00-00-01Z.db.gz";
+  const expired = "weekly/prod-2026-07-29T00-00-00Z.db.gz";
+  assert.equal(archiveKeyTimeMs(fresh), Date.parse("2026-08-12T00:00:01Z"));
   assert.ok(Number.isNaN(archiveKeyTimeMs("weekly/README.txt")));
-});
-
-await test("selectPruneTargets never proposes deleting the fresh upload", () => {
-  const fresh = "weekly/prod-2026-08-12T00-00-00Z.db.gz";
-  const targets = selectPruneTargets([{ key: fresh }], fresh, 1);
-  assert.deepEqual(targets, []);
-});
-
-await test("selectPruneTargets ignores unrelated objects in the bucket", () => {
-  const objects = [
-    { key: "weekly/prod-2026-08-12T00-00-00Z.db.gz" },
-    { key: "weekly/README.txt" },
-    { key: "api-usage-monitor/prod.db/0001/0000.ltx" },
-  ];
-  const targets = selectPruneTargets(objects, "weekly/prod-2026-08-12T00-00-00Z.db.gz", 1);
-  assert.deepEqual(targets, [], "litestream history and non-archive keys are never pruned");
-});
-
-await test("only keys this job could have written are ever DELETE candidates", () => {
-  // The candidate list comes from a ListObjectsV2 response — i.e. from outside
-  // this process. Without an allowlist a malformed or hostile listing could
-  // steer DELETE at the frozen litestream history.
-  assert.equal(isManagedArchiveKey("weekly/prod-2026-08-12T00-00-00Z.db.gz", "weekly/"), true);
-  assert.equal(isManagedArchiveKey("weekly/prod-nope.db.gz", "weekly/"), false);
+  assert.deepEqual(selectVerifiedRetention([fresh, accepted, expired].map((key) => ({key})), fresh,
+    new Set([fresh, accepted, expired]), 2), { keep: [fresh, accepted], prune: [expired], deferred: false });
   assert.equal(isManagedArchiveKey("weekly/../../etc/passwd", "weekly/"), false);
-  assert.equal(isManagedArchiveKey("other/prod-2026-08-12T00-00-00Z.db.gz", "weekly/"), false);
-  assert.equal(isManagedArchiveKey("api-usage-monitor/prod.db/0001/0000.ltx", "weekly/"), false);
-  assert.equal(isManagedArchiveKey(null, "weekly/"), false);
-
-  const hostile = [
-    { key: "weekly/prod-2026-08-12T00-00-00Z.db.gz" },
-    { key: "weekly/prod-2026-08-05T00-00-00Z.db.gz" },
-    { key: "api-usage-monitor/prod.db/0001/0000.ltx" },
-    { key: "weekly/../api-usage-monitor/prod.db/0001/0001.ltx" },
-  ];
-  assert.deepEqual(
-    selectPruneTargets(hostile, "weekly/prod-2026-08-12T00-00-00Z.db.gz", 1, "weekly/"),
-    ["weekly/prod-2026-08-05T00-00-00Z.db.gz"]
-  );
 });
 
 // ------------------------------------------------------------ failures ----
@@ -1183,6 +1110,7 @@ function makeDatabase(path) {
 function makeS3Stub({ corruptOnGet = false } = {}) {
   const store = new Map();
   const uploads = new Map();
+  const metadata = new Map();
   const calls = [];
   let uploadSeq = 0;
   const respond = (status, textBody, headers = {}) => ({
@@ -1202,7 +1130,7 @@ function makeS3Stub({ corruptOnGet = false } = {}) {
     if (method === "POST" && parsed.searchParams.has("uploads")) {
       uploadSeq += 1;
       const uploadId = `stub-upload-${uploadSeq}`;
-      uploads.set(uploadId, { key, parts: new Map() });
+      uploads.set(uploadId, { key, parts: new Map(), headers: init.headers });
       return respond(
         200,
         `<?xml version="1.0"?><InitiateMultipartUploadResult><Bucket>stub</Bucket>` +
@@ -1218,6 +1146,7 @@ function makeS3Stub({ corruptOnGet = false } = {}) {
         [...upload.parts.entries()].sort((a, b) => a[0] - b[0]).map(([, body]) => body)
       );
       store.set(upload.key, assembled);
+      metadata.set(upload.key, upload.headers);
       uploads.delete(uploadId);
       return respond(
         200,
@@ -1248,6 +1177,11 @@ function makeS3Stub({ corruptOnGet = false } = {}) {
       const xml = `<?xml version="1.0"?><ListBucketResult>${contents}<IsTruncated>false</IsTruncated></ListBucketResult>`;
       return respond(200, xml);
     }
+    if (method === "HEAD") {
+      const stored = store.get(key);
+      if (!stored) return respond(404, "");
+      return respond(200, "", { ...metadata.get(key), "content-length": String(stored.length) });
+    }
     if (method === "GET") {
       const stored = store.get(key);
       if (!stored) return respond(404, "<Error/>");
@@ -1270,11 +1204,12 @@ function makeS3Stub({ corruptOnGet = false } = {}) {
         return respond(204, "");
       }
       store.delete(key);
+      metadata.delete(key);
       return respond(204, "");
     }
     throw new Error(`unexpected ${method}`);
   };
-  return { fetchImpl, store, calls, uploads };
+  return { fetchImpl, store, calls, uploads, metadata };
 }
 
 function baseEnv(dir, dbPath) {
@@ -1317,69 +1252,103 @@ await test("runArchive uploads a verifiable, restorable snapshot", async () => {
   }
 });
 
-await test("runArchive prunes only after verification, honouring the keep count", async () => {
+function fixtureReceipt(s3, key, data = Buffer.from("fixture archive"), snapshotBytes = 123) {
+  const sha256 = createHash("sha256").update(data).digest("hex");
+  s3.store.set(key, data);
+  s3.metadata.set(key, { "x-amz-meta-sha256": sha256, "x-amz-meta-source-bytes": String(snapshotBytes) });
+  return { ok: true, key, sha256, snapshotBytes, compressedBytes: data.length };
+}
+
+await test("migration adopts only the matching legacy success; newer unverified cannot displace it", async () => {
   const dir = mkdtempSync(join(tmpdir(), "r2-archive-test-"));
   try {
     const dbPath = join(dir, "prod.db");
     makeDatabase(dbPath);
     const s3 = makeS3Stub();
-    // Three pre-existing generations (all inside the 14-day cap, relative to
-    // the real clock the fresh key uses) plus an unrelated litestream object.
     const old1 = archiveKeyFor("weekly/", new Date(Date.now() - 9 * DAY_MS));
-    const old2 = archiveKeyFor("weekly/", new Date(Date.now() - 8 * DAY_MS));
-    const old3 = archiveKeyFor("weekly/", new Date(Date.now() - 7 * DAY_MS));
-    s3.store.set(old1, Buffer.from("old-1"));
-    s3.store.set(old2, Buffer.from("old-2"));
-    s3.store.set(old3, Buffer.from("old-3"));
-    s3.store.set("api-usage-monitor/prod.db/0001/0000.ltx", Buffer.from("litestream"));
-
-    const result = await runArchive({
-      env: baseEnv(dir, dbPath),
-      argv: ["--keep", "2"],
-      fetchImpl: s3.fetchImpl,
-    });
-
-    assert.equal(result.pruned.length, 2);
-    assert.ok(s3.store.has(result.key), "fresh upload retained");
-    assert.ok(s3.store.has(old3), "newest old generation retained");
-    assert.ok(!s3.store.has(old2));
-    assert.ok(!s3.store.has(old1));
-    assert.ok(
-      s3.store.has("api-usage-monitor/prod.db/0001/0000.ltx"),
-      "the frozen litestream history must never be touched"
-    );
-
-    // Ordering is the safety contract: no DELETE may precede the verifying GET.
-    const firstDelete = s3.calls.findIndex((c) => c.method === "DELETE");
-    const verifyGet = s3.calls.findIndex((c) => c.method === "GET" && c.key === result.key);
-    assert.ok(verifyGet !== -1, "verification GET must happen");
-    assert.ok(firstDelete > verifyGet, "no deletion may happen before verification");
+    const legacy = archiveKeyFor("weekly/", new Date(Date.now() - 8 * DAY_MS));
+    const failed = archiveKeyFor("weekly/", new Date(Date.now() - 7 * DAY_MS));
+    const photo = "api-usage-monitor/prod.db/0001/0000.ltx";
+    s3.store.set(old1, Buffer.from("unverified older"));
+    const receipt = fixtureReceipt(s3, legacy);
+    fixtureReceipt(s3, failed); // Even valid uploader-supplied metadata is not proof.
+    s3.store.set(photo, Buffer.from("litestream"));
+    writeFileSync(join(dir, "status.json"), JSON.stringify(receipt));
+    const result = await runArchive({ env: baseEnv(dir, dbPath), argv: [], fetchImpl: s3.fetchImpl });
+    assert.deepEqual(result.pruned, [failed, old1]);
+    assert.equal(result.retentionDeferred, false);
+    assert.equal(result.verifiedRetainedCount, 2);
+    assert.ok(s3.store.has(result.key) && s3.store.has(legacy) && s3.store.has(photo));
+    assert.ok(s3.calls.findIndex((c) => c.method === "DELETE") >
+      s3.calls.findIndex((c) => c.method === "GET" && c.key === result.key));
+    const ledger = JSON.parse(readFileSync(join(dir, "status.json.verified-v1.json"), "utf8"));
+    assert.deepEqual(ledger.records.map((x) => x.key), [legacy, result.key]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-await test("runArchive applies the 14-day cap even when --keep would retain more", async () => {
+await test("migration preserves all pre-existing objects when legacy verification is missing or stale", async () => {
+  for (const state of ["missing", "failed", "different-bytes", "expired"]) {
+    const dir = mkdtempSync(join(tmpdir(), "r2-archive-test-"));
+    try {
+      const dbPath = join(dir, "prod.db");
+      makeDatabase(dbPath);
+      const s3 = makeS3Stub();
+      const prev = archiveKeyFor("weekly/", new Date(Date.now() - (state === "expired" ? 20 : 7) * DAY_MS));
+      const other = archiveKeyFor("weekly/", new Date(Date.now() - 8 * DAY_MS));
+      const old = fixtureReceipt(s3, prev);
+      fixtureReceipt(s3, other);
+      if (state !== "missing") writeFileSync(join(dir, "status.json"), JSON.stringify({ ...old, ok: state !== "failed" }));
+      if (state === "different-bytes") fixtureReceipt(s3, prev, Buffer.from("replacement"));
+      const result = await runArchive({ env: baseEnv(dir, dbPath), argv: [], fetchImpl: s3.fetchImpl });
+      assert.equal(result.retentionDeferred, true, state);
+      assert.deepEqual(result.pruned, [], state);
+      assert.ok(s3.store.has(prev) && s3.store.has(other) && s3.store.has(result.key), state);
+      assert.ok(!s3.calls.some(({method}) => method === "DELETE"), state);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+await test("a failed later status does not erase durable verification history", async () => {
   const dir = mkdtempSync(join(tmpdir(), "r2-archive-test-"));
   try {
     const dbPath = join(dir, "prod.db");
     makeDatabase(dbPath);
     const s3 = makeS3Stub();
-    const stale = archiveKeyFor("weekly/", new Date(Date.now() - 20 * DAY_MS));
-    const lastWeek = archiveKeyFor("weekly/", new Date(Date.now() - 7 * DAY_MS));
-    s3.store.set(stale, Buffer.from("stale"));
-    s3.store.set(lastWeek, Buffer.from("last-week"));
+    const previous = archiveKeyFor("weekly/", new Date(Date.now() - 7 * DAY_MS));
+    const bad = archiveKeyFor("weekly/", new Date(Date.now() - DAY_MS));
+    const stored = fixtureReceipt(s3, previous);
+    fixtureReceipt(s3, bad);
+    writeFileSync(join(dir, "status.json"), JSON.stringify({ ok: false, reason: "download_failed" }));
+    writeFileSync(join(dir, "status.json.verified-v1.json"), JSON.stringify({ version: 1,
+      bucket: "usage-monitor-prod-v3", prefix: "weekly/", records: [stored] }));
+    const result = await runArchive({ env: baseEnv(dir, dbPath), argv: [], fetchImpl: s3.fetchImpl });
+    assert.deepEqual(result.pruned, [bad]);
+    assert.ok(s3.store.has(previous) && s3.store.has(result.key));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
-    const result = await runArchive({
-      env: baseEnv(dir, dbPath),
-      argv: ["--keep", "4"],
-      fetchImpl: s3.fetchImpl,
-    });
-
-    assert.deepEqual(result.pruned, [stale]);
-    assert.ok(s3.store.has(result.key), "fresh upload retained");
-    assert.ok(s3.store.has(lastWeek), "7-day-old copy retained");
-    assert.ok(!s3.store.has(stale), "20-day-old copy pruned by the 14-day cap");
+await test("an invalid or wrong-bucket ledger cannot trigger deletes or be overwritten", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "r2-archive-test-"));
+  try {
+    const dbPath = join(dir, "prod.db");
+    makeDatabase(dbPath);
+    const s3 = makeS3Stub();
+    const key = archiveKeyFor("weekly/", new Date(Date.now() - DAY_MS));
+    fixtureReceipt(s3, key);
+    const ledger = join(dir, "status.json.verified-v1.json");
+    const invalid = JSON.stringify({ version: 1, bucket: "different-bucket", prefix: "weekly/", records: [] });
+    writeFileSync(ledger, invalid);
+    await assert.rejects(runArchive({ env: baseEnv(dir, dbPath), argv: [], fetchImpl: s3.fetchImpl }),
+      /ledger is unreadable; refusing to prune/);
+    assert.equal(readFileSync(ledger, "utf8"), invalid);
+    assert.ok(s3.store.has(key));
+    assert.ok(!s3.calls.some(({method}) => method === "DELETE"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
