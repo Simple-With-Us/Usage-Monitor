@@ -62,6 +62,7 @@ import { createGunzip, createGzip } from "node:zlib";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { backup, DatabaseSync } from "node:sqlite";
+import { z } from "zod";
 
 import { listObjects, s3Request } from "../lib/s3-sigv4.mjs";
 
@@ -748,13 +749,19 @@ function canonicalArchiveKey(key, prefix) {
   return Number.isFinite(stamp) && archiveKeyFor(prefix, new Date(stamp)) === key;
 }
 
-function verifiedIdentity(value, prefix) {
-  if (!value || !canonicalArchiveKey(value.key, prefix) || !/^[a-f0-9]{64}$/.test(value.sha256 ?? "") ||
-      !Number.isSafeInteger(value.snapshotBytes) || value.snapshotBytes <= 0 ||
-      !Number.isSafeInteger(value.compressedBytes) || value.compressedBytes <= 0) return null;
-  return { key: value.key, sha256: value.sha256, snapshotBytes: value.snapshotBytes,
-    compressedBytes: value.compressedBytes };
-}
+const VerifiedArchiveIdentitySchema = z.object({
+  key: z.string(),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  snapshotBytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  compressedBytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+});
+const VerificationLedgerSchema = z.strictObject({
+  version: z.literal(1),
+  bucket: z.string().min(1),
+  prefix: z.string(),
+  records: z.array(VerifiedArchiveIdentitySchema),
+});
+const LegacyVerificationSchema = VerifiedArchiveIdentitySchema.extend({ ok: z.literal(true) });
 
 export function selectVerifiedRetention(objects, freshKey, verifiedKeys, keepGenerations,
   prefix = DEFAULTS.prefix, maxAgeDays = DEFAULTS.maxAgeDays) {
@@ -779,11 +786,11 @@ export function selectVerifiedRetention(objects, freshKey, verifiedKeys, keepGen
 
 function readVerificationLedger(path, config) {
   try {
-    const value = JSON.parse(readFileSync(path, "utf8"));
-    if (value.version !== 1 || value.bucket !== config.bucket || value.prefix !== config.prefix ||
-        !Array.isArray(value.records)) throw new Error("invalid ledger scope or layout");
-    const records = value.records.map((x) => verifiedIdentity(x, config.prefix));
-    if (records.some((x) => !x) || new Set(records.map((x) => x.key)).size !== records.length) {
+    const value = VerificationLedgerSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+    if (value.bucket !== config.bucket || value.prefix !== config.prefix) throw new Error("invalid ledger scope");
+    const { records } = value;
+    if (records.some((x) => !canonicalArchiveKey(x.key, config.prefix)) ||
+        new Set(records.map((x) => x.key)).size !== records.length) {
       throw new Error("invalid archive identities");
     }
     return records;
@@ -819,10 +826,12 @@ async function planVerifiedRetention(config, fresh, fetchImpl) {
   // not a history. Do not adopt a failure, sibling, timestamp-only match,
   // or arbitrary objects with uploader-provided hashes.
   let legacy;
-  try { legacy = JSON.parse(readStatusFile(config.statusPath) ?? "null"); } catch { legacy = null; }
-  if (legacy?.ok === true) {
-    const record = verifiedIdentity(legacy, config.prefix);
-    if (record && record.key < fresh.key && !old.some((v) => v.key === record.key)) old.push(record);
+  try { legacy = LegacyVerificationSchema.safeParse(JSON.parse(readStatusFile(config.statusPath) ?? "null")); }
+  catch { legacy = null; }
+  if (legacy?.success) {
+    const record = VerifiedArchiveIdentitySchema.parse(legacy.data);
+    if (canonicalArchiveKey(record.key, config.prefix) && record.key < fresh.key &&
+        !old.some((v) => v.key === record.key)) old.push(record);
   }
   const existing = await listObjects({ creds: config.creds, bucket: config.bucket, prefix: config.prefix, fetchImpl });
   const existingKeys = new Set(existing.map((o) => o.key));
@@ -1363,7 +1372,7 @@ export function classifyFailure(error) {
   if (/integrity_check/.test(message)) return "integrity_check_failed";
   if (/^S3 PUT/.test(message)) return "upload_failed";
   if (/^S3 GET/.test(message)) return "download_failed";
-  if (/^S3 DELETE|verified archive ledger/.test(message)) return "prune_failed";
+  if (/^S3 DELETE/.test(message) || /verified archive ledger/.test(message)) return "prune_failed";
   return "archive_failed";
 }
 

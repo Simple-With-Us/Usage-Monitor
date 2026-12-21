@@ -1342,13 +1342,17 @@ await test("an invalid or wrong-bucket ledger cannot trigger deletes or be overw
     const key = archiveKeyFor("weekly/", new Date(Date.now() - DAY_MS));
     fixtureReceipt(s3, key);
     const ledger = join(dir, "status.json.verified-v1.json");
-    const invalid = JSON.stringify({ version: 1, bucket: "different-bucket", prefix: "weekly/", records: [] });
-    writeFileSync(ledger, invalid);
-    await assert.rejects(runArchive({ env: baseEnv(dir, dbPath), argv: [], fetchImpl: s3.fetchImpl }),
-      /ledger is unreadable; refusing to prune/);
-    assert.equal(readFileSync(ledger, "utf8"), invalid);
-    assert.ok(s3.store.has(key));
-    assert.ok(!s3.calls.some(({method}) => method === "DELETE"));
+    const invalidLedgers = [null, { version: 1, bucket: "different-bucket", prefix: "weekly/", records: [] },
+      { version: 1, bucket: "usage-monitor-prod-v3", prefix: "weekly/", records: [{ key, sha256: 42 }] }];
+    for (const value of invalidLedgers) {
+      const invalid = JSON.stringify(value);
+      writeFileSync(ledger, invalid);
+      await assert.rejects(runArchive({ env: baseEnv(dir, dbPath), argv: [], fetchImpl: s3.fetchImpl }),
+        /ledger is unreadable; refusing to prune/);
+      assert.equal(readFileSync(ledger, "utf8"), invalid);
+      assert.ok(s3.store.has(key));
+      assert.ok(!s3.calls.some(({method}) => method === "DELETE"));
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
