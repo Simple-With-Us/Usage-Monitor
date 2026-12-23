@@ -103,7 +103,7 @@ describe("Claude provider credential source", () => {
     });
     await expect(PROVIDERS.claude.fetch({ debug: false })).resolves.toEqual({
       skipped:
-        "Claude Code OAuth credential present but unreadable (no accessToken/access_token in claudeAiOauth or top-level fields)",
+        "Claude Code OAuth credential present but unreadable (no accessToken/access_token in claudeAiOauth or top-level fields; top-level keys: claudeAiOauth; claudeAiOauth keys: expiresAt)",
     });
   });
 
