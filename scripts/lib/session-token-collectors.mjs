@@ -1280,9 +1280,23 @@ async function postUsageBatchWithRetry({ ingestUrl, ingestToken, body, log }) {
     }
     if (response.status === 429 || response.status >= 500) {
       const retryAfter = Number(parsed?.error?.retryAfterSeconds);
+      // A server that names its own retry delay knows when it will be
+      // back; honor it.  An edge proxy answering 502/503 for a restarting
+      // container sends no such direction, and the old flat 2-second retry
+      // exhausted all 8 attempts inside one routine restart window — the
+      // Usage Monitor container swap refuses ingest for ~25-45 seconds
+      // (measured 2026-12-11: ~21s of fast 503s; 2026-12-22: collector
+      // ticks at 05:12Z and 22:26Z died against the container's SIGTERM
+      // restarts at those minutes), failing the whole tick.  Without a
+      // server-directed delay, back off exponentially — the same curve the
+      // network-error path below already uses — so the waits span ~3
+      // minutes across the attempts and a tick that lands in a restart
+      // window rides through it.
       const waitMs = Math.min(
         60_000,
-        (Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 2) * 1000
+        Number.isFinite(retryAfter) && retryAfter > 0
+          ? retryAfter * 1000
+          : Math.pow(2, attempt) * 1000
       );
       log(
         `ingest HTTP ${response.status} (attempt ${attempt}/${maxAttempts}); retry in ${waitMs}ms`
