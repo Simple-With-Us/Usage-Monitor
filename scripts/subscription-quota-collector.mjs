@@ -79,7 +79,10 @@ import {
   parseMinimaxRemains,
   parseGbuJson,
 } from "./lib/subscription-quota-parsers.mjs";
-import { parseClaudeCodeCredentialsJson } from "./lib/claude-code-oauth-credentials.mjs";
+import {
+  claudeCredentialKeyNames,
+  parseClaudeCodeCredentialsJson,
+} from "./lib/claude-code-oauth-credentials.mjs";
 
 /** MiniMax has no seat in session-token-collectors yet; give it its own id. */
 export const MINIMAX_PRODUCER_ID = "minimax-code";
@@ -148,15 +151,7 @@ async function readClaudeCredentialKeyNames() {
     raw = await readFile(path, "utf8").catch(() => null);
   }
   if (raw == null) return null;
-  try {
-    const root = asRecord(JSON.parse(raw));
-    return {
-      root: Object.keys(root).sort(),
-      oauth: Object.keys(asRecord(root.claudeAiOauth)).sort(),
-    };
-  } catch {
-    return null;
-  }
+  return claudeCredentialKeyNames(raw);
 }
 
 function asRecord(value) {
