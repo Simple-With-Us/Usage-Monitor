@@ -32,6 +32,18 @@
   // has no patched release and whose affected paths never see
   // attacker-controlled input.
   //
+  // 2026-12-22 (MA) - four more high advisories landed after the 2026-12-02
+  // entry, each with a patched release, so each is a package.json overrides
+  // pin again, not an allowlist id:  es-toolkit to ^1.53.1 (GHSA-mc5p-3gj7-h877,
+  // compat template injection; reaches the tree through recharts),
+  // mysql2 to ^3.25.0 (GHSA-f763-mv98-7rv9, SQL injection under
+  // NO_BACKSLASH_ESCAPES; reaches the tree through prisma, which also
+  // cleared the propagated prisma entry), and parse5 to ^8.1.1
+  // (GHSA-wp8c-jm64-5g84, low-surrogate DoS; reaches the tree through
+  // jsdom).  All three paths are build-, test- or dashboard-time tooling;
+  // the app itself talks to SQLite, never MySQL, and renders no
+  // attacker-controlled templates through es-toolkit compat.
+  //
   // 2026-12-02 (MM) - the three advisories that landed after the 2026-11-22
   // entry (GHSA-37g9-w4hg-h9qr on ws, GHSA-cf2h-pxjq-68xw on minimatch,
   // GHSA-ghv9-86vm-4v8m on cross-spawn) each HAVE a patched release, so the

@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { parseClaudeCodeCredentialsJson } from "../lib/claude-code-oauth-credentials.mjs";
+import {
+  claudeCredentialKeyNames,
+  parseClaudeCodeCredentialsJson,
+} from "../lib/claude-code-oauth-credentials.mjs";
 import { PROVIDERS, resolveCredentialField } from "../subscription-quota-collector.mjs";
 
 describe("parseClaudeCodeCredentialsJson", () => {
@@ -62,6 +65,35 @@ describe("parseClaudeCodeCredentialsJson", () => {
   });
 });
 
+describe("claudeCredentialKeyNames", () => {
+  it("returns sorted key names, including keys the stripping parser drops", () => {
+    const names = claudeCredentialKeyNames(
+      JSON.stringify({
+        claudeAiOauth: { expiresAt: 9_999_999_999_999, someFutureField: "secret-value" },
+        anotherFutureField: "secret-value",
+      }),
+    );
+    expect(names).toEqual({
+      root: ["anotherFutureField", "claudeAiOauth"],
+      oauth: ["expiresAt", "someFutureField"],
+    });
+    expect(JSON.stringify(names)).not.toContain("secret-value");
+  });
+
+  it("returns empty oauth keys for a flat record", () => {
+    expect(claudeCredentialKeyNames(JSON.stringify({ accessToken: "secret-token" }))).toEqual({
+      root: ["accessToken"],
+      oauth: [],
+    });
+  });
+
+  it("returns null for malformed JSON and for a non-object claudeAiOauth", () => {
+    expect(claudeCredentialKeyNames("{not json")).toBeNull();
+    expect(claudeCredentialKeyNames(JSON.stringify({ claudeAiOauth: 42 }))).toBeNull();
+    expect(claudeCredentialKeyNames("")).toBeNull();
+  });
+});
+
 describe("Claude provider credential source", () => {
   const previous = process.env.CLAUDE_CODE_OAUTH_CREDENTIALS_JSON;
 
@@ -103,7 +135,7 @@ describe("Claude provider credential source", () => {
     });
     await expect(PROVIDERS.claude.fetch({ debug: false })).resolves.toEqual({
       skipped:
-        "Claude Code OAuth credential present but unreadable (no accessToken/access_token in claudeAiOauth or top-level fields)",
+        "Claude Code OAuth credential present but unreadable (no accessToken/access_token in claudeAiOauth or top-level fields; top-level keys: claudeAiOauth; claudeAiOauth keys: expiresAt)",
     });
   });
 

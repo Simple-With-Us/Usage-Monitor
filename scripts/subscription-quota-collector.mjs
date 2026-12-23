@@ -79,7 +79,10 @@ import {
   parseMinimaxRemains,
   parseGbuJson,
 } from "./lib/subscription-quota-parsers.mjs";
-import { parseClaudeCodeCredentialsJson } from "./lib/claude-code-oauth-credentials.mjs";
+import {
+  claudeCredentialKeyNames,
+  parseClaudeCodeCredentialsJson,
+} from "./lib/claude-code-oauth-credentials.mjs";
 
 /** MiniMax has no seat in session-token-collectors yet; give it its own id. */
 export const MINIMAX_PRODUCER_ID = "minimax-code";
@@ -128,6 +131,27 @@ async function readClaudeCredentialsFromFile() {
   } catch {
     return null;
   }
+}
+
+/**
+ * Key names (never values) present in the raw Claude credential record,
+ * read from the same source the credential itself came from.  The zod
+ * parser strips unrecognized keys, so when a record arrives in a shape
+ * the parser does not know, the parsed result alone cannot show what the
+ * record actually carried; the skip line names the raw keys so the next
+ * shape change is diagnosable from the collector log alone.
+ */
+async function readClaudeCredentialKeyNames() {
+  const rawEnv = process.env.CLAUDE_CODE_OAUTH_CREDENTIALS_JSON;
+  let raw = null;
+  if (rawEnv != null && String(rawEnv).trim()) {
+    raw = rawEnv;
+  } else {
+    const path = join(expandHome(process.env.CLAUDE_HOME || "~/.claude"), ".credentials.json");
+    raw = await readFile(path, "utf8").catch(() => null);
+  }
+  if (raw == null) return null;
+  return claudeCredentialKeyNames(raw);
 }
 
 function asRecord(value) {
@@ -339,9 +363,15 @@ const PROVIDERS = {
       const token = nestedToken ?? flatToken;
       if (!token) {
         if (!credentials) return { skipped: "no Claude Code OAuth credential found" };
+        const keyNames = await readClaudeCredentialKeyNames();
+        const shape = keyNames
+          ? `; top-level keys: ${keyNames.root.join(", ") || "none"}; claudeAiOauth keys: ${keyNames.oauth.join(", ") || "none"}`
+          : "";
         return {
           skipped:
-            "Claude Code OAuth credential present but unreadable (no accessToken/access_token in claudeAiOauth or top-level fields)",
+            "Claude Code OAuth credential present but unreadable (no accessToken/access_token in claudeAiOauth or top-level fields" +
+            shape +
+            ")",
         };
       }
       const tokenRecord = token === nestedToken ? oauth : root;
