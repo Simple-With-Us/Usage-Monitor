@@ -1,12 +1,19 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Template launchd job for scripts/fx-usage-collector.mjs.
+  Scheduled fx turn telemetry.  Install from the detached collector
+  runtime after replacing every absolute-path placeholder.
 
   Must run on the Mac that has ~/.fx/usage.jsonl.
 
-  Run it from the installed collector copy, never from ~/Code:
-    scripts/install-collectors.sh        (see docs/runbooks/mac-collectors-install.md)
+  The collector needs FX_INGEST_TOKEN, which only the injector can
+  supply from Infisical; running fx-usage-collector.mjs directly leaves
+  every run at "Missing ingest token".  The fx injector profile carries
+  no telemetry-hub token, so this plist must NOT set
+  COLLECTOR_SENTRY_ENABLED or COLLECTOR_TELEMETRY_HUB_ENDPOINT.
+
+  Provide a scoped service-token custody file; never put secret values
+  in this plist.
 
   Uninstall:
     launchctl bootout gui/$(id -u)/com.jays.fx-usage-collector
@@ -17,8 +24,11 @@
   <string>com.jays.fx-usage-collector</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/opt/homebrew/opt/node@24/bin/node</string>
-    <string>/ABSOLUTE/PATH/TO/HOME/apps/usage-monitor-collectors/scripts/fx-usage-collector.mjs</string>
+    <string>/ABSOLUTE/PATH/TO/node</string>
+    <string>/ABSOLUTE/PATH/TO/COLLECTORS/scripts/collector-injector.mjs</string>
+    <string>fx</string>
+    <string>service-token</string>
+    <string>/ABSOLUTE/PATH/TO/CUSTODY.json</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
