@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { parseClaudeCodeCredentialsJson } from "../lib/claude-code-oauth-credentials.mjs";
+import {
+  claudeCredentialKeyNames,
+  parseClaudeCodeCredentialsJson,
+} from "../lib/claude-code-oauth-credentials.mjs";
 import { PROVIDERS, resolveCredentialField } from "../subscription-quota-collector.mjs";
 
 describe("parseClaudeCodeCredentialsJson", () => {
@@ -59,6 +62,35 @@ describe("parseClaudeCodeCredentialsJson", () => {
     expect(parseClaudeCodeCredentialsJson(JSON.stringify({ claudeAiOauth: 42 }), { logImpl: log })).toBeNull();
     expect(log).toHaveBeenCalledWith("claude: OAuth credential JSON failed schema validation");
     expect(log.mock.calls.flat().join(" ")).not.toContain("42");
+  });
+});
+
+describe("claudeCredentialKeyNames", () => {
+  it("returns sorted key names, including keys the stripping parser drops", () => {
+    const names = claudeCredentialKeyNames(
+      JSON.stringify({
+        claudeAiOauth: { expiresAt: 9_999_999_999_999, someFutureField: "secret-value" },
+        anotherFutureField: "secret-value",
+      }),
+    );
+    expect(names).toEqual({
+      root: ["anotherFutureField", "claudeAiOauth"],
+      oauth: ["expiresAt", "someFutureField"],
+    });
+    expect(JSON.stringify(names)).not.toContain("secret-value");
+  });
+
+  it("returns empty oauth keys for a flat record", () => {
+    expect(claudeCredentialKeyNames(JSON.stringify({ accessToken: "secret-token" }))).toEqual({
+      root: ["accessToken"],
+      oauth: [],
+    });
+  });
+
+  it("returns null for malformed JSON and for a non-object claudeAiOauth", () => {
+    expect(claudeCredentialKeyNames("{not json")).toBeNull();
+    expect(claudeCredentialKeyNames(JSON.stringify({ claudeAiOauth: 42 }))).toBeNull();
+    expect(claudeCredentialKeyNames("")).toBeNull();
   });
 });
 
