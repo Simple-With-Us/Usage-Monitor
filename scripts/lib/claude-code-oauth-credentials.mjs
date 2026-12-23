@@ -61,3 +61,35 @@ export function parseClaudeCodeCredentialsJson(raw, { logImpl } = {}) {
   }
   return result.data;
 }
+
+const CredentialKeyShapeSchema = z
+  .object({
+    claudeAiOauth: z.object({}).passthrough().optional(),
+  })
+  .passthrough();
+
+/**
+ * Key names (never values) present in a raw credential record, validated
+ * at the same trust boundary as parseClaudeCodeCredentialsJson.  The
+ * stripping parser above removes unrecognized keys, so when a record
+ * arrives in a shape the parser does not know, its result alone cannot
+ * show what the record actually carried; this returns the raw record's
+ * key names so a shape change is diagnosable without logging values.
+ * Returns null when the JSON or the record shape is invalid.
+ */
+export function claudeCredentialKeyNames(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  const result = CredentialKeyShapeSchema.safeParse(parsed);
+  if (!result.success) return null;
+  return {
+    root: Object.keys(result.data).sort(),
+    oauth: Object.keys(result.data.claudeAiOauth ?? {}).sort(),
+  };
+}
