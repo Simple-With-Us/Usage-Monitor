@@ -1875,6 +1875,82 @@ assert(
   );
 }
 
+// Ingest retries must ride through a Usage Monitor restart.  The server is
+// a single container; a deploy or restart swap makes the edge proxy answer
+// 502/503 with no JSON body (so no retry-after) for ~25-45 seconds, and the
+// old flat 2-second retry exhausted all 8 attempts inside that window and
+// failed the whole tick (2026-12-11 ~21s of fast 503s; 2026-12-22 ticks at
+// 05:12Z and 22:26Z against the container's restarts).  Without a
+// server-directed delay the retry now backs off exponentially; a server
+// that does name a retry delay keeps being honored at that delay.
+{
+  const realFetch = globalThis.fetch;
+  const events = [{ eventId: "restart-1", occurredAt: "2026-12-22T22:26:00.000Z" }];
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    if (calls <= 2) return new Response("Bad Gateway", { status: 502 });
+    return new Response(
+      JSON.stringify({ ok: true, received: 1, persisted: 1, duplicates: 0, pruned: 0, rejected: 0 }),
+      { status: 200 }
+    );
+  };
+  const logs = [];
+  try {
+    const ack = await postUsageBatches({
+      events,
+      ingestUrl: "http://localhost/ingest",
+      ingestToken: "t",
+      producerId: "test",
+      log: (m) => logs.push(m),
+    });
+    assert(ack.received === 1 && ack.persisted === 1, `batch rides through the restart window: ${JSON.stringify(ack)}`);
+    assert(calls === 3, `two refused attempts then success: ${calls}`);
+    assert(
+      logs.some((m) => m.includes("ingest HTTP 502 (attempt 1/8); retry in 2000ms")),
+      `first wait is 2s: ${logs.join(" | ")}`
+    );
+    assert(
+      logs.some((m) => m.includes("ingest HTTP 502 (attempt 2/8); retry in 4000ms")),
+      `second wait backs off to 4s: ${logs.join(" | ")}`
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  // A server-directed retry delay is still honored over the backoff curve.
+  let directedCalls = 0;
+  globalThis.fetch = async () => {
+    directedCalls += 1;
+    if (directedCalls === 1) {
+      return new Response(
+        JSON.stringify({ ok: false, error: { code: "unavailable", message: "starting", retryAfterSeconds: 1 } }),
+        { status: 503 }
+      );
+    }
+    return new Response(
+      JSON.stringify({ ok: true, received: 1, persisted: 1, duplicates: 0, pruned: 0, rejected: 0 }),
+      { status: 200 }
+    );
+  };
+  const directedLogs = [];
+  try {
+    const ack = await postUsageBatches({
+      events,
+      ingestUrl: "http://localhost/ingest",
+      ingestToken: "t",
+      producerId: "test",
+      log: (m) => directedLogs.push(m),
+    });
+    assert(ack.persisted === 1 && directedCalls === 2, `server-directed retry lands: ${JSON.stringify(ack)}`);
+    assert(
+      directedLogs.some((m) => m.includes("ingest HTTP 503 (attempt 1/8); retry in 1000ms")),
+      `retry-after honored: ${directedLogs.join(" | ")}`
+    );
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+
 // AFC-667: the claude-code quota batch must present its ingest bearer, and a
 // route 401 must surface as the collector's "Unauthorized" failure line.
 {
