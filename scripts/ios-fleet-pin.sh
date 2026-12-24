@@ -39,7 +39,7 @@ PIN_FILE="${REPO_ROOT}/scripts/ios-fleet.sha256"
 # tf-ready-rc.sh is here because ship-testflight.sh sources it:  it maps
 # ensure-tf-ready exit codes to the readiness labels a ship reports, so an
 # unreviewed edit would change reported readiness without the pin noticing.
-PINNED_FILES="ship-testflight.sh asc-api.mjs asc-key.mjs apps.json AppUpdatePrompt.swift version-plan.mjs shared-build.mjs publish-ios-versions.sh assign-external-beta.sh tf-ready-rc.sh verify-usage-widget-app-group.py"
+PINNED_FILES="ship-testflight.sh asc-api.mjs asc-key.mjs apps.json AppUpdatePrompt.swift version-plan.mjs shared-build.mjs publish-ios-versions.sh assign-external-beta.sh tf-ready-rc.sh verify-usage-widget-app-group.py preserve-usage-client-archive-entitlements.py"
 COPIED_PROMPT_TARGETS="ios/UsageMonitor/App/AppUpdatePrompt.swift ios/UsageMonitor/LocalApp/AppUpdatePrompt.swift"
 
 MODE="check"

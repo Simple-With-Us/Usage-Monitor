@@ -225,15 +225,111 @@ class SigningGateTests(unittest.TestCase):
             self.assertEqual(seen, [app_id, widget_id])
 
 
+class ArchiveEntitlementTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.archive = root / "Test.xcarchive"
+        self.project = root / "Project"
+        self.app = self.archive / "Products/Applications/Client.app"
+        self.widget = self.app / "PlugIns/Widget.appex"
+        self.sources = {
+            self.app: self.project / "App/Resources/UsageMonitor.entitlements",
+            self.widget: self.project / "UsageMonitorWidget/UsageMonitorWidget.entitlements",
+        }
+        self.calls = []
+        self.entitlements = {}
+        for bundle, bundle_id in ((self.app, app_id), (self.widget, widget_id)):
+            bundle.mkdir(parents=True)
+            (bundle / "Binary").touch()
+            (bundle / "Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleIdentifier": bundle_id, "CFBundleExecutable": "Binary",
+            }))
+            source = self.sources[bundle]
+            source.parent.mkdir(parents=True)
+            payload = {group_key: [group]}
+            if bundle == self.app:
+                payload["aps-environment"] = "development"
+            source.write_bytes(plistlib.dumps(payload))
+        self.preserve = runpy.run_path(str(Path(__file__).with_name(
+            "preserve-usage-client-archive-entitlements.py")))['preserve']
+
+    def codesign(self, command, **kwargs):
+        self.assertEqual(command[0], "/usr/bin/codesign")
+        self.assertEqual(kwargs, {"check": True, "capture_output": True})
+        target = Path(command[-1])
+        self.calls.append((command[1], target))
+        signed = {}
+        if command[1] == "--force" and target in self.sources:
+            self.assertEqual(command[1:-1], ("--force", "--sign", "-", "--timestamp=none",
+                                             "--entitlements", str(self.sources[target])))
+            self.entitlements[target / "Binary"] = plistlib.loads(self.sources[target].read_bytes())
+        if command[1] == "-d":
+            self.assertEqual(command[1:-1], ("-d", "--entitlements", "-", "--xml"))
+            signed = self.entitlements[target]
+        return subprocess.CompletedProcess(command, 0, stdout=plistlib.dumps(signed))
+
+    def test_carries_each_full_entitlement_plist_and_signs_inside_out(self):
+        framework = self.app / "Frameworks/ClientSDK.framework"
+        framework.mkdir(parents=True)
+        widget_library = self.widget / "Frameworks/libExample.dylib"
+        widget_library.parent.mkdir()
+        widget_library.touch()
+        self.preserve(self.archive, self.project, run=self.codesign)
+        self.assertEqual(self.calls, [
+            ("--force", widget_library), ("--force", framework),
+            ("--force", self.widget), ("--verify", self.widget), ("-d", self.widget / "Binary"),
+            ("--force", self.app), ("--verify", self.app), ("-d", self.app / "Binary"),
+        ])
+        self.assertEqual(self.entitlements[self.widget / "Binary"], {group_key: [group]})
+        self.assertEqual(self.entitlements[self.app / "Binary"], {
+            group_key: [group], "aps-environment": "development",
+        })
+
+    def test_wrong_widget_id_rejected_before_any_signing(self):
+        (self.widget / "Info.plist").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "com.example.widget", "CFBundleExecutable": "Binary",
+        }))
+        with self.assertRaisesRegex(ValueError, "archive bundle ID does not match"):
+            self.preserve(self.archive, self.project, run=self.codesign)
+        self.assertEqual(self.calls, [])
+
+    def test_missing_requested_group_rejected_before_any_signing(self):
+        self.sources[self.app].write_bytes(plistlib.dumps({"aps-environment": "development"}))
+        with self.assertRaisesRegex(ValueError, "Release source does not request the App Group"):
+            self.preserve(self.archive, self.project, run=self.codesign)
+        self.assertEqual(self.calls, [])
+
+    def test_codesign_failure_redacts_output_and_stops(self):
+        def reject(command, **kwargs):
+            raise subprocess.CalledProcessError(1, command, stderr=b"PRIVATE_STDERR_SENTINEL")
+
+        with self.assertRaisesRegex(ValueError, "archive codesign failed during .*widget signing") as failure:
+            self.preserve(self.archive, self.project, run=reject)
+        self.assertNotIn("PRIVATE_STDERR_SENTINEL", str(failure.exception))
+
+    def test_archive_without_widget_group_fails_before_app_signing(self):
+        def strip(command, **kwargs):
+            result = self.codesign(command, **kwargs)
+            if command[1] == "-d":
+                result.stdout = plistlib.dumps({})
+            return result
+
+        with self.assertRaisesRegex(ValueError, "widget: archive signature does not carry the App Group"):
+            self.preserve(self.archive, self.project, run=strip)
+        self.assertNotIn(("--force", self.app), self.calls)
+
+
 class ShipRoutingTests(unittest.TestCase):
     # Execute the actual export/upload tail with Apple tools replaced by
     # functions. It must neither upload an invalid IPA nor take Xcode's
     # integrated upload path for Usage Client, even on a manual ship.
-    def route(self, app_key, mode, validation):
+    def route(self, app_key, mode, validation, archive_carry="pass"):
         path = Path(__file__).with_name("ship-testflight.sh")
         shell = path.read_text()
         upload_only = shell[shell.index("verify_usage_widget_ipa() {"):shell.index("# Optional XcodeGen regenerate")]
-        shipping = shell[shell.index('EXPORT_PLIST_UPLOAD="${FLEET_DIR}/ExportOptions-appstore.plist"'):]
+        shipping = shell[shell.index('log "archiving..."'):]
         with tempfile.TemporaryDirectory() as root:
             return subprocess.run(
                 ["bash", "-c", r"""
@@ -243,6 +339,11 @@ MODE="$2"
 VALIDATION="$3"
 EXPORT_DIR="$4/out"
 LOG_DIR="$4/logs"
+ARCHIVE_CARRY="$5"
+PROJECT_PATH="$4/UsageMonitor.xcodeproj"
+PLATFORM=iOS
+SCHEME=unused
+TEAM_ID=unused
 AUTH_MODE=api_key
 ASC_KEY_PATH=unused
 ASC_KEY_ID=unused
@@ -262,23 +363,46 @@ case "$MODE" in
 esac
 die() { echo "STOP: $*"; exit 42; }
 log() { echo "$*"; }
-python3() { echo "VALIDATE: ${2##*/}"; [[ "$VALIDATION" == pass ]]; }
+python3() {
+  case "$1" in
+    *preserve-usage-client-archive-entitlements.py)
+      [[ "$2" == "$ARCHIVE_PATH" && "$3" == "${PROJECT_PATH%/*}" ]] || exit 43
+      echo ARCHIVE_CARRY
+      [[ "$ARCHIVE_CARRY" == pass ]];;
+    *) echo "VALIDATE: ${2##*/}"; [[ "$VALIDATION" == pass ]];;
+  esac
+}
 xcodebuild() {
   case "$*" in
+    archive*) echo ARCHIVE;;
     *ExportOptions-appstore.plist*) echo INTEGRATED_UPLOAD;;
     *) echo SIGNED_EXPORT; : > "$EXPORT_DIR/exported.ipa";;
   esac
 }
 xcrun() { echo "ALTOOL_UPLOAD: ${3##*/}"; }
+upload_sentry_artifacts() { :; }
 load_secrets() { :; }
 link_private_key() { :; }
 release_archive_lock() { :; }
 ensure_tf_ready() { :; }
 assign_external_beta() { :; }
 record_successful_ship() { :; }
-""" + upload_only + shipping, "--", app_key, mode, validation, root],
+""" + upload_only + shipping, "--", app_key, mode, validation, root, archive_carry],
                 text=True, capture_output=True, timeout=10,
             )
+
+    def test_archive_carry_is_required_before_client_export(self):
+        for mode in ("normal", "export"):
+            with self.subTest(mode=mode):
+                result = self.route("usage", mode, "pass", archive_carry="reject")
+                self.assertEqual(result.returncode, 42, result.stderr)
+                self.assertIn("ARCHIVE_CARRY", result.stdout)
+                self.assertNotIn("SIGNED_EXPORT", result.stdout)
+                self.assertNotIn("ALTOOL_UPLOAD", result.stdout)
+        manual = self.route("usage", "manual", "pass", archive_carry="reject")
+        self.assertEqual(manual.returncode, 0, manual.stderr)
+        self.assertNotIn("ARCHIVE_CARRY", manual.stdout)
+        self.assertIn("VALIDATE: manual.ipa", manual.stdout)
 
     def test_bad_usage_ipa_never_reaches_uploader(self):
         for mode in ("normal", "manual", "export"):
@@ -293,6 +417,8 @@ record_successful_ship() { :; }
     def test_usage_uploads_only_after_successful_ipa_check(self):
         result = self.route("usage", "normal", "pass")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertLess(result.stdout.index("ARCHIVE\n"), result.stdout.index("ARCHIVE_CARRY"))
+        self.assertLess(result.stdout.index("ARCHIVE_CARRY"), result.stdout.index("SIGNED_EXPORT"))
         self.assertLess(result.stdout.index("SIGNED_EXPORT"), result.stdout.index("VALIDATE:"))
         self.assertLess(result.stdout.index("VALIDATE: exported.ipa"), result.stdout.index("ALTOOL_UPLOAD: exported.ipa"))
         self.assertNotIn("INTEGRATED_UPLOAD", result.stdout)
@@ -306,6 +432,7 @@ record_successful_ship() { :; }
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("INTEGRATED_UPLOAD", result.stdout)
         self.assertNotIn("VALIDATE:", result.stdout)
+        self.assertNotIn("ARCHIVE_CARRY", result.stdout)
 
 
 if __name__ == "__main__":

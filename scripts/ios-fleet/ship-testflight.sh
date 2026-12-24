@@ -1583,8 +1583,9 @@ log "archiving..."
 # CODE_SIGN_IDENTITY=iPhone Developer, which makes Xcode ask ASC for
 # IOS_APP_DEVELOPMENT profiles.  On GH-hosted runners that path bearer-fails
 # even with a valid AuthKey_<id>.p8 (runs 34039065969, 34067392006).
-# Clearing identity lets Automatic pick Distribution for archive.  Both keys
-# need it: ios-ship.yml ships usage-local through this script too.
+# Clearing identity avoids that development-profile request but leaves an
+# unsigned archive. Client explicitly carries both targets' entitlements into
+# Xcode's export below. Usage Local's signing path stays unchanged.
 ARCHIVE_IDENTITY_FLAGS=()
 if [[ "${APP_KEY}" == "usage" || "${APP_KEY}" == "usage-local" ]]; then
   ARCHIVE_IDENTITY_FLAGS+=(CODE_SIGN_IDENTITY=)
@@ -1624,6 +1625,11 @@ xcodebuild archive \
 ARCHIVE_RC="${PIPESTATUS[0]:-$?}"
 set -e
 [[ $ARCHIVE_RC -eq 0 ]] || die "archive failed (rc=$ARCHIVE_RC); see ${LOG_DIR}/archive.log"
+if [[ "$APP_KEY" == "usage" ]]; then
+  python3 "${FLEET_DIR}/preserve-usage-client-archive-entitlements.py" \
+    "$ARCHIVE_PATH" "$(dirname "$PROJECT_PATH")" \
+    || die "Usage Client archive entitlement carry failed; nothing exported or uploaded"
+fi
 upload_sentry_artifacts
 
 EXPORT_PLIST_UPLOAD="${FLEET_DIR}/ExportOptions-appstore.plist"

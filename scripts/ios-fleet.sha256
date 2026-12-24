@@ -1,7 +1,7 @@
 # sha256 pin for the in-repo iOS ship tooling in scripts/ios-fleet.
 # GitHub-hosted macos-latest ships from this copy, not /Users/jay/apps/ios-fleet.
 # Refresh with: bash scripts/ios-fleet-pin.sh --update  (then land it in a PR)
-db76279e4ed83ed432271faae8602523364d13c3cda512d179309425eb454d0e  ship-testflight.sh
+2d3c81cb7c450b3162bdf5b76f71098271ae4c0b8b13f16570ca2d1ac9a38fe0  ship-testflight.sh
 d01686f686ce83cca9bfbadb300a99cd67e7cce011a992722250ab2158a1f5c9  asc-api.mjs
 b73de468651ab800d0efea38ae3a620e85801e87b5954e195f07fc30435a2644  asc-key.mjs
 3de97aa5b28a8f15571eb4ec3c34436d720b99bd43f852c320387d57ea3927ca  apps.json
@@ -12,3 +12,4 @@ c2f45059b2462a1c6d0c204999cb6da3c50ea2d74b5d829254b143a252dff221  version-plan.m
 7571ddc4ba6a5f2c68a145492105dc961826d2610b0951af31a1173914fc8521  assign-external-beta.sh
 592b71b3816d9158ff754b52e0f6abec8cbc3968fa8e3528e1d575f0d897feed  tf-ready-rc.sh
 60bf3af0ce4a236793da07fcf4e9824b59db1cb0d5731aa0a75033b13e8d6efd  verify-usage-widget-app-group.py
+11bc654279f909345c97914327d6907b5d7ca063371333c5ee9ea04771314c85  preserve-usage-client-archive-entitlements.py
