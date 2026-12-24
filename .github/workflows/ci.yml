@@ -392,6 +392,13 @@ jobs:
       - name: Test ensure-tf-ready exit-code labels
         run: node --test scripts/ios-fleet/test-ensure-tf-ready-rc.node-test.mjs
 
+      # The archive-entitlement carry is release-blocking in ship-testflight.sh,
+      # but its tests (ArchiveEntitlementTests in this file) ran only in
+      # ios-ship.yml when should_ship == '1', so a regression was first seen
+      # during a ship.  Fully offline: signing is mocked in the tests.
+      - name: Test Usage widget App Group and archive entitlements
+        run: python3 scripts/ios-fleet/test-usage-widget-app-group.py
+
       # Replays a captured `agy -p "/usage"` envelope — the CLI itself is only
       # installed on the Mac that runs Antigravity, so this is the only place
       # a payload-shape regression in the collector can be caught before the
