@@ -1,3 +1,4 @@
+import hashlib
 import runpy
 import stat
 import tempfile
@@ -84,17 +85,93 @@ class SigningGateTests(unittest.TestCase):
                         decode=lambda *args: self.fail("invalid signature reached entitlement display"),
                     )
 
-    def test_signature_failure_preserves_codesign_stderr(self):
-        def reject(command, **kwargs):
-            raise subprocess.CalledProcessError(
-                1, command, stderr=b"Bundle.app: code object is not signed at all\n")
+    def test_signature_failure_redacts_codesign_stderr(self):
+        reports = []
 
-        with self.assertRaisesRegex(
-                ValueError, "code signature verification failed: Bundle.app: code object is not signed at all"):
+        def reject(command, **kwargs):
+            raise subprocess.CalledProcessError(1, command, stderr=b"PRIVATE_STDERR_SENTINEL")
+
+        with self.assertRaisesRegex(ValueError, "code signature verification failed") as failure:
             script["check_bundle"](
                 Path("Bundle.app"), Path("executable"), Path("profile"), app_id, run=reject,
                 decode=lambda *args: self.fail("invalid signature reached entitlement display"),
+                report=reports.append,
             )
+        self.assertNotIn("PRIVATE_STDERR_SENTINEL", str(failure.exception) + " ".join(reports))
+        self.assertEqual(reports, [f"Usage widget signing: {app_id} signature_verified=no "
+                                   "app_id_match=unknown signature_group=unknown "
+                                   "profile_group=unknown profile_ref=unknown"])
+
+    def test_first_bundle_failure_still_checks_widget_with_allowlisted_reports(self):
+        app = self.sources(app_id)
+        widget = self.sources(widget_id)
+        uuid = "ABCD1234-4321-4321-4321-ABCD12344321"
+        app["profile"]["UUID"] = uuid
+        widget["profile"]["UUID"] = "PRIVATE_INVALID_UUID"
+        app["profile"]["Name"] = "PRIVATE_PROFILE_NAME"
+        app["profile"]["DeveloperCertificates"] = [b"PRIVATE_CERT_DATA"]
+        app["signature"][group_key] = ["group.PRIVATE_UNRELATED"]
+        reports = []
+        seen = []
+
+        def check(bundle, binary, profile, bundle_id):
+            seen.append(bundle_id)
+            blobs = app if bundle_id == app_id else widget
+            script["check_bundle"](
+                bundle, binary, profile, bundle_id,
+                decode=lambda *args: blobs["signature" if "codesign" in args[0] else "profile"],
+                run=lambda *args, **kwargs: None, report=reports.append,
+            )
+
+        with tempfile.TemporaryDirectory() as root:
+            ipa = Path(root) / "test.ipa"
+            self.make_ipa(ipa)
+            with self.assertRaisesRegex(ValueError, app_id + ": signature does not contain") as failure:
+                script["verify"](ipa, check=check)
+            self.assertEqual(seen, [app_id, widget_id])
+            ref = hashlib.sha256(uuid.lower().encode("ascii")).hexdigest()[:16]
+            self.assertEqual(reports, [
+                f"Usage widget signing: {app_id} signature_verified=yes app_id_match=yes "
+                f"signature_group=no profile_group=yes profile_ref={ref}",
+                f"Usage widget signing: {widget_id} signature_verified=yes app_id_match=yes "
+                "signature_group=yes profile_group=yes profile_ref=unknown",
+            ])
+            transcript = str(failure.exception) + " ".join(reports)
+            for secret in (uuid, "PRIVATE_", "TEAM." + app_id, "TEAM." + widget_id):
+                self.assertNotIn(secret, transcript)
+
+    def test_signature_decode_failure_still_checks_profile_without_printing_error(self):
+        reports = []
+        blobs = self.sources(app_id)
+
+        def decode(*args):
+            if "codesign" in args[0]:
+                raise ValueError("PRIVATE_DECODE_ERROR")
+            return blobs["profile"]
+
+        with self.assertRaisesRegex(ValueError, "could not read signed executable entitlements") as failure:
+            script["check_bundle"](
+                Path("Bundle.app"), Path("executable"), Path("profile"), app_id,
+                run=lambda *args, **kwargs: None, decode=decode, report=reports.append,
+            )
+        self.assertNotIn("PRIVATE_DECODE_ERROR", str(failure.exception))
+        self.assertEqual(reports, [f"Usage widget signing: {app_id} signature_verified=yes "
+                                   "app_id_match=unknown signature_group=unknown "
+                                   "profile_group=yes profile_ref=unknown"])
+
+    def test_both_gate_failures_keep_export_rejected(self):
+        with tempfile.TemporaryDirectory() as root:
+            ipa = Path(root) / "test.ipa"
+            self.make_ipa(ipa)
+
+            def check(bundle, binary, profile, bundle_id):
+                blobs = self.sources(bundle_id)
+                target = blobs["signature"] if bundle_id == app_id else blobs["profile"]["Entitlements"]
+                del target[group_key]
+                self.check(bundle_id, blobs)
+
+            with self.assertRaisesRegex(ValueError, "signature does not contain.*; .*provisioning profile does not contain"):
+                script["verify"](ipa, check=check)
 
     def test_ipa_rejects_traversal_and_symlinks_before_verification(self):
         for name, mode in (("../outside", stat.S_IFREG), ("link", stat.S_IFLNK)):
