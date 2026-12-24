@@ -51,6 +51,109 @@ def manifest(api):
         "reservation_receipts": [{"topic": topic, "receipt": "offline-test-only", "acknowledged": True} for topic in ("AFC-600", "Clutch")]}
 
 
+class TransportTests(unittest.TestCase):
+    """Loopback tests for the curl transport behind API.request.
+
+    A local HTTP server stands in for the Infisical API (BASE_URL is
+    patched to it); no network and no real grant are involved.  The
+    token below is synthetic and the server records only what the
+    transport actually sent.
+    """
+
+    TOKEN = "st." + "t" * 40
+
+    def setUp(self):
+        import http.server
+        import threading
+        seen = self.seen = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _handle(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                seen["method"] = self.command
+                seen["path"] = self.path
+                seen["authorization"] = self.headers.get("Authorization")
+                seen["content_type"] = self.headers.get("Content-Type")
+                seen["user_agent"] = self.headers.get("User-Agent")
+                seen["body"] = self.rfile.read(length) if length else b""
+                route = self.path.removeprefix("/api")
+                if route == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "/ok")
+                    self.end_headers()
+                elif route == "/fail":
+                    self.send_response(500)
+                    self.end_headers()
+                    self.wfile.write(b'{"error": "synthetic"}')
+                elif route == "/big":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"pad": "' + b"x" * M.LIMIT + b'"}')
+                elif route == "/created":
+                    self.send_response(201)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"created": true}')
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"ok": true}')
+
+            do_GET = _handle
+            do_POST = _handle
+            do_PATCH = _handle
+
+        self.server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = "http://127.0.0.1:%d/api" % self.server.server_address[1]
+        self.api = object.__new__(M.API)
+        self.api.manifest = {}
+        self.api.tokens = {"root_read": self.TOKEN, "root_write": self.TOKEN}
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+
+    def request(self, *args, **kwargs):
+        with patch.object(M, "BASE_URL", self.base):
+            return self.api.request(*args, **kwargs)
+
+    def test_get_200_json_round_trip(self):
+        self.assertEqual(self.request("GET", "/ok", "root_read"), {"ok": True})
+        self.assertEqual(self.seen["authorization"], "Bearer " + self.TOKEN)
+        self.assertEqual(self.seen["content_type"], "application/json")
+        self.assertTrue(self.seen["user_agent"])
+        self.assertNotIn("urllib", self.seen["user_agent"])
+
+    def test_post_with_body_round_trip(self):
+        body = {"secretValue": "synthetic-value", "workspaceId": "fake-project"}
+        self.assertEqual(self.request("POST", "/created", "root_write", body), {"created": True})
+        self.assertEqual(self.seen["method"], "POST")
+        self.assertEqual(json.loads(self.seen["body"]), body)
+        self.assertEqual(self.seen["authorization"], "Bearer " + self.TOKEN)
+
+    def test_non_2xx_becomes_stop(self):
+        with self.assertRaisesRegex(M.Stop, "read failed"):
+            self.request("GET", "/fail", "root_read")
+        with self.assertRaisesRegex(M.Stop, "write outcome unknown"):
+            self.request("POST", "/fail", "root_write", {"secretValue": "synthetic"})
+
+    def test_redirect_becomes_stop(self):
+        with self.assertRaisesRegex(M.Stop, "read failed"):
+            self.request("GET", "/redirect", "root_read")
+
+    def test_oversize_becomes_stop(self):
+        with self.assertRaisesRegex(M.Stop, "read failed"):
+            self.request("GET", "/big", "root_read")
+
+
 class ReceiverContractTests(unittest.TestCase):
     def test_receiver_capacity_matches_receiver(self):
         # Parity guard: the controller's RECEIVER_MAX_SOURCES must equal the

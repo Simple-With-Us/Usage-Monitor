@@ -12,10 +12,9 @@ import os
 import re
 import secrets
 import stat
+import subprocess
 import sys
-import urllib.error
 import urllib.parse
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 
@@ -179,28 +178,75 @@ def validate_manifest(manifest):
         raise Stop("invalid output custody")
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        raise Stop("redirect refused")
+BASE_URL = "https://app.infisical.com/api"
+_STATUS_MARKER = b"\n__CURL_STATUS__"
+
+
+def _curl_transport(method, url, token, data):
+    """One curl call; returns (status, raw body).
+
+    Infisical's edge refuses the default Python-urllib User-Agent with
+    HTTP 403 (error code 1010), so this controller no longer uses urllib
+    at all.  curl sends an explicit User-Agent and is the fleet's proven
+    route to this API (mirrors the merged AI-Fleet-Coordinator#3286
+    transport contract).  The bearer token travels only in a curl config
+    curl reads from a pipe (``/dev/fd``) -- never in argv and never on
+    disk.  Request bodies, which on writes carry secret values, go over
+    stdin (``--data-binary @-``), never argv.  Redirects are not followed
+    (no ``--location``): a 3xx comes back as its status and the caller
+    refuses it, exactly as the previous NoRedirect opener turned a 3xx
+    into an exception.  ``--max-filesize`` bounds the response at
+    LIMIT + 1, on top of the caller's own length check.  Errors carry
+    only the curl exit code, never a body or a value.
+    """
+    if any(char in token for char in ('"', "\\", "\n", "\r")):
+        raise ValueError("a header value cannot be sent")
+    config = ('header = "Authorization: Bearer %s"\n'
+              'header = "Content-Type: application/json"\n' % token)
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, config.encode("utf-8"))
+    finally:
+        os.close(write_fd)
+    argv = ["curl", "--silent", "--show-error", "--max-time", "15",
+            "--user-agent", "usage-monitor-telemetry-hub-activate/1",
+            "--request", method, "--max-filesize", str(LIMIT + 1),
+            "--config", "/dev/fd/%d" % read_fd,
+            "--write-out", "\n__CURL_STATUS__%{http_code}"]
+    if data is not None:
+        argv += ["--data-binary", "@-"]
+    argv.append(url)
+    try:
+        proc = subprocess.run(argv, input=data, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=20,
+                              pass_fds=(read_fd,))
+    finally:
+        os.close(read_fd)
+    if proc.returncode != 0:
+        raise OSError("curl exited %d" % proc.returncode)
+    raw, marker, status_text = proc.stdout.rpartition(_STATUS_MARKER)
+    if not marker:
+        raise OSError("the curl transport returned no status")
+    try:
+        status = int(status_text.strip())
+    except ValueError:
+        raise OSError("the curl transport returned no status") from None
+    return status, raw
 
 
 class API:
     def __init__(self, manifest):
         self.manifest = manifest
-        self.opener = urllib.request.build_opener(NoRedirect())
         self.tokens = {key: private_read(grant["path"]) for key, grant in manifest["grants"].items()}
         if any(not re.fullmatch(r"st\.[!-~]{17,8190}", token) for token in self.tokens.values()):
             raise Stop("existing grant custody must contain an exact raw scalar")
 
     def request(self, method, path, grant, body=None):
-        request = urllib.request.Request("https://app.infisical.com/api" + path, method=method,
-            data=None if body is None else json.dumps(body).encode(),
-            headers={"Authorization": "Bearer " + self.tokens[grant], "Content-Type": "application/json"})
+        data = None if body is None else json.dumps(body).encode()
         try:
-            with self.opener.open(request, timeout=15) as response:
-                if response.status not in ((200,) if method != "POST" else (200, 201)):
-                    raise Stop("request not confirmed")
-                raw = response.read(LIMIT + 1)
+            status, raw = _curl_transport(method, BASE_URL + path, self.tokens[grant], data)
+            if status not in ((200,) if method != "POST" else (200, 201)):
+                raise Stop("request not confirmed")
             if len(raw) > LIMIT:
                 raise Stop("response exceeds limit")
             return decode(raw)
