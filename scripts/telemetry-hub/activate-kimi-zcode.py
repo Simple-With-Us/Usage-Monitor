@@ -14,6 +14,7 @@ import secrets
 import stat
 import subprocess
 import sys
+import threading
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
@@ -192,12 +193,18 @@ def _curl_transport(method, url, token, data):
     transport contract).  The bearer token travels only in a curl config
     curl reads from a pipe (``/dev/fd``) -- never in argv and never on
     disk.  Request bodies, which on writes carry secret values, go over
-    stdin (``--data-binary @-``), never argv.  Redirects are not followed
-    (no ``--location``): a 3xx comes back as its status and the caller
-    refuses it, exactly as the previous NoRedirect opener turned a 3xx
-    into an exception.  ``--max-filesize`` bounds the response at
-    LIMIT + 1, on top of the caller's own length check.  Errors carry
-    only the curl exit code, never a body or a value.
+    stdin (``--data-binary @-``), never argv.  ``-q`` is the first argv
+    element, so curl never reads an ambient config file (``~/.curlrc``)
+    that could silently enable redirects, skip TLS verification, or set
+    a proxy.  Redirects are not followed (no ``--location``): a 3xx
+    comes back as its status and the caller refuses it, exactly as the
+    previous NoRedirect opener turned a 3xx into an exception.
+    ``--max-filesize`` bounds the response at LIMIT + 1 and the body is
+    also read incrementally under a hard in-process cap of LIMIT + 1
+    bytes (plus the status marker), so an undeclared or chunked oversize
+    response is aborted, never buffered whole, on top of the caller's
+    own length check.  Errors carry only the curl exit code, never a
+    body or a value.
     """
     if any(char in token for char in ('"', "\\", "\n", "\r")):
         raise ValueError("a header value cannot be sent")
@@ -208,7 +215,7 @@ def _curl_transport(method, url, token, data):
         os.write(write_fd, config.encode("utf-8"))
     finally:
         os.close(write_fd)
-    argv = ["curl", "--silent", "--show-error", "--max-time", "15",
+    argv = ["curl", "-q", "--silent", "--show-error", "--max-time", "15",
             "--user-agent", "usage-monitor-telemetry-hub-activate/1",
             "--request", method, "--max-filesize", str(LIMIT + 1),
             "--config", "/dev/fd/%d" % read_fd,
@@ -217,14 +224,48 @@ def _curl_transport(method, url, token, data):
         argv += ["--data-binary", "@-"]
     argv.append(url)
     try:
-        proc = subprocess.run(argv, input=data, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, timeout=20,
-                              pass_fds=(read_fd,))
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL,
+                                pass_fds=(read_fd,))
     finally:
         os.close(read_fd)
-    if proc.returncode != 0:
-        raise OSError("curl exited %d" % proc.returncode)
-    raw, marker, status_text = proc.stdout.rpartition(_STATUS_MARKER)
+
+    def feed():
+        try:
+            if data:
+                proc.stdin.write(data)
+            proc.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+    writer = threading.Thread(target=feed, daemon=True)
+    writer.start()
+    # Body budget plus room for the status marker and a 3-digit status.
+    cap = LIMIT + 1 + len(_STATUS_MARKER) + 3
+    chunks, remaining = [], cap
+    try:
+        while remaining > 0:
+            chunk = proc.stdout.read(min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        if remaining == 0 and proc.stdout.read(1):
+            proc.kill()
+            proc.wait()
+            raise OSError("the response exceeds the size limit")
+        returncode = proc.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise OSError("the curl transport timed out") from None
+    finally:
+        writer.join(timeout=5)
+        proc.stdout.close()
+    if returncode != 0:
+        raise OSError("curl exited %d" % returncode)
+    raw, marker, status_text = b"".join(chunks).rpartition(_STATUS_MARKER)
     if not marker:
         raise OSError("the curl transport returned no status")
     try:

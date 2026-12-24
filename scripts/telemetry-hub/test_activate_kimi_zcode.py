@@ -139,6 +139,30 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(json.loads(self.seen["body"]), body)
         self.assertEqual(self.seen["authorization"], "Bearer " + self.TOKEN)
 
+    def test_token_never_in_argv_or_on_disk_and_ambient_config_disabled(self):
+        import os
+        import subprocess as real_subprocess
+        captured = {}
+        real_popen = real_subprocess.Popen
+
+        def recording_popen(argv, *args, **kwargs):
+            captured["argv"] = list(argv)
+            config_path = argv[argv.index("--config") + 1]
+            captured["config_path"] = config_path
+            captured["config_is_file"] = os.path.isfile(config_path)
+            return real_popen(argv, *args, **kwargs)
+
+        with patch.object(M.subprocess, "Popen", recording_popen):
+            self.assertEqual(self.request("GET", "/ok", "root_read"), {"ok": True})
+        argv = captured["argv"]
+        #  -q first: curl must not read an ambient ~/.curlrc.
+        self.assertEqual(argv[1], "-q")
+        #  The token reaches curl only through the pipe config: it is in
+        #  no argv element, and the --config target is not a file on disk.
+        self.assertFalse(any(self.TOKEN in element for element in argv))
+        self.assertTrue(captured["config_path"].startswith("/dev/fd/"))
+        self.assertFalse(captured["config_is_file"])
+
     def test_non_2xx_becomes_stop(self):
         with self.assertRaisesRegex(M.Stop, "read failed"):
             self.request("GET", "/fail", "root_read")
