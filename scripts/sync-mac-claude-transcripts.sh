@@ -60,8 +60,13 @@ for tool in rsync flock timeout python3; do
   command -v "$tool" >/dev/null || { echo "$tool is not installed" >&2; exit 2; }
 done
 for number in "$MAX_AGE_DAYS" "$MAX_SECONDS" "$MIN_FREE_MB" "$MAX_PULL_MB" "$RECENT_MINUTES"; do
-  [[ "$number" =~ ^[0-9]+$ ]] || { echo "not a whole number: $number" >&2; exit 2; }
+  [[ "$number" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "not a whole number: $number" >&2; exit 2; }
 done
+# `timeout 0` means no limit at all, and a window of 0 days would empty the copy.
+if [[ "$MAX_SECONDS" == "0" || "$MAX_AGE_DAYS" == "0" ]]; then
+  echo "UM_MAC_CLAUDE_MAX_SECONDS and UM_MAC_CLAUDE_MAX_AGE_DAYS must be above 0" >&2
+  exit 2
+fi
 
 # A dead connection ends in about two minutes, and no shared connection is
 # used, so nothing outlives this run and keeps the lock.
@@ -144,18 +149,28 @@ LISTING="$(mktemp)"
 FILE_LIST="$(mktemp)"
 trap 'rm -f "$LISTING" "$FILE_LIST"' EXIT
 # Every file with its size, a checksum of its last 4096 bytes and the last time
-# written in them, then the files that changed on the Mac a short while ago.
+# written in them, then the files that changed on the Mac a short while ago.  A
+# folder that goes away while it is being listed is an error once, so the list is
+# made again.  After a second error there is no list, and nothing is pulled.  A
+# file that cannot be read gets a checksum that fits nothing, so `rsync` is asked
+# for it and reports it.
+no_list() {
+  echo "the Mac's files could not be listed (code $1), so nothing was pulled" >&2
+  exit "$1"
+}
 timeout --kill-after=30 300 ssh "${SSH_OPTIONS[@]}" "${MAC_USER}@${MAC_HOST}" \
-  "cd '${SOURCE}' && sh -s -- ${MAX_AGE_DAYS} ${RECENT_MINUTES}" > "$LISTING" <<'SH'
-find . -name '*.jsonl' -type f -mtime "-$1" -exec sh -c '
+  "cd '${SOURCE}' && sh -s -- ${MAX_AGE_DAYS} ${RECENT_MINUTES}" > "$LISTING" <<'SH' || no_list $?
+all() { find . -name '*.jsonl' -type f -mtime "-$1" -exec sh -c '
   for file; do
     [ -f "$file" ] || continue
+    [ -r "$file" ] || { printf "0 0  %s\n" "$file"; continue; }
     said=$(tail -c 4096 "$file" | LC_ALL=C sed -n "s/.*\"timestamp\":\"\([0-9TZ:.+-]*\)\".*/\1/p" | tail -n 1)
     printf "%s %s %s %s\n" "$(($(wc -c < "$file")))" "$(tail -c 4096 "$file" | cksum | cut -d " " -f 1)" "$said" "$file"
-  done' sh {} +
-echo recent:
-find . -name '*.jsonl' -type f -mmin "-$2" -print
-echo end:
+  done' sh {} +; }
+changed() { find . -name '*.jsonl' -type f -mmin "-$1" -print; }
+files=$(all "$1") || files=$(all "$1") || exit 1
+recent=$(changed "$2") || recent=$(changed "$2") || exit 1
+printf '%s\nrecent:\n%s\nend:\n' "$files" "$recent"
 SH
 
 # Chooses the files to pull.  A file is left out only when all of this holds:
@@ -181,7 +196,7 @@ if lines[-2:] != ["end:", ""] or "recent:" not in lines:
     sys.exit("the Mac's file list is not complete, so nothing was pulled")
 middle = lines.index("recent:")
 files = {}
-for line in lines[:middle]:
+for line in filter(None, lines[:middle]):
     found = re.fullmatch(r"([0-9]+) ([0-9]+) ([0-9TZ:.+-]*) (\./.+)", line)
     if not found:
         sys.exit("the Mac's file list could not be read, so nothing was pulled")

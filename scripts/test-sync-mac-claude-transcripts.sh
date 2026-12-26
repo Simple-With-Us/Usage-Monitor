@@ -174,6 +174,9 @@ has "-Users-me-app/kept.jsonl" "a refused connection"
 # 8. A limit that is not a number is refused, and --check changes nothing.
 setup
 pull UM_MAC_CLAUDE_MAX_SECONDS=soon >/dev/null 2>&1; [[ $? == 2 ]] || fail "a limit in words was accepted"
+for limit in UM_MAC_CLAUDE_MAX_SECONDS=0 UM_MAC_CLAUDE_MAX_AGE_DAYS=0 UM_MAC_CLAUDE_MAX_SECONDS=010; do
+  pull "$limit" >/dev/null 2>&1; [[ $? == 2 ]] || fail "$limit was accepted"
+done
 env PATH="$TMP/bin:$PATH" UM_MAC_CLAUDE_HOST=mac.test UM_MAC_CLAUDE_DEST="$DEST" bash "$PULL" --check >/dev/null || fail "--check failed"
 [[ ! -e "$DEST" && ! -e "$DEST.lock" ]] || fail "--check wrote something"
 
@@ -276,5 +279,46 @@ for cut in early late; do
   pull FAKE_CUT="$cut" >/dev/null 2>&1 && fail "a file list with an $cut cut was used"
   has "$C/$HERE_ID.jsonl" "a file list with an $cut cut"
 done
+
+# 14. A folder on the Mac that cannot be listed stops the pull.  An error that
+#     does not come back does not, and the first, partial list is not used.
+if [[ "$(id -u)" != "0" ]]; then
+  setup
+  mkdir "$TMP/mac/.claude/projects/-locked"; chmod 000 "$TMP/mac/.claude/projects/-locked"
+  out="$(pull 2>&1)"; code=$?
+  chmod 700 "$TMP/mac/.claude/projects/-locked"
+  [[ "$code" != "0" ]] || fail "a folder that cannot be listed passed as a pull"
+  grep -q 'could not be listed' <<<"$out" || fail "it does not say that the list failed: $out"
+  hasnt "-Users-me-app/chat.jsonl" "a pull without a list"
+
+  # A file that cannot be read is reported, and it is not taken for one that is here.
+  setup
+  chmod 000 "$here_mac/$HERE_ID/subagents/agent-b.jsonl"
+  out="$(pull 2>&1)"; code=$?
+  [[ "$code" == "23" ]] || fail "a file that cannot be read ended with $code: $out"
+  grep -q '; 1 left out' <<<"$out" || fail "a file that cannot be read was left out: $out"
+  has "-Users-me-app/chat.jsonl" "a pull with a file that cannot be read"
+fi
+setup
+REAL_FIND="$(command -v find)"
+cat > "$TMP/bin/find" <<SH
+#!/bin/sh
+case "\$*" in
+  *-exec*) for flag in "$TMP/find-fails-again" "$TMP/find-fails"; do
+      if [ -f "\$flag" ]; then rm "\$flag"; echo "partial"; exit 1; fi
+    done ;;
+esac
+exec "$REAL_FIND" "\$@"
+SH
+chmod +x "$TMP/bin/find"
+: > "$TMP/find-fails"
+pull >/dev/null || fail "an error that did not come back ended the pull with $?"
+[[ ! -e "$TMP/find-fails" ]] || fail "the test did not make the listing fail"
+has "-Users-me-app/chat.jsonl" "a pull after an error that did not come back"
+setup
+: > "$TMP/find-fails"; : > "$TMP/find-fails-again"
+pull >/dev/null 2>&1 && fail "a list that failed twice was used"
+[[ ! -e "$TMP/find-fails" ]] || fail "the list was not made a second time"
+rm "$TMP/bin/find"
 
 echo "PASS sync-mac-claude-transcripts"
