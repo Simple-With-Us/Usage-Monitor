@@ -7,6 +7,7 @@ import {
   sentryOutcomeLabel,
   sentryStatsBillingCost,
   sentryUsageServiceName,
+  sentryUsageUnitForCategory,
 } from "@/lib/sentry-usage-categories";
 
 describe("sentry usage categories", () => {
@@ -26,6 +27,15 @@ describe("sentry usage categories", () => {
     expect(sentryUsageServiceName("101", "error", "accepted")).toBe(
       "Project 101: Errors (Accepted)"
     );
+  });
+
+  it("treats size categories as bytes, never as events", () => {
+    expect(sentryUsageUnitForCategory("attachment")).toBe("bytes");
+    expect(sentryUsageUnitForCategory("log_byte")).toBe("bytes");
+    expect(sentryUsageUnitForCategory("trace_metric_byte")).toBe("bytes");
+    expect(sentryUsageUnitForCategory("log_item")).toBe("events");
+    expect(sentryUsageUnitForCategory("trace_metric")).toBe("events");
+    expect(sentryUsageUnitForCategory("error")).toBe("events");
   });
 
   it("aggregates accepted and rate_limited totals without mixing units", () => {
