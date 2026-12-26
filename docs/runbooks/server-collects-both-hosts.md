@@ -36,10 +36,58 @@ this host carries (3.5.2) has no `--max-age`, and a file list works on every
 version.  The destination is pruned to the same window after each pull, so the
 copy does not grow by a day's transcripts every day for ever.
 
-On the server the pull runs from cron, a few minutes before the collector's own
-run, so the collector reads a copy that is minutes old at most:
+On the server the pull runs from `/etc/cron.d/um-mac-claude-sync`, a minute after
+each of the collector's own runs, so the collector reads a copy that is minutes
+old at most:
 
-    */15 5,20,35,50 * * * jay /usr/local/sbin/um-mac-claude-sync.sh
+    1,16,31,46 * * * * jay /usr/local/sbin/um-mac-claude-sync.sh >> /var/log/um-mac-claude-sync.log 2>&1
+
+The installed file is a copy of the script in this repo.  Install a change from
+merged `main`, and never edit the installed file in place:
+
+    sudo install -o root -g root -m 0755 scripts/sync-mac-claude-transcripts.sh /usr/local/sbin/um-mac-claude-sync.sh
+
+### One pull at a time
+
+On December 26, 2026, 41 pulls were running at once, the oldest for more than ten
+hours.  The script had no lock, so each slow pull let the next one start beside
+it.  None could finish, the copy grew from 1.9 GB to about 15 GB during a database
+backup on the same volume, and the pulls used up every SSH connection the Mac
+accepts, so nothing on the server could reach the Mac
+([UM-1714](https://linear.app/simple-with-us/issue/UM-1714)).  The pull now keeps
+to these rules:
+
+- **A lock.**  `<copy>.lock` is held for the whole pull, by `rsync` and `ssh` as
+  well as the script.  A run that finds it taken steps aside and exits 0.
+- **A time limit.**  One pull may take 45 minutes (`UM_MAC_CLAUDE_MAX_SECONDS`).  The
+  part of a file that already arrived is kept in `<copy>.incoming/partial`, and the
+  next pull goes on from there.  Exit code 124.
+- **No second copy of this server's own files.**  The desktop app on the Mac keeps a
+  copy of every chat that runs on this server, in `ssh-<session id>`.  On that day
+  these were 21.7 GB of 23.9 GB.  Each file is judged by itself, against that
+  session's folder in this server's own `~/.claude/projects`:
+  - Its original is here, and holds the same last 4096 bytes where the Mac's file
+    ends:  left out.  Length alone is not enough.
+  - Its original is here but shorter or different:  pulled.
+  - Its original is gone from here:  pulled while its last line is newer than 60
+    minutes (`UM_MAC_CLAUDE_RECENT_MINUTES`), then left out.  The collector reads this
+    server every 15 minutes, so it read the original first.  A tool that packs or
+    removes transcripts here has to leave them alone for at least 60 minutes after the
+    last line.  If the collector itself was down while originals went away, run one pull
+    by hand with a larger number of minutes:  the Mac still has the files.
+  - Its original is gone, and the session's own transcript is missing here or on the
+    Mac, is empty, or differs:  pulled.
+
+  The same rule clears files from the copy.
+- **Room for the backups.**  `rsync` first says how much it would bring, counting
+  every new or changed file at its full size.  Nothing is pulled when that would leave
+  less than 10 GB free (`UM_MAC_CLAUDE_MIN_FREE_MB`), when it is more than 8 GB
+  (`UM_MAC_CLAUDE_MAX_PULL_MB`), or when either number cannot be read.  Exit code 4.  If
+  the log keeps saying "too large", run one pull by hand with a higher limit.
+- **No half-sent files in the copy.**  Files arrive in `<copy>.incoming/temp`, and
+  leftovers of a killed pull are cleared at the start of the next one.
+
+`npm run test:mac-transcript-pull` checks all of this without a network.
 
 The collector's own run reads the extra root from the seat's secrets file,
 which its wrapper sources before it starts:
@@ -68,6 +116,9 @@ collectors stay where they are.
 ## What the pull does not do
 
 It never writes to the Mac, never deletes anything there, and never reads
-anything but the transcript tree.  The copy on the server is the Mac's
+anything but the transcript tree.  It does not catch up a gap in the ledger by
+itself:  the collector reads again from one hour before its last complete run, so
+calls that arrive here later than that need one run with an earlier start.  The
+copy on the server is the Mac's
 transcripts, so it holds the conversation text as well as the usage the
 collector sends.
