@@ -305,7 +305,7 @@ cat > "$TMP/bin/find" <<SH
 #!/bin/sh
 case "\$*" in
   *-exec*) for flag in "$TMP/find-fails-again" "$TMP/find-fails"; do
-      if [ -f "\$flag" ]; then rm "\$flag"; echo "partial"; exit 1; fi
+      if [ -f "\$flag" ]; then rm "\$flag"; echo "5 5  ./-Users-me-app/chat.jsonl"; exit 1; fi
     done ;;
 esac
 exec "$REAL_FIND" "\$@"
@@ -314,7 +314,7 @@ chmod +x "$TMP/bin/find"
 : > "$TMP/find-fails"
 pull >/dev/null || fail "an error that did not come back ended the pull with $?"
 [[ ! -e "$TMP/find-fails" ]] || fail "the test did not make the listing fail"
-has "-Users-me-app/chat.jsonl" "a pull after an error that did not come back"
+has "-Users-me-app/chat/subagents/agent-a b.jsonl" "a pull after an error that did not come back"
 setup
 : > "$TMP/find-fails"; : > "$TMP/find-fails-again"
 pull >/dev/null 2>&1 && fail "a list that failed twice was used"
