@@ -21,7 +21,7 @@
 # The Mac is found from the tailnet at run time, so no address is written down
 # here, and only the transcript tree is read.  Nothing is ever deleted on the
 # Mac.  The copy here is pruned to the recent window, and it drops the files
-# whose original is on this server.
+# whose original is on this server now.
 #
 # Usage:
 #   scripts/sync-mac-claude-transcripts.sh            pull the recent tree
@@ -153,20 +153,24 @@ trap 'rm -f "$LISTING" "$FILE_LIST"' EXIT
 # folder that goes away while it is being listed is an error once, so the list is
 # made again.  After a second error there is no list, and nothing is pulled.  A
 # file that cannot be read gets a checksum that fits nothing, so `rsync` is asked
-# for it and reports it.
+# for it and reports it.  One program reads all of them, because this runs on the
+# Mac every 15 minutes.
 no_list() {
   echo "the Mac's files could not be listed (code $1), so nothing was pulled" >&2
   exit "$1"
 }
 timeout --kill-after=30 300 ssh "${SSH_OPTIONS[@]}" "${MAC_USER}@${MAC_HOST}" \
   "cd '${SOURCE}' && sh -s -- ${MAX_AGE_DAYS} ${RECENT_MINUTES}" > "$LISTING" <<'SH' || no_list $?
-all() { find . -name '*.jsonl' -type f -mtime "-$1" -exec sh -c '
-  for file; do
-    [ -f "$file" ] || continue
-    [ -r "$file" ] || { printf "0 0  %s\n" "$file"; continue; }
-    said=$(tail -c 4096 "$file" | LC_ALL=C sed -n "s/.*\"timestamp\":\"\([0-9TZ:.+-]*\)\".*/\1/p" | tail -n 1)
-    printf "%s %s %s %s\n" "$(($(wc -c < "$file")))" "$(tail -c 4096 "$file" | cksum | cut -d " " -f 1)" "$said" "$file"
-  done' sh {} +; }
+all() { find . -name '*.jsonl' -type f -mtime "-$1" -exec perl -MDigest::MD5=md5_hex -e '
+  for my $file (@ARGV) {
+    my ($in, $part) = (undef, "");
+    if (!open($in, "<:raw", $file)) { print "0 -  $file\n" if -e $file; next }
+    my $size = -s $in;
+    seek($in, $size > 4096 ? $size - 4096 : 0, 0);
+    read($in, $part, $size > 4096 ? 4096 : $size);
+    my @said = $part =~ /"timestamp":"([0-9TZ:.+-]*)"/g;
+    printf "%d %s %s %s\n", $size, md5_hex($part), $said[-1] // "", $file;
+  }' {} +; }
 changed() { find . -name '*.jsonl' -type f -mmin "-$1" -print; }
 files=$(all "$1") || files=$(all "$1") || exit 1
 recent=$(changed "$2") || recent=$(changed "$2") || exit 1
@@ -183,9 +187,10 @@ SH
 #     The collector read the original while it was new, and it skips calls older
 #     than that.  The time in the last line decides:  the file's own time on the Mac
 #     only says when the app copied it, and is used when the last line shows none.
-# Anything else is pulled.  The same rule clears the copy.
+# Anything else is pulled.  Only the first case clears a file from the copy:  one
+# whose original is gone stays until it is older than the window.
 python3 - "$LISTING" "$FILE_LIST" "$OWN" "$DEST" "$RECENT_MINUTES" <<'PY'
-import glob, os, re, subprocess, sys, time
+import glob, hashlib, os, re, sys, time
 from datetime import datetime
 
 listing, file_list, own, dest, recent_minutes = sys.argv[1:]
@@ -196,10 +201,10 @@ if lines[-2:] != ["end:", ""] or "recent:" not in lines:
 middle = lines.index("recent:")
 files = {}
 for line in filter(None, lines[:middle]):
-    found = re.fullmatch(r"([0-9]+) ([0-9]+) ([0-9TZ:.+-]*) (\./.+)", line)
+    found = re.fullmatch(r"([0-9]+) ([0-9a-f]+|-) ([0-9TZ:.+-]*) (\./.+)", line)
     if not found:
         sys.exit("the Mac's file list could not be read, so nothing was pulled")
-    files[found[4]] = (int(found[1]), int(found[2]), found[3])
+    files[found[4]] = (int(found[1]), found[2], found[3])
 changed = set(lines[middle + 1:-2])
 oldest = time.time() - int(recent_minutes) * 60
 
@@ -213,13 +218,13 @@ def is_recent(said, was_changed):
         return True
 
 def last_bytes(path, end):
-    """The 4096 bytes before `end`, as `tail` gives them."""
+    """The 4096 bytes before `end`, or all of them when there are fewer."""
     with open(path, "rb") as file:
         file.seek(max(0, end - 4096))
         return file.read(min(end, 4096))
 
 def checksum(part):
-    return int(subprocess.run(["cksum"], input=part, capture_output=True, check=True).stdout.split()[0])
+    return hashlib.md5(part, usedforsecurity=False).hexdigest()
 
 def holds(paths, size, ending):
     """Whether one of these files holds the same bytes where the other one ends.
@@ -273,10 +278,9 @@ for folder in glob.glob(os.path.join(glob.escape(dest), "ssh-*")):
             relative = "./" + os.path.relpath(path, dest)
             if not name.endswith(".jsonl") or relative in keep:
                 continue
-            info = os.lstat(path)
-            part = last_bytes(path, info.st_size)
-            said = re.findall(rb'"timestamp":"([0-9TZ:.+-]*)"', part)[-1:] or [b""]
-            if not_needed(relative, info.st_size, checksum(part), is_recent(said[0].decode(), info.st_mtime >= oldest)):
+            size = os.path.getsize(path)
+            # Taken as recent, so that it goes only when its original is here.
+            if not_needed(relative, size, checksum(last_bytes(path, size)), True):
                 os.unlink(path)
                 cleared += 1
 print(f"the Mac holds {len(files)} transcript file(s) in the window; "

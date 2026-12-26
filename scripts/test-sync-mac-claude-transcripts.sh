@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PULL="${UM_TEST_PULL:-$ROOT/scripts/sync-mac-claude-transcripts.sh}"
 
 fail() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
-for tool in rsync flock timeout python3; do
+for tool in rsync flock timeout python3 perl; do
   command -v "$tool" >/dev/null || { echo "SKIP: $tool is not installed, and the pull only runs on the server"; exit 0; }
 done
 bash -n "$PULL" || fail "bash -n"
@@ -214,18 +214,26 @@ hasnt "$C/agent-grown.jsonl" "a file that only grew on this server"
 #     The time in the last line decides, not when the app copied the file.  A time
 #     inside a quoted text is not the line's own.
 said copied-late '3 hours ago' > "$here_mac/agent-late.jsonl"
-cp "$here_mac/agent-late.jsonl" "$DEST/$C/agent-late.jsonl"
 said just-now '5 minutes ago' > "$here_mac/agent-now.jsonl"
+{ said two '5 hours ago'; said two '5 minutes ago'; } > "$here_mac/agent-two.jsonl"
 printf '{"text":"{\\"timestamp\\":\\"2020-01-01T00:00:00.000Z\\"}"}\n' > "$here_mac/agent-quote.jsonl"
 grep -q '\\"timestamp' "$here_mac/agent-quote.jsonl" || fail "the quoted time is not written as meant"
 pull >/dev/null || fail "the pull by the time inside ended with $?"
 hasnt "$C/agent-late.jsonl" "an old file the app copied just now"
 has "$C/agent-now.jsonl" "a file written just now"
+has "$C/agent-two.jsonl" "a file with an old time before the new one"
 has "$C/agent-quote.jsonl" "a file with a time in a quoted text"
-#     When the new one gets old, the copy drops it.
+#     When the new one gets old, the copy keeps it, because its original is gone.  So
+#     does it keep one that is gone from the Mac too.  Once an original is back here,
+#     the copy drops its file.
 touch -d '3 hours ago' "$here_mac/agent-new.jsonl" "$DEST/$C/agent-new.jsonl"
+said only-here '3 hours ago' > "$DEST/$C/agent-only-here.jsonl"
 pull >/dev/null || fail "the later pull ended with $?"
-hasnt "$C/agent-new.jsonl" "a file that got old"
+has "$C/agent-new.jsonl" "a file that got old"
+has "$C/agent-only-here.jsonl" "a file that only the copy has"
+cp "$here_mac/agent-new.jsonl" "$here_own/$HERE_ID/subagents/agent-new.jsonl"
+pull >/dev/null || fail "the pull after an original came back ended with $?"
+hasnt "$C/agent-new.jsonl" "a file whose original is back"
 has "$C/agent-cut.jsonl" "a file that is still shorter on this server"
 
 # 11. An empty or cut-off transcript here proves nothing about its chat.

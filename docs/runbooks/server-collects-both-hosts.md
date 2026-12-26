@@ -74,11 +74,12 @@ to these rules:
     server every 15 minutes, so it read the original first.  A tool that packs or
     removes transcripts here has to leave them alone for at least 60 minutes after the
     last line.  If the collector itself was down while originals went away, run one pull
-    by hand with a larger number of minutes:  the Mac still has the files.
+    by hand with a larger number of minutes:  the Mac still has the files.  One that is
+    already in the copy stays there until it is older than the window.
   - Its original is gone, and the session's own transcript is missing here or on the
     Mac, is empty, or differs:  pulled.
 
-  The same rule clears files from the copy.
+  The copy drops a file only when its original is here and holds the same bytes.
 - **Room for the backups.**  `rsync` first says how much it would bring, counting
   every new or changed file at its full size.  Nothing is pulled when that would leave
   less than 10 GB free (`UM_MAC_CLAUDE_MIN_FREE_MB`), when it is more than 8 GB
