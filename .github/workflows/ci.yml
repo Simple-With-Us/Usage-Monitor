@@ -309,6 +309,9 @@ jobs:
       - name: Test R2 weekly archive host wrapper
         run: npm run test:r2-archive-host
 
+      - name: Test Mac transcript pull
+        run: npm run test:mac-transcript-pull
+
       - name: Test startup configuration
         run: npm run test:startup-config
 

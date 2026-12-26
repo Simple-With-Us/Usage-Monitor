@@ -83,7 +83,8 @@
     "test:security-ancestry": "python3 scripts/telemetry-hub/test_audit_security_ancestry.py",
     "test:xcode-write-hook": "python3 scripts/test-xcode-write-hook.py",
     "test:mac-server-watchdog-token": "bash scripts/test-mac-server-watchdog-token.sh",
-    "test:r2-archive-host": "bash scripts/test-um-r2-archive-host.sh"
+    "test:r2-archive-host": "bash scripts/test-um-r2-archive-host.sh",
+    "test:mac-transcript-pull": "bash scripts/test-sync-mac-claude-transcripts.sh"
   },
   "dependencies": {
     "@datadog/browser-logs": "^7.15.0",
