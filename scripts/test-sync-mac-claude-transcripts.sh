@@ -257,6 +257,19 @@ rm "$here_mac/$HERE_ID.jsonl"
 : > "$here_own/$HERE_ID.jsonl"
 pull >/dev/null || fail "the pull with only an empty transcript here ended with $?"
 has "$C/agent-old.jsonl" "only an empty transcript here"
+#     Nor does a transcript here that the Mac's one cannot be compared with, because
+#     that one is gone or empty.  A file that is already in the copy stays.
+for state in gone empty; do
+  setup
+  mkdir -p "$DEST/$C"
+  for file in "$here_mac/agent-old.jsonl" "$DEST/$C/agent-kept.jsonl"; do
+    line gone-old > "$file"; touch -d '3 hours ago' "$file"
+  done
+  if [[ "$state" == gone ]]; then rm "$here_mac/$HERE_ID.jsonl"; else : > "$here_mac/$HERE_ID.jsonl"; fi
+  pull >/dev/null || fail "the pull with the Mac's transcript $state ended with $?"
+  has "$C/agent-old.jsonl" "the Mac's transcript is $state"
+  has "$C/agent-kept.jsonl" "the Mac's transcript is $state"
+done
 #     A longer transcript with other content proves nothing either.
 setup
 line gone-old > "$here_mac/agent-old.jsonl"; touch -d '3 hours ago' "$here_mac/agent-old.jsonl"

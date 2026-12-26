@@ -173,17 +173,16 @@ recent=$(changed "$2") || recent=$(changed "$2") || exit 1
 printf '%s\nrecent:\n%s\nend:\n' "$files" "$recent"
 SH
 
-# Chooses the files to pull.  A file is left out only when all of this holds:
-# its folder is `ssh-` and a full session id; that session's transcript is here
-# and not empty; and
-#   - the file's own original is here and holds the same bytes where the Mac's file
-#     ends.  A transcript only ever grows, and each line has its own id and time, so
-#     this shows that the original holds all of it.  Or
-#   - its original is gone from here, the session's transcript here is whole in the
-#     same way, and nothing was written to it for RECENT_MINUTES.  The collector
-#     read the original while it was new, and it skips calls older than that.  The
-#     time in the last line decides:  the file's own time on the Mac only says when
-#     the app copied it, and is used when the last line shows no time.
+# Chooses the files to pull.  Only a file in a folder named `ssh-` and a full
+# session id can be left out, and only when
+#   - its own original is here and holds the same bytes where the Mac's file ends.
+#     A transcript only ever grows, and anything added or removed earlier would move
+#     those bytes, so this shows that the original holds all of it.  Or
+#   - its original is gone from here, the session's transcript here holds the Mac's
+#     one in the same way, and nothing was written to the file for RECENT_MINUTES.
+#     The collector read the original while it was new, and it skips calls older
+#     than that.  The time in the last line decides:  the file's own time on the Mac
+#     only says when the app copied it, and is used when the last line shows none.
 # Anything else is pulled.  The same rule clears the copy.
 python3 - "$LISTING" "$FILE_LIST" "$OWN" "$DEST" "$RECENT_MINUTES" <<'PY'
 import glob, os, re, subprocess, sys, time
@@ -223,10 +222,12 @@ def checksum(part):
     return int(subprocess.run(["cksum"], input=part, capture_output=True, check=True).stdout.split()[0])
 
 def holds(paths, size, ending):
-    """Whether one of these files holds the same bytes where the other one ends."""
-    for path in paths:
+    """Whether one of these files holds the same bytes where the other one ends.
+
+    An empty file ends nowhere, so it proves nothing."""
+    for path in paths if size else []:
         try:
-            if os.path.getsize(path) >= max(size, 1) and checksum(last_bytes(path, size)) == ending:
+            if os.path.getsize(path) >= size and checksum(last_bytes(path, size)) == ending:
                 return True
         except OSError:
             continue
@@ -251,13 +252,13 @@ def not_needed(path, size, ending, recent):
         return False
     chat = chat[1]
     names = originals(chat)
-    main = names.get(chat + ".jsonl", [])
-    if not holds(main, *files.get(f"./ssh-{chat}/{chat}.jsonl", (0, checksum(b"")))[:2]):
-        return False
     name = os.path.basename(path)
     # The app writes a workflow helper's file under this longer name.
     here = names.get(name, []) + names.get(name.removeprefix("workflow-"), [])
-    return holds(here, size, ending) if here else not recent
+    if here:
+        return holds(here, size, ending)
+    main = files.get(f"./ssh-{chat}/{chat}.jsonl")
+    return not recent and main is not None and holds(names.get(chat + ".jsonl", []), *main[:2])
 
 wanted = [path for path, (size, ending, said) in files.items()
           if not not_needed(path, size, ending, is_recent(said, path in changed))]

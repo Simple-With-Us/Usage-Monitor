@@ -65,17 +65,18 @@ to these rules:
 - **No second copy of this server's own files.**  The desktop app on the Mac keeps a
   copy of every chat that runs on this server, in `ssh-<session id>`.  On that day
   these were 21.7 GB of 23.9 GB.  Each file is judged by itself, against that
-  session's folder in this server's own `  /.claude/projects`:
+  session's folder in this server's own `~/.claude/projects`:
   - Its original is here, and holds the same last 4096 bytes where the Mac's file
     ends:  left out.  Length alone is not enough.
   - Its original is here but shorter or different:  pulled.
   - Its original is gone from here:  pulled while its last line is newer than 60
     minutes (`UM_MAC_CLAUDE_RECENT_MINUTES`), then left out.  The collector reads this
-    server every 15 minutes and skips calls older than that.  So a tool that packs or
+    server every 15 minutes, so it read the original first.  A tool that packs or
     removes transcripts here has to leave them alone for at least 60 minutes after the
-    last line.
-  - The session's own transcript is not here, is empty, or differs:  everything in
-    that folder is pulled.
+    last line.  If the collector itself was down while originals went away, run one pull
+    by hand with a larger number of minutes:  the Mac still has the files.
+  - Its original is gone, and the session's own transcript is missing here or on the
+    Mac, is empty, or differs:  pulled.
 
   The same rule clears files from the copy.
 - **Room for the backups.**  `rsync` first says how much it would bring, counting
@@ -116,7 +117,8 @@ collectors stay where they are.
 
 It never writes to the Mac, never deletes anything there, and never reads
 anything but the transcript tree.  It does not catch up a gap in the ledger by
-itself: the collector re-reads only the last hour before its previous run, so
-after an outage longer than that, someone has to run it once with an earlier start.  The copy on the server is the Mac's
+itself:  the collector reads again from one hour before its last complete run, so
+calls that arrive here later than that need one run with an earlier start.  The
+copy on the server is the Mac's
 transcripts, so it holds the conversation text as well as the usage the
 collector sends.
