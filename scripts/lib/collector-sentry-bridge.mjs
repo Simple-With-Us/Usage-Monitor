@@ -64,10 +64,14 @@ export function collectorSentryConfig(env = process.env, producerId, options = {
   return { destination: "sentry", endpoint, publicKey, stateRoot: env.COLLECTOR_SENTRY_STATE_DIR || join(homedir(), ".cache", "usage-monitor", "sentry-outbox") };
 }
 
+/** Outbox ids the token types of a grouped call had when each was its own row. */
+const UNGROUPED_IDS = Symbol("usage-monitor.ungrouped-ids");
+
 /** Measured calls become spans; unmeasured calls and token observations remain logs. */
 export function collectorSentryEvents(events, { producerId, producerInstanceId = hostname() }) {
   const grouped = new Map();
   const seen = new Set();
+  const ungrouped = new Map();
   for (const event of events) {
     const type = event?.metadata?.tokenType;
     if (event?.metricType !== "usage" || event.unit !== "token" || !tokenTypes.has(type) || !Number.isFinite(event.quantity) || event.quantity < 0 || typeof event.eventId !== "string") continue;
@@ -76,6 +80,11 @@ export function collectorSentryEvents(events, { producerId, producerInstanceId =
     const callId = event[COLLECTOR_CALL_ID];
     const id = hash(JSON.stringify([producerId, producerInstanceId, callId || event.eventId]));
     const existing = grouped.get(id);
+    if (callId) {
+      const ids = ungrouped.get(id) ?? [];
+      ids.push(hash(JSON.stringify([producerId, producerInstanceId, event.eventId])));
+      ungrouped.set(id, ids);
+    }
     const row = existing ?? {
       eventId: id, ts: event.occurredAt, kind: callId ? "span" : "log",
       platform: producerId, vendor: event.provider, model: event.producerKeyRef, operation: callId ? "chat" : "usage_observation", tokens: {},
@@ -101,7 +110,10 @@ export function collectorSentryEvents(events, { producerId, producerInstanceId =
   // Content is projected before it is ever written to disk.
   return [...grouped.values()].map((event) => {
     if (event.kind === "span" && !measuredDuration(event.durationMs)) event.kind = "log";
-    return scrubInternalEvent(projectHubTelemetry(event));
+    const row = scrubInternalEvent(projectHubTelemetry(event));
+    // Not enumerable, so it is never written into the stored or sent payload.
+    if (row && ungrouped.has(event.eventId)) Object.defineProperty(row, UNGROUPED_IDS, { value: ungrouped.get(event.eventId) });
+    return row;
   }).filter(Boolean);
 }
 
@@ -225,7 +237,13 @@ export async function writeCollectorSentryReceipts(root, events, { onOpen } = {}
       if (onOpen) await onOpen(db);
       db.exec("BEGIN IMMEDIATE");
       const insert = db.prepare("INSERT OR IGNORE INTO events (id, payload) VALUES (?, ?)");
-      for (const event of events) insert.run(event.eventId, JSON.stringify(event));
+      // Collectors re-read recent session files.  A call whose token types were
+      // already stored one row each must not be queued again as a grouped row.
+      const known = db.prepare("SELECT 1 FROM events WHERE id=?");
+      for (const event of events) {
+        if (event[UNGROUPED_IDS]?.some((id) => known.get(id))) continue;
+        insert.run(event.eventId, JSON.stringify(event));
+      }
       db.exec("COMMIT");
       const current = await outboxFileIdentity(root);
       if (opened && current && opened.dev === current.dev && opened.ino === current.ino) return;

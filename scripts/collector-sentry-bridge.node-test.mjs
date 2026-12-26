@@ -4,8 +4,9 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { withCorrelationMetadata } from "./lib/run-session-token-collector.mjs";
 import { DEFAULT_COLLECTOR_SENTRY_EVENT_LIMIT, collectorSentryConfig, collectorSentryEvents, enqueueCollectorSentry, enqueueCollectorSentryTelemetry, drainCollectorSentry, pruneCollectorSentryReceipts, retryCollectorSentryQuarantine } from "./lib/collector-sentry-bridge.mjs";
-import { tokenEventsFromBreakdown, parseClaudeSessionJsonl, postUsageBatches } from "./lib/session-token-collectors.mjs";
+import { tokenEventsFromBreakdown, parseClaudeSessionJsonl, postUsageBatches, parseCodexJsonl } from "./lib/session-token-collectors.mjs";
 import { buildLogsEnvelope, buildTracesEnvelope, traceAndSpanIds } from "./telemetry-hub/sentry-sender.mjs";
 import { normalizeOtlpLogs, normalizeOtlpTraces } from "./telemetry-hub/internal-event.mjs";
 import { projectHubTelemetry } from "./telemetry-hub/metadata-projection.mjs";
@@ -491,3 +492,33 @@ test("UM posting remains independent from Sentry rejection and disabled bridge w
     for (const [key, value] of Object.entries(old)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   }
 });
+
+const codexIdentity = { producerId: "openai-codex", producerInstanceId: "fixture" };
+const codexRollout = () => [
+  { type: "turn_context", payload: { model: "gpt-test" } },
+  { type: "event_msg", timestamp: "2026-10-30T12:00:00Z", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 30, cached_input_tokens: 20, output_tokens: 3 } } } },
+].map(JSON.stringify).join("\n");
+
+test("one Codex model call becomes one record carrying all its token types", () => {
+  const source = withCorrelationMetadata(parseCodexJsonl(codexRollout(), { sessionKey: "codex-fixture" }), { "session.id": "s" });
+  assert.equal(source.length, 3);
+  const rows = collectorSentryEvents(source, codexIdentity);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].kind, "log");
+  assert.equal(rows[0].name, "chat");
+  const value = (key) => rows[0].attributes.find((attr) => attr.key === key).value.intValue;
+  assert.equal(value("gen_ai.usage.input_tokens"), "10");
+  assert.equal(value("gen_ai.usage.output_tokens"), "3");
+  assert.equal(value("gen_ai.usage.cache_read_input_tokens"), "20");
+});
+
+test("Codex calls already queued one row per token type are not sent again as a grouped row", () => fixture(async (config) => {
+  const grouped = parseCodexJsonl(codexRollout(), { sessionKey: "codex-fixture" });
+  // Spreading drops the call id, which is how these rows were queued before.
+  const before = grouped.map((event) => ({ ...event }));
+  await enqueueCollectorSentry(before, codexIdentity, config);
+  const root = await enqueueCollectorSentry(grouped, codexIdentity, config);
+  const db = new DatabaseSync(join(root, "outbox.sqlite"));
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM events").get().n, 3);
+  db.close();
+}));

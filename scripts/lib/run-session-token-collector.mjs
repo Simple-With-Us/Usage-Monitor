@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { COLLECTOR_CALL_ID } from "./collector-sentry-bridge.mjs";
 import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
 import { homedir } from "node:os";
@@ -438,7 +439,12 @@ export function withCorrelationMetadata(events, metadata) {
   const entries = Object.entries(metadata).filter(([, value]) => value != null && value !== "");
   if (entries.length === 0) return events;
   const extra = Object.fromEntries(entries);
-  return events.map((event) => ({ ...event, metadata: { ...(event.metadata ?? {}), ...extra } }));
+  return events.map((event) => {
+    const copy = { ...event, metadata: { ...(event.metadata ?? {}), ...extra } };
+    // A spread drops the non-enumerable call id that groups token types.
+    if (event[COLLECTOR_CALL_ID]) Object.defineProperty(copy, COLLECTOR_CALL_ID, { value: event[COLLECTOR_CALL_ID] });
+    return copy;
+  });
 }
 
 /** BotFleet emits its child-turn usage separately under producer `botfleet`.

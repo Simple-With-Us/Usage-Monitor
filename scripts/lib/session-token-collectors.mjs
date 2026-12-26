@@ -249,6 +249,9 @@ export function parseCodexJsonl(text, { sessionKey, fallbackOccurredAt } = {}) {
         model,
         breakdown,
         extraId: `L${lineNo}`,
+        // One token_count row is one model call, so telemetry sends its token
+        // types as one record.  Event ids do not change.
+        collectorCallId: `L${lineNo}`,
       })
     );
   }
