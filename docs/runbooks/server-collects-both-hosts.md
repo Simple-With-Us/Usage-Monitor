@@ -62,13 +62,27 @@ to these rules:
 - **A time limit.**  One pull may take 45 minutes (`UM_MAC_CLAUDE_MAX_SECONDS`).  The
   part of a file that already arrived is kept in `<copy>.incoming/partial`, and the
   next pull goes on from there.  Exit code 124.
-- **No chat of this server.**  The desktop app on the Mac keeps a copy of every chat
-  that runs on this server, in `ssh-<session id>`.  On that day these were 21.7 GB
-  of 23.9 GB.  Such a folder is left out, and its copy here removed, only when this
-  server's own `~/.claude/projects` holds that session's transcript.
-- **Room for the backups.**  The pull does not start when it would leave less than
-  10 GB free (`UM_MAC_CLAUDE_MIN_FREE_GB`), or when the free space cannot be read.  Exit
-  code 4.
+- **No second copy of this server's own files.**  The desktop app on the Mac keeps a
+  copy of every chat that runs on this server, in `ssh-<session id>`.  On that day
+  these were 21.7 GB of 23.9 GB.  Each file is judged by itself, against that
+  session's folder in this server's own `  /.claude/projects`:
+  - Its original is here, and holds the same last 4096 bytes where the Mac's file
+    ends:  left out.  Length alone is not enough.
+  - Its original is here but shorter or different:  pulled.
+  - Its original is gone from here:  pulled while its last line is newer than 60
+    minutes (`UM_MAC_CLAUDE_RECENT_MINUTES`), then left out.  The collector reads this
+    server every 15 minutes and skips calls older than that.  So a tool that packs or
+    removes transcripts here has to leave them alone for at least 60 minutes after the
+    last line.
+  - The session's own transcript is not here, is empty, or differs:  everything in
+    that folder is pulled.
+
+  The same rule clears files from the copy.
+- **Room for the backups.**  `rsync` first says how much it would bring, counting
+  every new or changed file at its full size.  Nothing is pulled when that would leave
+  less than 10 GB free (`UM_MAC_CLAUDE_MIN_FREE_MB`), when it is more than 8 GB
+  (`UM_MAC_CLAUDE_MAX_PULL_MB`), or when either number cannot be read.  Exit code 4.  If
+  the log keeps saying "too large", run one pull by hand with a higher limit.
 - **No half-sent files in the copy.**  Files arrive in `<copy>.incoming/temp`, and
   leftovers of a killed pull are cleared at the start of the next one.
 

@@ -8,7 +8,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PULL="${UM_TEST_PULL:-$ROOT/scripts/sync-mac-claude-transcripts.sh}"
 
 fail() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
-for tool in rsync flock timeout; do
+for tool in rsync flock timeout python3; do
   command -v "$tool" >/dev/null || { echo "SKIP: $tool is not installed, and the pull only runs on the server"; exit 0; }
 done
 bash -n "$PULL" || fail "bash -n"
@@ -27,13 +27,23 @@ while [ "${1#-}" != "$1" ]; do
 done
 shift
 echo "$*" >> "$FAKE_LOG"
-case "$*" in *"--server"*) sleep "${FAKE_SLOW:-0}" ;; esac
+# A dry run carries an `n` among rsync's short options.  Only a real copy is slow.
+if echo "$*" | grep -q -e '--server' && ! echo "$*" | grep -q -E ' -[A-Za-z]*n[A-Za-z]*\.'; then
+  echo COPY >> "$FAKE_LOG"
+  sleep "${FAKE_SLOW:-0}"
+fi
 [ -z "${FAKE_REFUSE:-}" ] || { echo "Connection reset by peer" >&2; exit 255; }
-cd "$FAKE_MAC" && exec sh -c "$*"
+cd "$FAKE_MAC" || exit 255
+case "${FAKE_CUT:-}:$*" in early:*"sh -s"*) sh -c "$*" | head -n 2; exit 0 ;; late:*"sh -s"*) sh -c "$*" | sed '$d'; exit 0 ;; esac
+if [ -n "${FAKE_GONE:-}" ]; then
+  case "$*" in *"sh -s"*) sh -c "$*"; rm -f "$FAKE_GONE"; exit 0 ;; esac
+fi
+exec sh -c "$*"
 SH
 chmod +x "$TMP/bin/ssh"
 
 line() { printf '{"sessionId":"%s"}\n' "$1"; }
+said() { printf '{"sessionId":"%s","timestamp":"%s"}\n' "$1" "$(date -u -d "$2" +%Y-%m-%dT%H:%M:%S.000Z)"; }
 setup() {
   rm -rf "$TMP/mac" "$TMP/own" "$TMP/run"
   local mac="$TMP/mac/.claude/projects"
@@ -48,13 +58,15 @@ setup() {
   line away > "$mac/ssh-$AWAY_ID/$AWAY_ID.jsonl"
   line notes > "$mac/ssh-notes/notes.jsonl"
   line here > "$TMP/own/-srv-app/$HERE_ID.jsonl"
+  mkdir -p "$TMP/own/-srv-app/$HERE_ID/subagents"
+  line here-child > "$TMP/own/-srv-app/$HERE_ID/subagents/agent-b.jsonl"
   line notes > "$TMP/own/notes/notes.jsonl"
   : > "$TMP/ssh.log"
 }
 DEST="$TMP/run/copy"
 pull() {
   env PATH="$TMP/bin:$PATH" FAKE_MAC="$TMP/mac" FAKE_LOG="$TMP/ssh.log" UM_MAC_CLAUDE_HOST=mac.test \
-    UM_MAC_CLAUDE_DEST="$DEST" UM_MAC_CLAUDE_OWN="$TMP/own" UM_MAC_CLAUDE_MIN_FREE_GB=0 "$@" bash "$PULL"
+    UM_MAC_CLAUDE_DEST="$DEST" UM_MAC_CLAUDE_OWN="$TMP/own" UM_MAC_CLAUDE_MIN_FREE_MB=0 "$@" bash "$PULL"
 }
 has() { [[ -f "$DEST/$1" ]] || fail "$2: $1 is missing"; }
 hasnt() { [[ ! -e "$DEST/$1" ]] || fail "$2: $1 is there"; }
@@ -70,13 +82,14 @@ has "ssh-notes/notes.jsonl" "a folder without a session id"
 hasnt "ssh-$HERE_ID" "a chat that is on this server"
 hasnt "-Users-me-app/old.jsonl" "a file outside the window"
 [[ "$(stat -c %a "$DEST.incoming")" == *700 ]] || fail "others can open the incoming folder"
-grep -q 'left out 1 chat' <<<"$out" || fail "the pull does not say what it left out: $out"
+grep -q '2 left out because this server has the original' <<<"$out" || fail "the pull does not say what it left out: $out"
 
 # 2. Leftovers go: the copy of a chat that is on this server, and half-sent
 #    files.  A file that only looks half-sent stays.
 setup
-mkdir -p "$DEST/ssh-$HERE_ID/$HERE_ID" "$DEST/-Users-me-app" "$DEST.incoming/temp"
+mkdir -p "$DEST/ssh-$HERE_ID/$HERE_ID/subagents" "$DEST/-Users-me-app" "$DEST.incoming/temp"
 line here > "$DEST/ssh-$HERE_ID/$HERE_ID.jsonl"
+line here-child > "$DEST/ssh-$HERE_ID/$HERE_ID/subagents/agent-b.jsonl"
 line half > "$DEST/ssh-$HERE_ID/.$HERE_ID.jsonl.Ab12Cd"
 line half > "$DEST/-Users-me-app/.chat.jsonl.zZ90aa"
 line half > "$DEST.incoming/temp/.chat.jsonl.q1W2e3"
@@ -108,27 +121,48 @@ setup
 for n in 1 2 3 4; do pull FAKE_SLOW=2 > "$TMP/run/out.$n" 2>&1 & done
 wait
 [[ "$(cat "$TMP"/run/out.* | grep -c 'steps aside')" == "3" ]] || fail "more than one pull ran: $(cat "$TMP"/run/out.*)"
-[[ "$(grep -c -- '--server' "$TMP/ssh.log")" == "1" ]] || fail "more than one copy was started"
+[[ "$(grep -c '^COPY' "$TMP/ssh.log")" == "1" ]] || fail "more than one copy was started"
 
 # 5. A pull that takes too long is stopped, says so, and frees the lock.
 setup
 out="$(pull FAKE_SLOW=20 UM_MAC_CLAUDE_MAX_SECONDS=1 2>&1)"; code=$?
+grep -q '^COPY' "$TMP/ssh.log" || fail "the slow copy never started"
 [[ "$code" == "124" ]] || fail "a pull over its time ended with $code: $out"
 grep -q 'stopped after 1 seconds' <<<"$out" || fail "it does not say why it stopped: $out"
 pull >/dev/null || fail "the pull after a stopped one ended with $?"
 has "-Users-me-app/chat.jsonl" "the pull after a stopped one"
 
-# 6. Low space, or space that cannot be read, stops the pull before it copies.
+# 6. The size of a pull is what rsync would bring, whatever else the copy holds.
+big() { head -c 3000000 /dev/zero | tr '\0' "$2" > "$1"; }
+free_mb() { printf '#!/bin/sh\necho header\necho disk 0 0 %s 0%% /\n' "$(($1 * 1024))" > "$TMP/bin/df"; chmod +x "$TMP/bin/df"; }
+refused() {
+  local what="$1"; shift
+  out="$(pull "$@" 2>&1)"; code=$?
+  [[ "$code" == "4" ]] || fail "$what ended with $code: $out"
+  grep -q 'nothing was pulled' <<<"$out" || fail "$what does not say that nothing was pulled: $out"
+}
 setup
-out="$(pull UM_MAC_CLAUDE_MIN_FREE_GB=99999999 2>&1)"; code=$?
-[[ "$code" == "4" ]] || fail "low space ended with $code: $out"
+BIG="-Users-me-app/big.jsonl"
+big "$TMP/mac/.claude/projects/$BIG" a
+mkdir -p "$DEST/-other"
+for n in 1 2 3 4 5 6; do big "$DEST/-other/$n.jsonl" x; done
+free_mb 12
+refused "low space beside unrelated files" UM_MAC_CLAUDE_MIN_FREE_MB=10
 grep -q 'low space' <<<"$out" || fail "it does not say that space is low: $out"
-hasnt "-Users-me-app/chat.jsonl" "low space"
-printf '#!/bin/sh\necho unreadable\n' > "$TMP/bin/df"; chmod +x "$TMP/bin/df"
-pull >/dev/null 2>&1; code=$?
+refused "a pull over the limit" UM_MAC_CLAUDE_MAX_PULL_MB=2
+hasnt "$BIG" "a refused pull"
+free_mb 14
+pull UM_MAC_CLAUDE_MIN_FREE_MB=10 >/dev/null || fail "a pull with room ended with $?"
+has "$BIG" "a pull with room"
+free_mb 12
+pull UM_MAC_CLAUDE_MIN_FREE_MB=10 >/dev/null || fail "files that are already here were counted again"
+big "$TMP/mac/.claude/projects/$BIG" b
+touch -d '10 minutes ago' "$TMP/mac/.claude/projects/$BIG"
+refused "a changed file of the same size" UM_MAC_CLAUDE_MIN_FREE_MB=10
+printf '#!/bin/sh\necho unreadable\n' > "$TMP/bin/df"
+refused "unreadable space"
+grep -q 'could not be read' <<<"$out" || fail "it does not say that the space could not be read: $out"
 rm "$TMP/bin/df"
-[[ "$code" == "4" ]] || fail "unreadable space ended with $code"
-hasnt "-Users-me-app/chat.jsonl" "unreadable space"
 
 # 7. A Mac that refuses the connection is an error, and the copy stays.
 setup
@@ -148,5 +182,99 @@ setup
 rm -rf "$TMP/mac/.claude/projects"/*
 pull >/dev/null || fail "an empty Mac ended with $?"
 [[ -d "$DEST" ]] || fail "the copy's own folder was removed"
+
+# 10. Within a chat of this server, each file is judged by its own original.
+here_mac="$TMP/mac/.claude/projects/ssh-$HERE_ID"
+here_own="$TMP/own/-srv-app"
+C="ssh-$HERE_ID"
+setup
+line gone-new > "$here_mac/agent-new.jsonl"
+line gone-old > "$here_mac/agent-old.jsonl"; touch -d '3 hours ago' "$here_mac/agent-old.jsonl"
+line longer-on-the-mac > "$here_mac/agent-cut.jsonl"; touch -d '3 hours ago' "$here_mac/agent-cut.jsonl"
+line cut > "$here_own/$HERE_ID/subagents/agent-cut.jsonl"
+line flow > "$here_mac/workflow-agent-w.jsonl"; line flow > "$here_own/$HERE_ID/subagents/agent-w.jsonl"
+pull >/dev/null || fail "the per-file pull ended with $?"
+has "$C/agent-new.jsonl" "a new file whose original is gone"
+has "$C/agent-cut.jsonl" "a file that is shorter on this server"
+hasnt "$C/agent-old.jsonl" "an old file whose original is gone"
+hasnt "$C/workflow-agent-w.jsonl" "a workflow helper that is on this server"
+hasnt "$C/$HERE_ID.jsonl" "a transcript that is on this server"
+#     Being as long, or longer, is not enough:  the bytes have to be the same.
+line same-length-A > "$here_mac/agent-same.jsonl"; line same-length-B > "$here_own/$HERE_ID/subagents/agent-same.jsonl"
+line rewritten > "$here_mac/agent-long.jsonl"; line rewritten-and-much-longer > "$here_own/$HERE_ID/subagents/agent-long.jsonl"
+{ head -c 9000 /dev/zero | tr '\0' z; echo; line grown; } > "$here_mac/agent-grown.jsonl"
+{ cat "$here_mac/agent-grown.jsonl"; line later; } > "$here_own/$HERE_ID/subagents/agent-grown.jsonl"
+pull >/dev/null || fail "the second per-file pull ended with $?"
+has "$C/agent-same.jsonl" "a file of the same length with other content"
+has "$C/agent-long.jsonl" "a longer file with other content"
+hasnt "$C/agent-grown.jsonl" "a file that only grew on this server"
+#     The time in the last line decides, not when the app copied the file.  A time
+#     inside a quoted text is not the line's own.
+said copied-late '3 hours ago' > "$here_mac/agent-late.jsonl"
+cp "$here_mac/agent-late.jsonl" "$DEST/$C/agent-late.jsonl"
+said just-now '5 minutes ago' > "$here_mac/agent-now.jsonl"
+printf '{"text":"{\\"timestamp\\":\\"2020-01-01T00:00:00.000Z\\"}"}\n' > "$here_mac/agent-quote.jsonl"
+grep -q '\\"timestamp' "$here_mac/agent-quote.jsonl" || fail "the quoted time is not written as meant"
+pull >/dev/null || fail "the pull by the time inside ended with $?"
+hasnt "$C/agent-late.jsonl" "an old file the app copied just now"
+has "$C/agent-now.jsonl" "a file written just now"
+has "$C/agent-quote.jsonl" "a file with a time in a quoted text"
+#     When the new one gets old, the copy drops it.
+touch -d '3 hours ago' "$here_mac/agent-new.jsonl" "$DEST/$C/agent-new.jsonl"
+pull >/dev/null || fail "the later pull ended with $?"
+hasnt "$C/agent-new.jsonl" "a file that got old"
+has "$C/agent-cut.jsonl" "a file that is still shorter on this server"
+
+# 11. An empty or cut-off transcript here proves nothing about its chat.
+for state in empty cut; do
+  setup
+  line gone-old > "$here_mac/agent-old.jsonl"; touch -d '3 hours ago' "$here_mac/agent-old.jsonl"
+  if [[ "$state" == empty ]]; then : > "$here_own/$HERE_ID.jsonl"; else printf '{' > "$here_own/$HERE_ID.jsonl"; fi
+  pull >/dev/null || fail "the pull with an $state transcript here ended with $?"
+  has "$C/$HERE_ID.jsonl" "$state transcript here"
+  has "$C/agent-old.jsonl" "$state transcript here"
+done
+
+#     Neither does a chat with no transcript here at all, even when the Mac's list
+#     holds only an old helper of it.  A file of such a chat stays in the copy.
+setup
+mv "$TMP/mac/.claude/projects/ssh-$AWAY_ID/$AWAY_ID.jsonl" "$TMP/mac/.claude/projects/ssh-$AWAY_ID/agent-old.jsonl"
+touch -d '3 hours ago' "$TMP/mac/.claude/projects/ssh-$AWAY_ID/agent-old.jsonl"
+mkdir -p "$DEST/ssh-$AWAY_ID"
+line kept > "$DEST/ssh-$AWAY_ID/agent-gone-from-the-mac.jsonl"
+touch -d '3 hours ago' "$DEST/ssh-$AWAY_ID/agent-gone-from-the-mac.jsonl"
+pull >/dev/null || fail "the pull of a chat that is not here ended with $?"
+has "ssh-$AWAY_ID/agent-old.jsonl" "a chat that is not here"
+has "ssh-$AWAY_ID/agent-gone-from-the-mac.jsonl" "a chat that is not here"
+
+#     The same when the Mac no longer has the transcript itself.
+setup
+line gone-old > "$here_mac/agent-old.jsonl"; touch -d '3 hours ago' "$here_mac/agent-old.jsonl"
+rm "$here_mac/$HERE_ID.jsonl"
+: > "$here_own/$HERE_ID.jsonl"
+pull >/dev/null || fail "the pull with only an empty transcript here ended with $?"
+has "$C/agent-old.jsonl" "only an empty transcript here"
+#     A longer transcript with other content proves nothing either.
+setup
+line gone-old > "$here_mac/agent-old.jsonl"; touch -d '3 hours ago' "$here_mac/agent-old.jsonl"
+line another-transcript-of-another-chat > "$here_own/$HERE_ID.jsonl"
+pull >/dev/null || fail "the pull with another transcript here ended with $?"
+has "$C/$HERE_ID.jsonl" "another transcript here"
+has "$C/agent-old.jsonl" "another transcript here"
+
+# 12. A file that goes away after the listing does not stop the others.
+setup
+line going > "$TMP/mac/.claude/projects/-Users-me-app/going.jsonl"
+pull FAKE_GONE="$TMP/mac/.claude/projects/-Users-me-app/going.jsonl" >/dev/null 2>&1 \
+  || fail "a file that went away ended the pull with $?"
+has "-Users-me-app/chat.jsonl" "a pull with a file that went away"
+
+# 13. A file list that was cut short is not used, even when only its last line is gone.
+for cut in early late; do
+  setup
+  mkdir -p "$DEST/ssh-$HERE_ID"; line here > "$DEST/ssh-$HERE_ID/$HERE_ID.jsonl"
+  pull FAKE_CUT="$cut" >/dev/null 2>&1 && fail "a file list with an $cut cut was used"
+  has "$C/$HERE_ID.jsonl" "a file list with an $cut cut"
+done
 
 echo "PASS sync-mac-claude-transcripts"
