@@ -264,6 +264,35 @@ describe("sentry adapter", () => {
     expect(summaryUrl?.searchParams.get("field")).toBe("sum(quantity)");
   });
 
+  it("does not count log or metric bytes as requests", async () => {
+    const stat = (category: string, quantity: number) => ({
+      by: { category, outcome: "accepted" },
+      totals: { "sum(quantity)": quantity },
+    });
+    vi.stubGlobal(
+      "fetch",
+      mockSentryFetch({
+        projectResponses: [projectPage([{ id: "101" }])],
+        statsByProject: {
+          "101": [
+            stat("error", 5),
+            stat("log_item", 7),
+            stat("log_byte", 27_000_000),
+            stat("trace_metric", 3),
+            stat("trace_metric_byte", 39_000_000),
+          ],
+        },
+      })
+    );
+
+    const result = await fetchUsage("token", { orgSlug: ORG_SLUG });
+
+    expect(result.totalRequests).toBe(15);
+    expect(result.rawData).toMatchObject({
+      stats: { totals: { events: 15, bytes: 66_000_000 } },
+    });
+  });
+
   it("keeps balance, credits, and billingCost null/false after rawData redaction", async () => {
     const fetchMock = mockSentryFetch({
       projectResponses: [projectPage([{ id: "101" }])],

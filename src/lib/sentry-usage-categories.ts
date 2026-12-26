@@ -70,7 +70,9 @@ const OUTCOME_LABELS: Record<string, string> = {
 const BLOCKED_INVENTED_LABELS = new Set(["span", "spans", "log", "logs"]);
 
 export function sentryUsageUnitForCategory(category: string): SentryUsageUnit {
-  if (category === "attachment") return "bytes";
+  // Sentry names its size categories `*_byte` (log_byte, trace_metric_byte).
+  // Counting those as events inflates the adapter's totalRequests.
+  if (category === "attachment" || category.endsWith("_byte")) return "bytes";
   if (category === "profile_duration" || category === "profile_duration_ui") {
     return "milliseconds";
   }
