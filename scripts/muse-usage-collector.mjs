@@ -535,6 +535,30 @@ function ingestVerdictStatePath({ stateRoot } = {}) {
   return join(root, `${PROVIDER}-ingest-verdict.json`);
 }
 
+// Trust boundary for the verdict state file, same convention as the
+// readings boundary (T7/T8): the parsed JSON is validated against this
+// schema before any field is read, and a value that fails validation is
+// treated as "no prior state" rather than allowed to influence a verdict.
+const IngestVerdictBlockerSchema = z
+  .object({
+    signature: z.string().min(1).max(120),
+    statusLabel: z.string().min(1).max(120),
+    since: z.iso.datetime(),
+    lastSeenAt: z.iso.datetime(),
+    occurrences: z.number().int().min(1),
+  })
+  .strict();
+
+export const IngestVerdictStateSchema = z
+  .object({
+    version: z.literal(1),
+    producerId: z.literal(PROVIDER),
+    blocker: IngestVerdictBlockerSchema.nullable(),
+    lastPersistedAt: z.iso.datetime().nullable(),
+    lastRecoveredAt: z.iso.datetime().nullable(),
+  })
+  .strict();
+
 /**
  * Stable signature for an ingest failure thrown out of postUsageBatches.
  * HTTP failures key on the final status (a changed status is a new
@@ -558,6 +582,25 @@ export function ingestFailureStatusLabel(error) {
     if (typeof error.name === "string" && error.name) return `network ${error.name}`;
   }
   return "unknown";
+}
+
+/**
+ * Classify an ingest failure thrown out of postUsageBatches.  The
+ * sentry_outbox_failed throw is NOT an ingest failure: Usage Monitor has
+ * already acknowledged the batch, so persistence succeeded — only the
+ * collector's own Sentry spool failed.  The caller keeps that outcome
+ * separate (no snapshot advance, so the next tick replays the batch
+ * idempotently for the spool) instead of recording an ingest block.
+ */
+export function classifyIngestError(error) {
+  if (error && typeof error === "object" && error.code === "sentry_outbox_failed") {
+    return { persisted: true, signature: null, statusLabel: null, spoolFailed: true };
+  }
+  return {
+    persisted: false,
+    signature: ingestFailureSignature(error),
+    statusLabel: ingestFailureStatusLabel(error),
+  };
 }
 
 /**
@@ -607,10 +650,11 @@ export function advanceIngestVerdictState(prev, outcome, { now = new Date() } = 
     lastPersistedAt: null,
     lastRecoveredAt: null,
   };
-  if (prev && typeof prev === "object" && prev.producerId === PROVIDER) {
-    if (prev.blocker && typeof prev.blocker === "object") state.blocker = prev.blocker;
-    if (typeof prev.lastPersistedAt === "string") state.lastPersistedAt = prev.lastPersistedAt;
-    if (typeof prev.lastRecoveredAt === "string") state.lastRecoveredAt = prev.lastRecoveredAt;
+  const parsedPrev = IngestVerdictStateSchema.safeParse(prev);
+  if (parsedPrev.success) {
+    state.blocker = parsedPrev.data.blocker;
+    state.lastPersistedAt = parsedPrev.data.lastPersistedAt;
+    state.lastRecoveredAt = parsedPrev.data.lastRecoveredAt;
   }
   if (outcome.persisted) {
     const hadBlocker = state.blocker != null;
@@ -641,11 +685,10 @@ export function advanceIngestVerdictState(prev, outcome, { now = new Date() } = 
 async function readIngestVerdictState({ stateRoot } = {}) {
   try {
     const raw = await readFile(ingestVerdictStatePath({ stateRoot }), "utf8");
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return null;
-    return parsed;
+    const result = IngestVerdictStateSchema.safeParse(JSON.parse(raw));
+    // Missing, corrupt, or schema-invalid state means "no prior state".
+    return result.success ? result.data : null;
   } catch {
-    // Missing or corrupt state means "no prior state".
     return null;
   }
 }
@@ -821,13 +864,7 @@ async function main() {
   // suppress a later real post or a real blocker report).
   if (args.dryRun) return;
 
-  const outcome = ingestError
-    ? {
-        persisted: false,
-        signature: ingestFailureSignature(ingestError),
-        statusLabel: ingestFailureStatusLabel(ingestError),
-      }
-    : classifyIngestAck(ack);
+  const outcome = ingestError ? classifyIngestError(ingestError) : classifyIngestAck(ack);
   const verdictState = await readIngestVerdictState();
   const { state: nextVerdictState, report } = advanceIngestVerdictState(
     verdictState,
@@ -836,13 +873,26 @@ async function main() {
   await writeIngestVerdictState(nextVerdictState);
 
   if (outcome.persisted) {
-    log(
-      `verdict: completion=completed persistence=persisted (received=${ack.received} persisted=${ack.persisted} duplicates=${ack.duplicates ?? 0})`,
-    );
+    if (outcome.spoolFailed) {
+      log(
+        "verdict: completion=completed persistence=persisted (acknowledged by Usage Monitor; collector Sentry outbox failed, snapshot held for idempotent replay)",
+      );
+    } else {
+      log(
+        `verdict: completion=completed persistence=persisted (received=${ack.received} persisted=${ack.persisted} duplicates=${ack.duplicates ?? 0})`,
+      );
+    }
     if (report === "recovered") {
       log(
         `VERDICT RECOVERED: ingest persistence resumed; blocker ${verdictState.blocker.signature} cleared after ${verdictState.blocker.occurrences ?? 1} blocked occurrence(s)`,
       );
+    }
+    if (outcome.spoolFailed) {
+      // Persistence is confirmed, but the run still fails so the spool
+      // problem surfaces exactly as it did before the verdict split —
+      // it is never reported as an ingest-persistence block, and the
+      // snapshot stays put so the next tick replays for the spool.
+      throw new CollectorError("ingest");
     }
     // Successful real post writes the new material-change snapshot.
     await writeCollectorSnapshot(snapshotFromEvents(events));
