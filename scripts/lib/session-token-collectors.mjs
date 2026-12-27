@@ -1305,7 +1305,12 @@ async function postUsageBatchWithRetry({ ingestUrl, ingestToken, body, log }) {
         `ingest HTTP ${response.status} (attempt ${attempt}/${maxAttempts}); retry in ${waitMs}ms`
       );
       if (attempt === maxAttempts) {
-        throw new Error(`Ingest rejected the batch (HTTP ${response.status}) after ${maxAttempts} attempts`);
+        const failure = new Error(
+          `Ingest rejected the batch (HTTP ${response.status}) after ${maxAttempts} attempts`,
+        );
+        failure.status = response.status;
+        failure.code = typeof parsed?.error?.code === "string" ? parsed.error.code : undefined;
+        throw failure;
       }
       await sleep(waitMs);
       continue;
@@ -1321,7 +1326,10 @@ async function postUsageBatchWithRetry({ ingestUrl, ingestToken, body, log }) {
       const waitMs = Math.min(60_000, Math.pow(2, attempt) * 1000);
       log(`ingest returned an ambiguous acknowledgement on attempt ${attempt}/${maxAttempts}; retry in ${waitMs}ms`);
       if (attempt === maxAttempts) {
-        throw new Error("Ingest returned an ambiguous acknowledgement after 8 attempts");
+        const failure = new Error("Ingest returned an ambiguous acknowledgement after 8 attempts");
+        failure.status = response.status;
+        failure.ambiguousAck = true;
+        throw failure;
       }
       await sleep(waitMs);
       continue;
