@@ -10,6 +10,7 @@ import { getLatestMacHealth } from "@/lib/mac-health";
 import { prisma } from "@/lib/prisma";
 import { isDeepSeekPaygModel, sumDeepSeekPaygEvents, type DeepSeekPaygEvent } from "@/lib/pricing/deepseek-payg";
 import { isGemini4DatedModel, sumGemini4DatedEvents, type Gemini4DatedEvent } from "@/lib/pricing/gemini4-dated";
+import { isGeminiFlashDatedModel, sumGeminiFlashDatedEvents, type GeminiFlashDatedEvent } from "@/lib/pricing/gemini-flash-dated";
 import { CURSOR_ADMIN_SOURCE_APP } from "@/lib/cursor-admin-poller";
 import { deriveTokenCostUsd, getModelPricing } from "@/lib/pricing/model-pricing";
 import {
@@ -726,9 +727,9 @@ export async function computeAgentsOverview(windowDays: number = 30): Promise<Ag
       platformCacheCreation += breakdown.cacheCreation;
 
       // Price the model tokens.  DeepSeek PAYG uses each raw event's UTC
-      // hour and Gemini 4 Argon / Carbon use each raw event's date.  A
-      // grouped sum would hide the peak/off-peak split or the Dec 1, 2026
-      // rate doubling.
+      // hour and the Gemini dated schedules use each raw event's date.  A
+      // grouped sum would hide the peak/off-peak split or a dated rate
+      // change (Dec 1, 2026 routing, Jan 1, 2027 doubling).
       const deepseekPriced = isDeepSeekPaygModel(modelName)
         ? sumDeepSeekPaygEvents(
             deepseekPaygEventsFor(datedTokenRows, { appKey, model: modelName }),
@@ -744,7 +745,17 @@ export async function computeAgentsOverview(windowDays: number = 30): Promise<Ag
               }),
             )
           : null;
-      const datedPriced = deepseekPriced ?? geminiDatedPriced;
+      const flashDatedPriced =
+        deepseekPriced == null && geminiDatedPriced == null && isGeminiFlashDatedModel(modelName)
+          ? sumGeminiFlashDatedEvents(
+              geminiFlashDatedEventsFor(datedTokenRows, {
+                appKey,
+                model: modelName,
+                skipOverlappingSeatEvent,
+              }),
+            )
+          : null;
+      const datedPriced = deepseekPriced ?? geminiDatedPriced ?? flashDatedPriced;
       const modelPricing = datedPriced ? null : getModelPricing(modelName);
       const priced = datedPriced
         ? null
@@ -921,6 +932,7 @@ export async function computeAgentsOverview(windowDays: number = 30): Promise<Ag
   let derivedCost5hComplete = true;
   let deepseekTokens5h = 0;
   let gemini4Tokens5h = 0;
+  let geminiFlashTokens5h = 0;
   const derivedCost5hByPlatform = new Map<string, number>();
   const reportedCost5hByPlatform = new Map<string, number>();
 
@@ -944,6 +956,10 @@ export async function computeAgentsOverview(windowDays: number = 30): Promise<Ag
     }
     if (isGemini4DatedModel(model)) {
       gemini4Tokens5h += qty;
+      continue;
+    }
+    if (isGeminiFlashDatedModel(model)) {
+      geminiFlashTokens5h += qty;
       continue;
     }
     const modelPricing = getModelPricing(model);
@@ -1005,6 +1021,36 @@ export async function computeAgentsOverview(windowDays: number = 30): Promise<Ag
       derivedCost5hByPlatform.set(app, current + gemini5h.costUsd);
     }
     if (geminiSeen5h + 1e-6 < gemini4Tokens5h) {
+      derivedCost5hComplete = false;
+    }
+  }
+
+  if (geminiFlashTokens5h > 0) {
+    // Gemini Flash / 2.5 Pro rows can come from any platform, so the
+    // per-event sums are grouped by platform the same way as the
+    // Gemini 4 sum above.
+    const flashPlatforms = new Set<string>();
+    for (const row of datedTokenRows) {
+      if (!row.keyRef || !isGeminiFlashDatedModel(row.keyRef)) continue;
+      if (!isReliableTokenSourceApp(row.sourceApp)) continue;
+      if (skipOverlappingSeatEvent(row.sourceApp)) continue;
+      flashPlatforms.add(platformIdForSourceApp(row.sourceApp));
+    }
+    let flashSeen5h = 0;
+    for (const app of flashPlatforms) {
+      const flash5h = sumGeminiFlashDatedEvents(
+        geminiFlashDatedEventsFor(datedTokenRows, {
+          appKey: app,
+          since: window5hStart,
+          skipOverlappingSeatEvent,
+        }),
+      );
+      flashSeen5h += flash5h.seenQuantity;
+      if (!flash5h.complete) derivedCost5hComplete = false;
+      const current = derivedCost5hByPlatform.get(app) || 0;
+      derivedCost5hByPlatform.set(app, current + flash5h.costUsd);
+    }
+    if (flashSeen5h + 1e-6 < geminiFlashTokens5h) {
       derivedCost5hComplete = false;
     }
   }
@@ -1269,6 +1315,33 @@ function gemini4DatedEventsFor(
   const events: Gemini4DatedEvent[] = [];
   for (const row of rows) {
     if (!row.keyRef || !isGemini4DatedModel(row.keyRef)) continue;
+    if (!isReliableTokenSourceApp(row.sourceApp)) continue;
+    if (opts.skipOverlappingSeatEvent?.(row.sourceApp)) continue;
+    if (opts.appKey && platformIdForSourceApp(row.sourceApp) !== opts.appKey) continue;
+    if (opts.model && row.keyRef !== opts.model) continue;
+    if (opts.since && row.occurredAt.getTime() < opts.since.getTime()) continue;
+    events.push({
+      model: row.keyRef,
+      occurredAt: row.occurredAt,
+      label: row.label,
+      quantity: row.quantity,
+    });
+  }
+  return events;
+}
+
+function geminiFlashDatedEventsFor(
+  rows: readonly DatedTokenRow[],
+  opts: {
+    appKey?: string;
+    model?: string;
+    since?: Date;
+    skipOverlappingSeatEvent?: (sourceApp: string) => boolean;
+  },
+): GeminiFlashDatedEvent[] {
+  const events: GeminiFlashDatedEvent[] = [];
+  for (const row of rows) {
+    if (!row.keyRef || !isGeminiFlashDatedModel(row.keyRef)) continue;
     if (!isReliableTokenSourceApp(row.sourceApp)) continue;
     if (opts.skipOverlappingSeatEvent?.(row.sourceApp)) continue;
     if (opts.appKey && platformIdForSourceApp(row.sourceApp) !== opts.appKey) continue;

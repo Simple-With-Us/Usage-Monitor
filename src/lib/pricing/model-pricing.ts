@@ -36,6 +36,7 @@
 
 import { isDeepSeekPaygModel } from "./deepseek-payg";
 import { isGemini4DatedModel } from "./gemini4-dated";
+import { isGeminiFlashDatedModel } from "./gemini-flash-dated";
 import snapshot from "./model-pricing.snapshot.json";
 
 export interface ModelPricingEntry {
@@ -70,25 +71,12 @@ interface PricingSnapshot {
 
 const CATALOG = (snapshot as PricingSnapshot).pricing;
 
-/** Live OpenRouter Gemini 3.7 rates (2026-08-14).  The LiteLLM snapshot dump
- *  is not rewritten; these keys are what ingest derivation actually looks up. */
-const GEMINI_37_FLASH: ModelPricingEntry = {
-  input_cost_per_token: 3.75e-7,
-  output_cost_per_token: 1.875e-6,
-  cache_read_input_token_cost: 3.75e-8,
-  cache_creation_input_token_cost: 2.08333333333333e-8,
-  litellm_provider: "gemini",
-  mode: "chat",
-};
-
-const GEMINI_37_FLASH_BATCH: ModelPricingEntry = {
-  input_cost_per_token: 1.875e-7,
-  output_cost_per_token: 9.375e-7,
-  cache_read_input_token_cost: 1.875e-8,
-  cache_creation_input_token_cost: 2.08333333333333e-8,
-  litellm_provider: "gemini",
-  mode: "chat",
-};
+/** Gemini 3.6 / 3.7 / 3.8 Flash and gemini-2.5-pro are effective-dated
+ *  (the deprecated ids route to 3.8 Flash; the schedule doubles on
+ *  Jan 1, 2027) and are priced per event in gemini-flash-dated.ts.  The
+ *  flat overrides they used to carry here held August 2026 OpenRouter
+ *  Batch-tier values for the Flash ids, which are stale against
+ *  Google's current pricing page (fetched Dec 26, 2026). */
 
 /** xAI public list prices (docs.x.ai/developers/pricing, 2026-08-21).  The
  *  July LiteLLM snapshot has no grok-4.5/4.6 keys; Grok Build reports
@@ -137,24 +125,6 @@ const GROK_47: ModelPricingEntry = {
   max_input_tokens: 500_000,
 };
 
-const GEMINI_36_FLASH: ModelPricingEntry = {
-  input_cost_per_token: 3.75e-7,
-  output_cost_per_token: 1.875e-6,
-  cache_read_input_token_cost: 3.75e-8,
-  cache_creation_input_token_cost: 2.08333333333333e-8,
-  litellm_provider: "gemini",
-  mode: "chat",
-};
-
-const GEMINI_25_PRO: ModelPricingEntry = {
-  input_cost_per_token: 1.25e-6,
-  output_cost_per_token: 5e-6,
-  cache_read_input_token_cost: 3.125e-7,
-  cache_creation_input_token_cost: 1.25e-7,
-  litellm_provider: "gemini",
-  mode: "chat",
-};
-
 /** Claude Haiku 5.5 long-prompt tier (prompts over 100,000 tokens pay 5x),
  *  platform.claude.com/docs/en/about-claude/pricing, 2026-10-17.  Layered on
  *  the snapshot's base row (see CATALOG_PATCHES) because LiteLLM has no tier
@@ -176,10 +146,18 @@ const CATALOG_PATCHES: Record<string, ModelPricingEntry> = {
   "claude-haiku-5-5": CLAUDE_HAIKU_5_5_LONG_PROMPT_PATCH,
 };
 
+/** OpenAI GPT-5.6+ cache writes (developers.openai.com prompt-caching
+ *  guide, verified Dec 26, 2026): 1.25x input at the default 30m TTL,
+ *  2.5x at the extended 12h TTL.  The extended tier rides the
+ *  cache_creation_input_token_cost_above_1hr field — it is the long-TTL
+ *  write bucket in deriveTokenCostUsd, whatever the provider calls the
+ *  tier.  OpenAI publishes no cache storage fee on any model. */
 const GPT_56_LUNA: ModelPricingEntry = {
   input_cost_per_token: 0.2e-6,
   output_cost_per_token: 1.2e-6,
   cache_read_input_token_cost: 0.02e-6,
+  cache_creation_input_token_cost: 0.25e-6,
+  cache_creation_input_token_cost_above_1hr: 0.5e-6,
   litellm_provider: "openai",
   mode: "chat",
 };
@@ -188,14 +166,25 @@ const GPT_56_TERRA: ModelPricingEntry = {
   input_cost_per_token: 2e-6,
   output_cost_per_token: 12e-6,
   cache_read_input_token_cost: 0.2e-6,
+  cache_creation_input_token_cost: 2.5e-6,
+  cache_creation_input_token_cost_above_1hr: 5e-6,
   litellm_provider: "openai",
   mode: "chat",
 };
 
+/** GPT-5.6 Sol's introductory $4.00 input / $0.40 cached-input rates
+ *  ended; the current model page (developers.openai.com, fetched
+ *  Dec 26, 2026) lists $5.00 input and $0.50 cached input, with cache
+ *  writes at the GPT-5.6+ 1.25x / 2.5x rule ($6.25 / $12.50 per 1M).
+ *  Output $20.00 is carried from the previous entry — the Dec 26, 2026
+ *  check verified the input, cached-input, and write figures, not the
+ *  output rate. */
 const GPT_56_SOL: ModelPricingEntry = {
-  input_cost_per_token: 4e-6,
+  input_cost_per_token: 5e-6,
   output_cost_per_token: 20e-6,
-  cache_read_input_token_cost: 0.4e-6,
+  cache_read_input_token_cost: 0.5e-6,
+  cache_creation_input_token_cost: 6.25e-6,
+  cache_creation_input_token_cost_above_1hr: 12.5e-6,
   litellm_provider: "openai",
   mode: "chat",
 };
@@ -206,6 +195,8 @@ const GPT_6_ASTRA: ModelPricingEntry = {
   input_cost_per_token: 1e-5,
   output_cost_per_token: 5e-5,
   cache_read_input_token_cost: 1e-6,
+  cache_creation_input_token_cost: 12.5e-6,
+  cache_creation_input_token_cost_above_1hr: 25e-6,
   litellm_provider: "openai",
   mode: "chat",
 };
@@ -226,13 +217,39 @@ const MINIMAX_M3: ModelPricingEntry = {
   max_input_tokens: 1_000_000,
 };
 
+/** MiniMax M4 pay-as-you-go list rates (platform.minimax.io/docs/pricing/overview,
+ *  page updated 2026-12-18; fetched Dec 26, 2026).  MiniMax publishes no
+ *  cache-write charge for M4 — its prompt-caching cost formula has only
+ *  new-input, cache-hit, and output terms — so no cache_creation rate
+ *  is set. */
+const MINIMAX_M4: ModelPricingEntry = {
+  input_cost_per_token: 0.8e-6,
+  output_cost_per_token: 3.1e-6,
+  cache_read_input_token_cost: 0.05e-6,
+  litellm_provider: "minimax",
+  mode: "chat",
+};
+
+/** MiniMax-M3.1-Flash pay-as-you-go list rates (same source).  This is
+ *  the GA id; MiniMax-M3.1-Flash-Preview stays plan-only and unpriced
+ *  (see EXPLICITLY_UNPRICED_MODELS) — a different id, not this one.
+ *  No cache-write charge is published, so no cache_creation rate is
+ *  set. */
+const MINIMAX_M31_FLASH: ModelPricingEntry = {
+  input_cost_per_token: 0.15e-6,
+  output_cost_per_token: 0.6e-6,
+  cache_read_input_token_cost: 0.015e-6,
+  litellm_provider: "minimax",
+  mode: "chat",
+};
+
 const RUNTIME_PRICING_OVERRIDES: Record<string, ModelPricingEntry> = {
   "minimax-m3": MINIMAX_M3,
   "minimax/minimax-m3": MINIMAX_M3,
-  "gemini-3.7-flash": GEMINI_37_FLASH,
-  "gemini-3.7-flash:batch": GEMINI_37_FLASH_BATCH,
-  "gemini-3.6-flash": GEMINI_36_FLASH,
-  "gemini-2.5-pro": GEMINI_25_PRO,
+  "minimax-m4": MINIMAX_M4,
+  "minimax/minimax-m4": MINIMAX_M4,
+  "minimax-m3.1-flash": MINIMAX_M31_FLASH,
+  "minimax/minimax-m3.1-flash": MINIMAX_M31_FLASH,
   "gpt-5.6-luna": GPT_56_LUNA,
   "gpt-5.6-terra": GPT_56_TERRA,
   "gpt-5.6-sol": GPT_56_SOL,
@@ -441,6 +458,11 @@ function resolvePricingKeyUncached(model: string): string | null {
   // rates, so returning null here keeps date-less callers from applying
   // them to December events.
   if (isGemini4DatedModel(trimmed)) return null;
+  // Gemini 3.6 / 3.7 / 3.8 Flash and gemini-2.5-pro are effective-dated
+  // the same way (the deprecated ids route to 3.8 Flash rates; the
+  // schedule doubles on Jan 1, 2027) and are priced per event in
+  // gemini-flash-dated.ts.
+  if (isGeminiFlashDatedModel(trimmed)) return null;
   if (catalogEntry(trimmed)) return trimmed;
 
   const lower = trimmed.toLowerCase();
