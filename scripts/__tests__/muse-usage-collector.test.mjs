@@ -10,7 +10,9 @@ import {
   advanceIngestVerdictState,
   changedBucketIds,
   classifyIngestAck,
+  classifyIngestError,
   confirmationEventsFromEvents,
+  IngestVerdictStateSchema,
   ingestFailureSignature,
   ingestFailureStatusLabel,
   isCompleteMuseParse,
@@ -629,5 +631,58 @@ describe("advanceIngestVerdictState (T14 alert-once state machine)", () => {
     );
     expect(report).toBe("alert");
     expect(state.producerId).toBe("muse");
+  });
+
+  it("treats a schema-invalid prior blocker as no prior state", () => {
+    const malformed = {
+      version: 1,
+      producerId: "muse",
+      blocker: {
+        signature: 503,
+        statusLabel: "HTTP 503",
+        since: t0.toISOString(),
+        lastSeenAt: t0.toISOString(),
+        occurrences: "two",
+      },
+      lastPersistedAt: null,
+      lastRecoveredAt: null,
+    };
+    const { state, report } = advanceIngestVerdictState(malformed, blocked503, { now: t1 });
+    expect(report).toBe("alert");
+    expect(state.blocker.occurrences).toBe(1);
+  });
+
+  it("produces states that satisfy the verdict state schema", () => {
+    const first = advanceIngestVerdictState(null, blocked503, { now: t0 });
+    expect(IngestVerdictStateSchema.safeParse(first.state).success).toBe(true);
+    const healed = advanceIngestVerdictState(first.state, { persisted: true }, { now: t1 });
+    expect(IngestVerdictStateSchema.safeParse(healed.state).success).toBe(true);
+  });
+});
+
+describe("classifyIngestError (T14)", () => {
+  it("classifies an HTTP failure as blocked with its status signature", () => {
+    const error = new Error("Ingest rejected the batch (HTTP 503) after 8 attempts");
+    error.status = 503;
+    expect(classifyIngestError(error)).toEqual({
+      persisted: false,
+      signature: "ingest:http:503",
+      statusLabel: "HTTP 503",
+    });
+  });
+
+  it("keeps a post-delivery Sentry outbox failure separate from ingest persistence", () => {
+    // Usage Monitor already acknowledged the batch when this is thrown:
+    // persistence succeeded, only the collector Sentry spool failed.
+    const error = new Error(
+      "Usage Monitor delivered; collector Sentry outbox failed, checkpoint must not advance",
+    );
+    error.code = "sentry_outbox_failed";
+    expect(classifyIngestError(error)).toEqual({
+      persisted: true,
+      signature: null,
+      statusLabel: null,
+      spoolFailed: true,
+    });
   });
 });
