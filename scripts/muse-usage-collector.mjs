@@ -516,6 +516,191 @@ async function writeCollectorSnapshot(snapshot, { stateRoot } = {}) {
   await rename(tempPath, path);
 }
 
+// Ingest verdict state (T14): ~/.cache/usage-monitor/collector-state/
+// muse-ingest-verdict.json.  The material-change snapshot above answers
+// "did the readings change"; this file answers the separate question the
+// Dec 21 outage hid — "did the last ingest actually persist, and has that
+// blocker already been reported".  Completion and persistence are separate
+// verdicts: a run that completes collection but persists nothing after the
+// bounded retries in postUsageBatches is BLOCKED, never a quiet success.
+// The first sighting of a blocker (or a changed failure) prints a
+// VERDICT BLOCKED line and fails the run so the scheduler reports it once;
+// identical repeats stay silent — the state file keeps counting them and
+// the run exits 0 — until the blocker changes or clears, and the recovery
+// prints a VERDICT RECOVERED line so a healed ingest is distinguishable
+// from a continuing outage.  Only statuses and counts are ever recorded
+// or printed — never error text (T4) and never token values.
+function ingestVerdictStatePath({ stateRoot } = {}) {
+  const root = stateRoot ?? join(homedir(), ".cache", "usage-monitor", "collector-state");
+  return join(root, `${PROVIDER}-ingest-verdict.json`);
+}
+
+// Trust boundary for the verdict state file, same convention as the
+// readings boundary (T7/T8): the parsed JSON is validated against this
+// schema before any field is read, and a value that fails validation is
+// treated as "no prior state" rather than allowed to influence a verdict.
+const IngestVerdictBlockerSchema = z
+  .object({
+    signature: z.string().min(1).max(120),
+    statusLabel: z.string().min(1).max(120),
+    since: z.iso.datetime(),
+    lastSeenAt: z.iso.datetime(),
+    occurrences: z.number().int().min(1),
+  })
+  .strict();
+
+export const IngestVerdictStateSchema = z
+  .object({
+    version: z.literal(1),
+    producerId: z.literal(PROVIDER),
+    blocker: IngestVerdictBlockerSchema.nullable(),
+    lastPersistedAt: z.iso.datetime().nullable(),
+    lastRecoveredAt: z.iso.datetime().nullable(),
+  })
+  .strict();
+
+/**
+ * Stable signature for an ingest failure thrown out of postUsageBatches.
+ * HTTP failures key on the final status (a changed status is a new
+ * blocker); an ambiguous acknowledgement and network failures key on
+ * their kind.  Never derived from error.message (T4).
+ */
+export function ingestFailureSignature(error) {
+  if (error && typeof error === "object") {
+    if (error.ambiguousAck === true) return "ingest:ambiguous-ack";
+    if (Number.isInteger(error.status)) return `ingest:http:${error.status}`;
+    if (typeof error.name === "string" && error.name) return `ingest:network:${error.name}`;
+  }
+  return "ingest:unknown";
+}
+
+/** Human label for the final ingest status — statuses and kinds only. */
+export function ingestFailureStatusLabel(error) {
+  if (error && typeof error === "object") {
+    if (error.ambiguousAck === true) return "ambiguous acknowledgement";
+    if (Number.isInteger(error.status)) return `HTTP ${error.status}`;
+    if (typeof error.name === "string" && error.name) return `network ${error.name}`;
+  }
+  return "unknown";
+}
+
+/**
+ * Classify an ingest failure thrown out of postUsageBatches.  The
+ * sentry_outbox_failed throw is NOT an ingest failure: Usage Monitor has
+ * already acknowledged the batch, so persistence succeeded — only the
+ * collector's own Sentry spool failed.  The caller keeps that outcome
+ * separate (no snapshot advance, so the next tick replays the batch
+ * idempotently for the spool) instead of recording an ingest block.
+ */
+export function classifyIngestError(error) {
+  if (error && typeof error === "object" && error.code === "sentry_outbox_failed") {
+    return { persisted: true, signature: null, statusLabel: null, spoolFailed: true };
+  }
+  return {
+    persisted: false,
+    signature: ingestFailureSignature(error),
+    statusLabel: ingestFailureStatusLabel(error),
+  };
+}
+
+/**
+ * Classify a completed ingest acknowledgement.  Persistence is confirmed
+ * only when the server newly persisted rows or reports the events as
+ * duplicates of rows already stored.  An acknowledgement that received
+ * events but persisted none of them is a zero-persistence block, and any
+ * rejected event is a block of its own.
+ */
+export function classifyIngestAck(ack) {
+  const received = ack?.received ?? 0;
+  const persisted = ack?.persisted ?? 0;
+  const duplicates = ack?.duplicates ?? 0;
+  const rejected = ack?.rejected ?? 0;
+  if (rejected > 0) {
+    return {
+      persisted: false,
+      signature: "ingest:ack-rejected",
+      statusLabel: `ack rejected=${rejected}`,
+    };
+  }
+  if (persisted + duplicates > 0 || received === 0) {
+    return { persisted: true, signature: null, statusLabel: null };
+  }
+  return {
+    persisted: false,
+    signature: "ingest:zero-persistence",
+    statusLabel: "ack persisted=0",
+  };
+}
+
+/**
+ * Advance the ingest verdict state for one completed run.  `outcome` is
+ * { persisted: true } or { persisted: false, signature, statusLabel }.
+ * Returns the next state plus this run's report class:
+ *   "alert"     — first sighting of a blocker, or a changed signature
+ *   "silent"    — the identical blocker repeating; already reported
+ *   "recovered" — persistence resumed while a blocker was recorded
+ *   "none"      — persistence with no blocker outstanding
+ */
+export function advanceIngestVerdictState(prev, outcome, { now = new Date() } = {}) {
+  const at = now.toISOString();
+  const state = {
+    version: 1,
+    producerId: PROVIDER,
+    blocker: null,
+    lastPersistedAt: null,
+    lastRecoveredAt: null,
+  };
+  const parsedPrev = IngestVerdictStateSchema.safeParse(prev);
+  if (parsedPrev.success) {
+    state.blocker = parsedPrev.data.blocker;
+    state.lastPersistedAt = parsedPrev.data.lastPersistedAt;
+    state.lastRecoveredAt = parsedPrev.data.lastRecoveredAt;
+  }
+  if (outcome.persisted) {
+    const hadBlocker = state.blocker != null;
+    state.lastPersistedAt = at;
+    if (hadBlocker) state.lastRecoveredAt = at;
+    state.blocker = null;
+    return { state, report: hadBlocker ? "recovered" : "none" };
+  }
+  const prevBlocker = state.blocker;
+  if (prevBlocker && prevBlocker.signature === outcome.signature) {
+    state.blocker = {
+      ...prevBlocker,
+      lastSeenAt: at,
+      occurrences: (prevBlocker.occurrences ?? 1) + 1,
+    };
+    return { state, report: "silent" };
+  }
+  state.blocker = {
+    signature: outcome.signature,
+    statusLabel: outcome.statusLabel,
+    since: at,
+    lastSeenAt: at,
+    occurrences: 1,
+  };
+  return { state, report: "alert" };
+}
+
+async function readIngestVerdictState({ stateRoot } = {}) {
+  try {
+    const raw = await readFile(ingestVerdictStatePath({ stateRoot }), "utf8");
+    const result = IngestVerdictStateSchema.safeParse(JSON.parse(raw));
+    // Missing, corrupt, or schema-invalid state means "no prior state".
+    return result.success ? result.data : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeIngestVerdictState(state, { stateRoot } = {}) {
+  const path = ingestVerdictStatePath({ stateRoot });
+  await mkdir(dirname(path), { recursive: true });
+  const tempPath = `${path}.${process.pid}.tmp`;
+  await writeFile(tempPath, `${JSON.stringify(state)}\n`, { mode: 0o600 });
+  await rename(tempPath, path);
+}
+
 /** Sentinel error carrying the failure stage; the run-loop catch prints the
  *  stable category `[muse-usage-collector] collector failed (stage=<stage>)`
  *  and never prints error.message (T4).  Internal sentinel only. */
@@ -536,14 +721,7 @@ async function runCollectStage(fn) {
   }
 }
 
-async function runIngestStage(fn) {
-  try {
-    return await fn();
-  } catch (error) {
-    if (error instanceof CollectorError) throw error;
-    throw new CollectorError("ingest");
-  }
-}
+
 
 /**
  * Best-effort producer liveness post for the poll outcomes that post no
@@ -641,10 +819,14 @@ async function main() {
 
   summarise(measurementEvents, { redacted: args.redacted });
 
-  // STAGE: ingest -- token resolution + postUsageBatches.
+  // STAGE: ingest -- token resolution + postUsageBatches.  The outcome is
+  // captured, not thrown blind: completion and persistence are separate
+  // verdicts (T14), and the persistence verdict drives the blocker state.
   const token = resolveCollectorToken(["USAGE_INGEST_MUSE", "USAGE_INGEST_TOKEN"]);
-  const ack = await runIngestStage(() =>
-    postUsageBatches({
+  let ack = null;
+  let ingestError = null;
+  try {
+    ack = await postUsageBatches({
       events: [
         ...measurementEvents,
         ...confirmations,
@@ -660,28 +842,77 @@ async function main() {
       producerId: MUSE_PRODUCER_ID,
       dryRun: args.dryRun,
       log,
-    }),
-  );
-  log(
-    `ingest ack: ${JSON.stringify({
-      received: ack.received,
-      persisted: ack.persisted,
-      duplicates: ack.duplicates ?? 0,
-      pruned: ack.pruned ?? 0,
-      rejected: ack.rejected,
-      conflicted: ack.conflicted ?? 0,
-      dryRun: ack.dryRun ?? false,
-    })}`,
-  );
-  if (ack.rejected > 0) {
-    throw new CollectorError("ingest");
+    });
+  } catch (error) {
+    ingestError = error;
+  }
+  if (ack) {
+    log(
+      `ingest ack: ${JSON.stringify({
+        received: ack.received,
+        persisted: ack.persisted,
+        duplicates: ack.duplicates ?? 0,
+        pruned: ack.pruned ?? 0,
+        rejected: ack.rejected,
+        conflicted: ack.conflicted ?? 0,
+        dryRun: ack.dryRun ?? false,
+      })}`,
+    );
   }
 
-  // --dry-run must NEVER write the snapshot (a dry run must never suppress
-  // a later real post).  Successful real post writes the new snapshot.
-  if (!args.dryRun) {
+  // --dry-run must NEVER write either state file (a dry run must never
+  // suppress a later real post or a real blocker report).
+  if (args.dryRun) return;
+
+  const outcome = ingestError ? classifyIngestError(ingestError) : classifyIngestAck(ack);
+  const verdictState = await readIngestVerdictState();
+  const { state: nextVerdictState, report } = advanceIngestVerdictState(
+    verdictState,
+    outcome,
+  );
+  await writeIngestVerdictState(nextVerdictState);
+
+  if (outcome.persisted) {
+    if (outcome.spoolFailed) {
+      log(
+        "verdict: completion=completed persistence=persisted (acknowledged by Usage Monitor; collector Sentry outbox failed, snapshot held for idempotent replay)",
+      );
+    } else {
+      log(
+        `verdict: completion=completed persistence=persisted (received=${ack.received} persisted=${ack.persisted} duplicates=${ack.duplicates ?? 0})`,
+      );
+    }
+    if (report === "recovered") {
+      log(
+        `VERDICT RECOVERED: ingest persistence resumed; blocker ${verdictState.blocker.signature} cleared after ${verdictState.blocker.occurrences ?? 1} blocked occurrence(s)`,
+      );
+    }
+    if (outcome.spoolFailed) {
+      // Persistence is confirmed, but the run still fails so the spool
+      // problem surfaces exactly as it did before the verdict split —
+      // it is never reported as an ingest-persistence block, and the
+      // snapshot stays put so the next tick replays for the spool.
+      throw new CollectorError("ingest");
+    }
+    // Successful real post writes the new material-change snapshot.
     await writeCollectorSnapshot(snapshotFromEvents(events));
+    return;
   }
+
+  // The collector completed; persistence is blocked.  The material-change
+  // snapshot is NOT written, so the next tick retries the same post.
+  log(
+    `verdict: completion=completed persistence=blocked (ingest status: ${outcome.statusLabel})`,
+  );
+  if (report === "alert") {
+    log(
+      `VERDICT BLOCKED: collector completed but ingest persisted no usage data after bounded retries (ingest status: ${outcome.statusLabel})`,
+    );
+    throw new CollectorError("ingest");
+  }
+  log(
+    `ingest still blocked (ingest status: ${outcome.statusLabel}); identical blocker already reported, staying silent`,
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

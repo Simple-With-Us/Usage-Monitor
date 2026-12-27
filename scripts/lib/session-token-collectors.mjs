@@ -1172,7 +1172,11 @@ export async function postUsageBatches({
   }
   // UM has already acknowledged these rows; retaining the source checkpoint
   // only retries their idempotent replay until the Sentry spool is durable.
-  if (spoolError) throw new Error("Usage Monitor delivered; collector Sentry outbox failed, checkpoint must not advance");
+  if (spoolError) {
+    const failure = new Error("Usage Monitor delivered; collector Sentry outbox failed, checkpoint must not advance");
+    failure.code = "sentry_outbox_failed";
+    throw failure;
+  }
   // The acknowledgement has to add up:  every received event is persisted, a
   // duplicate, pruned, rejected, or one of the conflicts this pass isolated.
   // A batch that does not add up is a batch whose fate is unknown, and that
@@ -1305,7 +1309,12 @@ async function postUsageBatchWithRetry({ ingestUrl, ingestToken, body, log }) {
         `ingest HTTP ${response.status} (attempt ${attempt}/${maxAttempts}); retry in ${waitMs}ms`
       );
       if (attempt === maxAttempts) {
-        throw new Error(`Ingest rejected the batch (HTTP ${response.status}) after ${maxAttempts} attempts`);
+        const failure = new Error(
+          `Ingest rejected the batch (HTTP ${response.status}) after ${maxAttempts} attempts`,
+        );
+        failure.status = response.status;
+        failure.code = typeof parsed?.error?.code === "string" ? parsed.error.code : undefined;
+        throw failure;
       }
       await sleep(waitMs);
       continue;
@@ -1321,7 +1330,10 @@ async function postUsageBatchWithRetry({ ingestUrl, ingestToken, body, log }) {
       const waitMs = Math.min(60_000, Math.pow(2, attempt) * 1000);
       log(`ingest returned an ambiguous acknowledgement on attempt ${attempt}/${maxAttempts}; retry in ${waitMs}ms`);
       if (attempt === maxAttempts) {
-        throw new Error("Ingest returned an ambiguous acknowledgement after 8 attempts");
+        const failure = new Error("Ingest returned an ambiguous acknowledgement after 8 attempts");
+        failure.status = response.status;
+        failure.ambiguousAck = true;
+        throw failure;
       }
       await sleep(waitMs);
       continue;

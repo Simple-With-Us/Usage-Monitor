@@ -1131,6 +1131,28 @@ describe("postUsageBatches", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("attaches the final HTTP status to the retry-exhausted error", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockResolvedValue({
+      status: 503,
+      ok: false,
+      text: async () => "not json",
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const promise = postUsageBatches({
+      events: [{ occurredAt: "2026-01-01T00:00:00.000Z" }],
+      ingestUrl: "https://example.test/ingest",
+      ingestToken: "fake-token-not-real",
+      producerId: "test-producer",
+      dryRun: false,
+      log: noopLog,
+    });
+    const assertion = expect(promise).rejects.toMatchObject({ status: 503 });
+    await vi.runAllTimersAsync();
+    await assertion;
+    expect(fetchMock).toHaveBeenCalledTimes(8);
+  });
+
   it("retries after a network rejection then succeeds", async () => {
     vi.useFakeTimers();
     const fetchMock = vi
