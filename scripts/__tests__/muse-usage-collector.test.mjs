@@ -7,8 +7,12 @@ import {
   MUSE_PRODUCER_ID,
 } from "../lib/session-token-collectors.mjs";
 import {
+  advanceIngestVerdictState,
   changedBucketIds,
+  classifyIngestAck,
   confirmationEventsFromEvents,
+  ingestFailureSignature,
+  ingestFailureStatusLabel,
   isCompleteMuseParse,
   parseMuseResetLine,
   parseMuseSubscriptionStatus,
@@ -498,5 +502,132 @@ describe("buildProducerLivenessEvent", () => {
     expect(event.eventId).toBe("liveness:muse:2026-12-18T23:05:00.000Z");
     expect(event.metadata.livenessStatus).toBe("no_change");
     expect(event.metadata.confirmation).toBeUndefined();
+  });
+});
+
+describe("ingestFailureSignature + ingestFailureStatusLabel (T14)", () => {
+  it("keys HTTP failures on the final status", () => {
+    const error = new Error("Ingest rejected the batch (HTTP 503) after 8 attempts");
+    error.status = 503;
+    expect(ingestFailureSignature(error)).toBe("ingest:http:503");
+    expect(ingestFailureStatusLabel(error)).toBe("HTTP 503");
+  });
+
+  it("keys an ambiguous acknowledgement on its kind, not its 200 status", () => {
+    const error = new Error("Ingest returned an ambiguous acknowledgement after 8 attempts");
+    error.status = 200;
+    error.ambiguousAck = true;
+    expect(ingestFailureSignature(error)).toBe("ingest:ambiguous-ack");
+    expect(ingestFailureStatusLabel(error)).toBe("ambiguous acknowledgement");
+  });
+
+  it("keys network failures on the error kind", () => {
+    const error = new Error("The operation was aborted due to timeout");
+    error.name = "TimeoutError";
+    expect(ingestFailureSignature(error)).toBe("ingest:network:TimeoutError");
+    expect(ingestFailureStatusLabel(error)).toBe("network TimeoutError");
+  });
+
+  it("never derives a signature from error.message", () => {
+    const error = new Error("HTTP 503 with sensitive detail in the message");
+    expect(ingestFailureSignature(error)).toBe("ingest:network:Error");
+  });
+});
+
+describe("classifyIngestAck (T14)", () => {
+  it("confirms persistence when rows were newly persisted", () => {
+    expect(
+      classifyIngestAck({ received: 3, persisted: 3, duplicates: 0, pruned: 0, rejected: 0 }),
+    ).toEqual({ persisted: true, signature: null, statusLabel: null });
+  });
+
+  it("confirms persistence when the server reports duplicates of stored rows", () => {
+    expect(
+      classifyIngestAck({ received: 3, persisted: 0, duplicates: 3, pruned: 0, rejected: 0 })
+        .persisted,
+    ).toBe(true);
+  });
+
+  it("blocks when the server received events but persisted none", () => {
+    expect(
+      classifyIngestAck({ received: 3, persisted: 0, duplicates: 0, pruned: 3, rejected: 0 }),
+    ).toEqual({
+      persisted: false,
+      signature: "ingest:zero-persistence",
+      statusLabel: "ack persisted=0",
+    });
+  });
+
+  it("blocks on any rejected event", () => {
+    expect(
+      classifyIngestAck({ received: 3, persisted: 2, duplicates: 0, pruned: 0, rejected: 1 }),
+    ).toEqual({
+      persisted: false,
+      signature: "ingest:ack-rejected",
+      statusLabel: "ack rejected=1",
+    });
+  });
+});
+
+describe("advanceIngestVerdictState (T14 alert-once state machine)", () => {
+  const blocked503 = {
+    persisted: false,
+    signature: "ingest:http:503",
+    statusLabel: "HTTP 503",
+  };
+  const blocked502 = {
+    persisted: false,
+    signature: "ingest:http:502",
+    statusLabel: "HTTP 502",
+  };
+  const t0 = new Date("2026-12-26T12:00:00.000Z");
+  const t1 = new Date("2026-12-26T12:15:00.000Z");
+  const t2 = new Date("2026-12-26T12:30:00.000Z");
+  const t3 = new Date("2026-12-26T12:45:00.000Z");
+
+  it("alerts on the first sighting of a blocker", () => {
+    const { state, report } = advanceIngestVerdictState(null, blocked503, { now: t0 });
+    expect(report).toBe("alert");
+    expect(state.blocker).toMatchObject({ signature: "ingest:http:503", occurrences: 1 });
+    expect(state.lastPersistedAt).toBeNull();
+  });
+
+  it("stays silent on an identical repeat while the state keeps counting", () => {
+    const first = advanceIngestVerdictState(null, blocked503, { now: t0 });
+    const second = advanceIngestVerdictState(first.state, blocked503, { now: t1 });
+    expect(second.report).toBe("silent");
+    expect(second.state.blocker.occurrences).toBe(2);
+    expect(second.state.blocker.since).toBe(t0.toISOString());
+    expect(second.state.blocker.lastSeenAt).toBe(t1.toISOString());
+  });
+
+  it("alerts again when the failure changes", () => {
+    const first = advanceIngestVerdictState(null, blocked503, { now: t0 });
+    const changed = advanceIngestVerdictState(first.state, blocked502, { now: t1 });
+    expect(changed.report).toBe("alert");
+    expect(changed.state.blocker).toMatchObject({ signature: "ingest:http:502", occurrences: 1 });
+  });
+
+  it("reports recovery when persistence resumes, distinguishing it from the outage", () => {
+    const first = advanceIngestVerdictState(null, blocked503, { now: t0 });
+    const second = advanceIngestVerdictState(first.state, blocked503, { now: t1 });
+    const healed = advanceIngestVerdictState(second.state, { persisted: true }, { now: t2 });
+    expect(healed.report).toBe("recovered");
+    expect(healed.state.blocker).toBeNull();
+    expect(healed.state.lastPersistedAt).toBe(t2.toISOString());
+    expect(healed.state.lastRecoveredAt).toBe(t2.toISOString());
+    const steady = advanceIngestVerdictState(healed.state, { persisted: true }, { now: t3 });
+    expect(steady.report).toBe("none");
+    expect(steady.state.lastRecoveredAt).toBe(t2.toISOString());
+  });
+
+  it("ignores a corrupt or foreign prior state", () => {
+    const { state, report } = advanceIngestVerdictState(
+      { producerId: "other", blocker: { signature: "ingest:http:503" } },
+      blocked503,
+      { now: t0 },
+    );
+    expect(report).toBe("alert");
+    expect(state.producerId).toBe("muse");
   });
 });
