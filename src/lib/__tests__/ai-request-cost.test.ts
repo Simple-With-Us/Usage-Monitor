@@ -81,13 +81,14 @@ describe("classifyAiRequestCost", () => {
   });
 
   it("flags a floor when a used token type has no catalog rate", () => {
-    // gpt-5.6-luna has no cache-write rate.
+    // gpt-5.5 has no cache-write rate (OpenAI publishes no write charge
+    // on GPT-5.5 and earlier, and the catalog carries none for it).
     const result = classifyAiRequestCost(
-      row({ servedModel: "gpt-5.6-luna", inputTokens: 1000, cacheWriteTokens: 1000 })
+      row({ servedModel: "gpt-5.5", inputTokens: 1000, cacheWriteTokens: 1000 })
     );
     expect(result.source).toBe("derived");
     expect(result.incomplete).toBe(true);
-    expect(result.costUsd).toBeCloseTo(1000 * 2e-7, 12);
+    expect(result.costUsd).toBeCloseTo(1000 * 5e-6, 12);
   });
 
   it("prices claude-sonnet-5[1m] (Claude Code's 1M marker) as Sonnet 5", () => {
