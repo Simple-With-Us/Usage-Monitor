@@ -1172,7 +1172,11 @@ export async function postUsageBatches({
   }
   // UM has already acknowledged these rows; retaining the source checkpoint
   // only retries their idempotent replay until the Sentry spool is durable.
-  if (spoolError) throw new Error("Usage Monitor delivered; collector Sentry outbox failed, checkpoint must not advance");
+  if (spoolError) {
+    const failure = new Error("Usage Monitor delivered; collector Sentry outbox failed, checkpoint must not advance");
+    failure.code = "sentry_outbox_failed";
+    throw failure;
+  }
   // The acknowledgement has to add up:  every received event is persisted, a
   // duplicate, pruned, rejected, or one of the conflicts this pass isolated.
   // A batch that does not add up is a batch whose fate is unknown, and that
