@@ -135,6 +135,9 @@
   "overrides": {
     "minimatch": "^11.0.8",
     "cross-spawn": "^7.1.2",
+    "audit-ci": {
+      "cross-spawn": "^8.0.0"
+    },
     "ws": "^8.23.0",
     "postcss": "$postcss",
     "sharp": "0.35.6",
